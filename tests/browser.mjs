@@ -10,7 +10,12 @@ import { chromium, expect } from "@playwright/test";
 const url = process.env.SMARTLAB_TEST_URL || pathToFileURL(resolve("dist/index.html")).href;
 const browser = await chromium.launch({
   executablePath: process.env.CHROMIUM_EXECUTABLE,
-  args: ["--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader"],
+  args: [
+    "--enable-unsafe-swiftshader",
+    "--use-gl=angle",
+    "--use-angle=swiftshader",
+    "--disable-accelerated-2d-canvas",
+  ],
 });
 try {
   const page = await browser.newPage({

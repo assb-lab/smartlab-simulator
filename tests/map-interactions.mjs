@@ -11,15 +11,27 @@ async function coordinates(canvas, x, y) {
       const scale = Math.min((box.width - 62) / dx, (box.height - 55) / dy);
       const px = 45 + (box.width - 62 - dx * scale) / 2 + (point.x - +viewXmin) * scale;
       const py = 17 + (box.height - 55 - dy * scale) / 2 + (+viewYmax - point.y) * scale;
-      const pixel = el
+      // Read the prevailing fill in a small neighbourhood; grid lines, points
+      // and antialiasing can legitimately cover its centre on different GPUs.
+      const pixels = el
         .getContext("2d")
         .getImageData(
-          Math.round((px * el.width) / box.width),
-          Math.round((py * el.height) / box.height),
-          1,
-          1,
+          Math.round((px * el.width) / box.width) - 4,
+          Math.round((py * el.height) / box.height) - 4,
+          9,
+          9,
         ).data;
-      return { x: box.left + px, y: box.top + py, color: Array.from(pixel).slice(0, 3) };
+      const counts = new Map();
+      for (let i = 0; i < pixels.length; i += 4) {
+        const rgb = (pixels[i] << 16) | (pixels[i + 1] << 8) | pixels[i + 2];
+        counts.set(rgb, (counts.get(rgb) ?? 0) + 1);
+      }
+      const [color] = [...counts].sort((a, b) => b[1] - a[1])[0];
+      return {
+        x: box.left + px,
+        y: box.top + py,
+        color: [color >> 16, (color >> 8) & 255, color & 255],
+      };
     },
     { x, y },
   );
@@ -39,6 +51,10 @@ const viewWidth = (canvas) => canvas.evaluate((el) => +el.dataset.viewXmax - +el
 export async function checkMapInteractions(page) {
   await page.setViewportSize({ width: 1320, height: 960 });
   await page.reload();
+  await page.evaluate(() => document.fonts.ready);
+  await expect(page.locator(".stage-msg")).toHaveCount(0, { timeout: 35000 });
+  await page.getByLabel("試料", { exact: true }).selectOption("silicon");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 30000 });
   const map = page.locator(".recip-map"),
     canvas = map.locator("canvas"),
     legend = map.getByText("面外共面のブラインド領域");
@@ -55,7 +71,11 @@ export async function checkMapInteractions(page) {
   for (const line of ["ka2", "ka1"]) {
     await wavelength.selectOption(line);
     for (const x of [-3.31, 3.31])
-      await expect.poll(async () => (await coordinates(canvas, x, 1.15)).color).toEqual(blind);
+      assert.deepEqual(
+        (await coordinates(canvas, x, 1.15)).color,
+        blind,
+        line + " blind region at Qx=" + x,
+      );
     assert.deepEqual((await coordinates(canvas, -0.39, 4.73)).color, inside);
     assert.deepEqual((await coordinates(canvas, 6.75, 7.75)).color, outside);
   }
