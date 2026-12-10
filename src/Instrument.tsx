@@ -7,12 +7,18 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import {
+  alignedMount,
   axes,
   geometry,
   K_ALPHA1,
   K_ALPHA2,
+  sampleRotationMatrix,
+  scale,
   scatteringTriangle,
+  toReciprocalFrame,
   type Pose,
+  type ReciprocalFrame,
+  type SampleMount,
   type Vec,
 } from "./geometry.ts";
 import { type Phase, type Reflection, type Sample } from "./crystal.ts";
@@ -23,6 +29,7 @@ import {
   accessibleReflections,
   axisTrace,
   coplanarBlind,
+  isSampleHorizontal,
   measuredTrace,
   phaseColor,
   plannedTrace,
@@ -66,6 +73,7 @@ const opticsCameras = {
 } satisfies Record<string, [number[], number[]]>;
 export function Instrument(props: {
   pose: Pose;
+  mount?: SampleMount;
   train: OpticalTrain;
   sample: Sample;
   path: ScanPoint[];
@@ -78,6 +86,7 @@ export function Instrument(props: {
   onView: (v: View) => void;
 }) {
   let host!: HTMLDivElement;
+  const mount = () => props.mount ?? alignedMount;
   const [message, setMessage] = createSignal("3Dモデルを読み込み中…");
   const [labels, setLabels] = createSignal(true);
   const [stageFocus, setStageFocus] = createSignal<"head" | "lift">("head");
@@ -85,6 +94,8 @@ export function Instrument(props: {
   const opticsSide = () => (opticFocus() === "incident" ? "incident" : "receiving");
   const [beam, setBeam] = createSignal(true);
   const [ewald, setEwald] = createSignal(false);
+  const [liveMap, setLiveMap] = createSignal(false);
+  const mapFrame = (): ReciprocalFrame => (liveMap() ? "lab" : "sample");
   const [projection, setProjection] = createSignal<Projection>(
     props.train === "inPlane" ? "xy" : "xz",
   );
@@ -137,7 +148,7 @@ export function Instrument(props: {
     const list = points(),
       last = clicked();
     if (last && list.includes(last)) return last;
-    const q = geometry(props.plan.base, wavelength()).q;
+    const q = geometry(props.plan.base, wavelength(), mount()).q;
     let closest = list[0],
       min = Infinity;
     for (const r of list) {
@@ -157,16 +168,24 @@ export function Instrument(props: {
       return "選択した反射の投影点は面外共面のブラインド領域内です。";
     return undefined;
   });
-  const axisPath = createMemo(() => (axisVisible() ? axisTrace(props.plan, wavelength()) : []));
+  const axisPath = createMemo(() =>
+    axisVisible() ? axisTrace(props.plan, wavelength(), mount()) : [],
+  );
   const scanPath = createMemo(() =>
-    planVisible() ? plannedTrace(props.plan, wavelength()) : { rows: [], error: "" },
+    planVisible() ? plannedTrace(props.plan, wavelength(), mount()) : { rows: [], error: "" },
   );
   const dataPath = createMemo(() =>
     dataVisible() && (wavelength() === K_ALPHA1 || props.pathSpectrum === "doublet")
       ? measuredTrace(props.path, wavelength())
       : [],
   );
-  const triangle = createMemo(() => scatteringTriangle(props.pose, wavelength()));
+  const triangle = createMemo(() =>
+    scatteringTriangle(props.pose, wavelength(), mapFrame(), mount()),
+  );
+  const showCoplanarBlind = () =>
+    !props.plan.optics.inPlane &&
+    projection() !== "xy" &&
+    (!liveMap() || isSampleHorizontal(props.pose, mount()));
   const axisLabel = () =>
     props.plan.mode === "single" ? axes[props.plan.axis].symbol : modes[props.plan.mode].label;
   const target = createMemo(() => {
@@ -315,8 +334,34 @@ export function Instrument(props: {
       toneMapped: false,
       vertexColors: true,
     });
+    const sampleGroup = new THREE.Group();
+    sampleGroup.matrixAutoUpdate = false;
+    qscene.add(sampleGroup);
+    const guideRadius = qLimit(K_ALPHA1) * 0.65;
+    const guidePoints: THREE.Vector3[] = [];
+    for (let i = 0; i < 64; i++) {
+      const a = (i / 64) * Math.PI * 2,
+        b = ((i + 1) / 64) * Math.PI * 2;
+      guidePoints.push(
+        toThree([Math.cos(a) * guideRadius, Math.sin(a) * guideRadius, 0]),
+        toThree([Math.cos(b) * guideRadius, Math.sin(b) * guideRadius, 0]),
+      );
+    }
+    guidePoints.push(
+      toThree([-guideRadius, 0, 0]),
+      toThree([guideRadius, 0, 0]),
+      toThree([0, -guideRadius, 0]),
+      toThree([0, guideRadius, 0]),
+      toThree([0, 0, 0]),
+      toThree([0, 0, guideRadius]),
+    );
+    const sampleGuide = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(guidePoints),
+      new THREE.LineBasicMaterial({ color: 0x435ea5, transparent: true, opacity: 0.35 }),
+    );
+    sampleGroup.add(sampleGuide);
     const lattice = new THREE.Points(new THREE.BufferGeometry(), pointMaterial);
-    qscene.add(lattice);
+    sampleGroup.add(lattice);
     let pointerStart: [number, number] | undefined;
     renderer.domElement.addEventListener("pointerdown", (event) => {
       pointerStart = [event.clientX, event.clientY];
@@ -332,7 +377,9 @@ export function Instrument(props: {
       let nearest: Reflection | undefined,
         min = 11;
       for (const point of points()) {
-        const screen = toThree(point.q).project(camera);
+        const screen = toThree(
+          toReciprocalFrame(point.q, props.pose, mapFrame(), mount()),
+        ).project(camera);
         if (Math.abs(screen.z) > 1) continue;
         const x = bounds.left + ((1 + screen.x) * bounds.width) / 2;
         const y = bounds.top + ((1 - screen.y) * bounds.height) / 2;
@@ -348,12 +395,12 @@ export function Instrument(props: {
       (color) =>
         new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color })),
     );
-    qscene.add(...lines);
+    sampleGroup.add(...lines);
     const marker = new THREE.Mesh(
       new THREE.SphereGeometry(0.095, 12, 8),
       new THREE.MeshBasicMaterial({ color: 0x182e38 }),
     );
-    qscene.add(marker);
+    sampleGroup.add(marker);
     const previousLines: (QRows | undefined)[] = [];
     let rig: ReturnType<typeof bindRig> | undefined;
     const motorFinishes: {
@@ -414,8 +461,9 @@ export function Instrument(props: {
     };
     refresh = () => {
       const p = props.pose,
+        m = mount(),
         v = props.view,
-        g = geometry(p);
+        g = geometry(p, K_ALPHA1, m);
       renderer.domElement.setAttribute(
         "aria-label",
         v === "optics" && opticsSide() === "receiving"
@@ -427,7 +475,9 @@ export function Instrument(props: {
           : v === "optics"
             ? "入射光学系。" + opticalTrains[props.train].incident
             : v === "reciprocal"
-              ? "試料座標系の三次元逆格子マップ。ドラッグで回転、ホイールまたはピンチで拡大"
+              ? liveMap()
+                ? "実験室座標系の三次元逆格子マップ（試料回転連動）。ドラッグで回転、ホイールまたはピンチで拡大"
+                : "試料座標系の三次元逆格子マップ。ドラッグで回転、ホイールまたはピンチで拡大"
               : "SmartLab 3Dモデル。ドラッグで回転、ホイールで拡大",
       );
       if (instrument) instrument.visible = v !== "reciprocal";
@@ -438,7 +488,7 @@ export function Instrument(props: {
         rig.fixedBase.visible = rig.source.visible = rig.receiver.visible = !isolated;
         for (const part of motorFinishes)
           part.mesh.material = isolated && labels() ? part.tint : part.original;
-        rig.apply(p);
+        rig.apply(p, m);
         rig.setOptics(props.train);
       }
       const focus = v === "sample" ? stageFocus() : v === "optics" ? opticFocus() : undefined;
@@ -468,6 +518,14 @@ export function Instrument(props: {
         const k = (2 * Math.PI) / wavelength();
         sphere.scale.setScalar(k / radius);
         sphere.position.copy(toThree(triangle().centre));
+        sampleGuide.visible = liveMap();
+        if (liveMap()) {
+          const [ex, ey, ez] = sampleRotationMatrix(p, m);
+          sampleGroup.matrix.makeBasis(toThree(ex), toThree(ez), toThree(scale(ey, -1)));
+        } else {
+          sampleGroup.matrix.identity();
+        }
+        sampleGroup.matrixWorldNeedsUpdate = true;
         if (points() !== previousPoints) {
           previousPoints = points();
           const positions: number[] = [],
@@ -613,6 +671,7 @@ export function Instrument(props: {
   createEffect(
     () => [
       props.pose,
+      props.mount,
       props.train,
       props.sample,
       points(),
@@ -624,6 +683,7 @@ export function Instrument(props: {
       props.view,
       beam(),
       ewald(),
+      liveMap(),
       showTriangle(),
       labels(),
       stageFocus(),
@@ -687,7 +747,11 @@ export function Instrument(props: {
             ) : (
               <>
                 <span class="crosshair">⌖</span>{" "}
-                {props.view === "reciprocal" ? "試料座標系 · Å⁻¹" : "SmartLab / 薄膜仕様"}
+                {props.view === "reciprocal"
+                  ? liveMap()
+                    ? "実験室座標系（Live） · Å⁻¹"
+                    : "試料座標系 · Å⁻¹"
+                  : "SmartLab / 薄膜仕様"}
               </>
             )}
           </div>
@@ -741,9 +805,17 @@ export function Instrument(props: {
           )}
           <div class="stage-foot">
             {props.view === "reciprocal" ? (
-              <button aria-pressed={ewald() ? "true" : "false"} onClick={() => setEwald(!ewald())}>
-                {ewald() ? "☑" : "☐"} Ewald 球
-              </button>
+              <div class="stage-foot-actions">
+                <button aria-pressed={ewald() ? "true" : "false"} onClick={() => setEwald(!ewald())}>
+                  {ewald() ? "☑" : "☐"} Ewald 球
+                </button>
+                <button
+                  aria-pressed={liveMap() ? "true" : "false"}
+                  onClick={() => setLiveMap(!liveMap())}
+                >
+                  {liveMap() ? "☑" : "☐"} Live
+                </button>
+              </div>
             ) : props.view === "sample" ? (
               <span>
                 {stageFocus() === "lift"
@@ -779,13 +851,31 @@ export function Instrument(props: {
       <section class="card recip-map">
         <div class="panel-title flex items-center justify-between gap-2">
           <h2>逆格子マップ</h2>
-          <button
-            class="recip-collapse"
-            aria-expanded={expanded() ? "true" : "false"}
-            onClick={() => setExpanded(!expanded())}
-          >
-            {expanded() ? "折りたたむ" : "表示する"}
-          </button>
+          <div class="recip-title-actions">
+            <div class="segmented" role="group" aria-label="逆格子マップの座標系">
+              <button
+                class={!liveMap() ? "active" : ""}
+                aria-pressed={!liveMap() ? "true" : "false"}
+                onClick={() => setLiveMap(false)}
+              >
+                試料基準
+              </button>
+              <button
+                class={liveMap() ? "active" : ""}
+                aria-pressed={liveMap() ? "true" : "false"}
+                onClick={() => setLiveMap(true)}
+              >
+                Live
+              </button>
+            </div>
+            <button
+              class="recip-collapse"
+              aria-expanded={expanded() ? "true" : "false"}
+              onClick={() => setExpanded(!expanded())}
+            >
+              {expanded() ? "折りたたむ" : "表示する"}
+            </button>
+          </div>
         </div>
         {expanded() && (
           <>
@@ -833,7 +923,10 @@ export function Instrument(props: {
             <div class="recip-plot">
               <ReciprocalProjection
                 sample={props.sample}
-                coplanar={!props.plan.optics.inPlane && projection() !== "xy"}
+                frame={mapFrame()}
+                pose={props.pose}
+                mount={mount()}
+                coplanar={showCoplanarBlind()}
                 zoom={zoom()}
                 onZoom={setZoom}
                 plane={projection()}
@@ -866,7 +959,7 @@ export function Instrument(props: {
                     <i style={{ color: vectorColors.q }}>Q</i>
                   </span>
                 )}
-                {!props.plan.optics.inPlane && projection() !== "xy" && (
+                {showCoplanarBlind() && (
                   <span>
                     <i class="blind-key" />
                     面外共面のブラインド領域

@@ -1,5 +1,5 @@
 import type { Object3D } from "three";
-import { rad, type Pose } from "./geometry.ts";
+import { alignedMount, rad, surfacePose, type Pose, type SampleMount } from "./geometry.ts";
 import type { OpticalTrain } from "./scans.ts";
 
 export function bindRig(root: Object3D) {
@@ -44,16 +44,17 @@ export function bindRig(root: Object3D) {
     phi,
     rx,
     setOptics,
-    apply(p: Pose) {
+    apply(p: Pose, mount: SampleMount = alignedMount) {
+      const sp = surfacePose(p, mount);
       // Blender Z-up → glTF Y-up maps laboratory (x,y,z) to (x,z,-y).
       source.rotation.z = -p.omega * rad;
       receiver.rotation.z = (p.twoTheta - p.omega) * rad;
       inplane.rotation.y = -p.twoThetaChi * rad;
-      lift.position.y = p.z / 1000;
+      lift.position.y = (p.z - mount.z) / 1000;
       chi.rotation.x = p.chi * rad;
       phi.rotation.y = -p.phi * rad;
-      ry.rotation.z = -p.ry * rad;
-      rx.rotation.x = p.rx * rad;
+      ry.rotation.z = -sp.ry * rad;
+      rx.rotation.x = sp.rx * rad;
     },
   };
 }

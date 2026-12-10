@@ -191,15 +191,67 @@ select {
 .subnav {
   display: flex;
   border-bottom: 1px solid var(--edge);
-  padding: 0 12px;
-  gap: 10px;
+  padding: 0 8px;
+  gap: 6px;
 }
 .subnav button {
-  padding: 10px 5px 8px;
+  padding: 10px 4px 8px;
   border: 0;
   border-radius: 0;
   background: transparent;
   color: var(--muted);
+  white-space: nowrap;
+}
+.workflow-panel {
+  padding-top: 8px;
+  display: grid;
+  gap: 8px;
+  font-size: 11px;
+}
+.workflow-status {
+  display: grid;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--panel-tint);
+  border: 1px solid var(--edge);
+  color: var(--text);
+}
+.workflow-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 7px;
+}
+.workflow-steps li {
+  display: grid;
+  gap: 4px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid #e8eaf1;
+}
+.workflow-steps li:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.workflow-steps strong {
+  color: var(--science-blue);
+  font-size: 11px;
+}
+.workflow-steps p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.45;
+}
+.workflow-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.workflow-actions button {
+  padding: 3px 7px;
+  font-size: 11px;
 }
 .subnav button.chosen {
   color: var(--science-blue);

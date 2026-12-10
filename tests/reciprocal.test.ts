@@ -2,14 +2,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   add,
+  applyRotation,
   dot,
   flat,
   geometry,
   K_ALPHA1,
   K_ALPHA2,
   labToSample,
+  sampleRotationMatrix,
+  sampleToLab,
   scale,
   scatteringTriangle,
+  toReciprocalFrame,
   validatePose,
   type Vec,
 } from "../src/geometry.ts";
@@ -18,6 +22,7 @@ import {
   accessibleReflections,
   axisTrace,
   coplanarBlind,
+  isSampleHorizontal,
   measuredTrace,
   plannedTrace,
   projectQ,
@@ -127,4 +132,58 @@ test("coplanar blind semicircles follow the wavelength and are clipped to upper 
     }
     assert.equal(coplanarBlind(0, 1, wave), false);
   }
+});
+
+test("Live lab-frame mode rotates 3D reciprocal lattice points with sample axes while keeping Ewald vectors in lab coordinates", () => {
+  const silicon = accessibleReflections("silicon", K_ALPHA1);
+  const si220 = silicon.find((r) => r.hkl.join(",") === "2,2,0")!;
+  assert.ok(si220);
+  // At flat pose, sample and lab frames coincide.
+  near(toReciprocalFrame(si220.q, flat, "lab"), si220.q);
+  assert.equal(isSampleHorizontal(flat), true);
+  assert.equal(isSampleHorizontal({ ...flat, phi: 45 }), true);
+  assert.equal(isSampleHorizontal({ ...flat, chi: 10 }), false);
+  assert.equal(isSampleHorizontal({ ...flat, ry: 0.5 }), false);
+
+  // Under combined 3D rotations (phi, chi, rx, ry), the cached 3x3 matrix matches sampleToLab
+  // and keeps lab scattering vectors aligned with rotated 3D lattice coordinates.
+  for (const pose of [
+    { ...flat, omega: 18, twoTheta: 57, phi: 33, chi: 25, rx: 2, ry: -1 },
+    { ...flat, omega: 0.3, twoTheta: 0.3, twoThetaChi: 47.3, phi: 45 },
+    reflectionPose(si220, K_ALPHA1),
+  ]) {
+    const rot = sampleRotationMatrix(pose);
+    const labTri = scatteringTriangle(pose, K_ALPHA1, "lab");
+    const sampleTri = scatteringTriangle(pose, K_ALPHA1, "sample");
+    const g = geometry(pose, K_ALPHA1);
+    const k = (2 * Math.PI) / K_ALPHA1;
+    near(labTri.incident, scale(g.ki, k));
+    near(labTri.outgoing, scale(g.kf, k));
+    near(labTri.q, g.qLab);
+    near(add(labTri.centre, labTri.outgoing), labTri.q);
+    near(applyRotation(rot, sampleTri.q), labTri.q);
+    near(applyRotation(rot, sampleTri.incident), labTri.incident);
+    near(applyRotation(rot, sampleTri.outgoing), labTri.outgoing);
+    for (const r of silicon.slice(0, 25)) {
+      const rotated = applyRotation(rot, r.q);
+      near(rotated, sampleToLab(r.q, pose));
+      near(rotated, toReciprocalFrame(r.q, pose, "lab"));
+      assert.ok(Math.abs(Math.hypot(...rotated) - Math.hypot(...r.q)) < 1e-10);
+    }
+  }
+
+  // When moved to the exact Bragg pose for Si (220), the rotated 3D lattice point meets Q_lab.
+  const braggPose = reflectionPose(si220, K_ALPHA1);
+  const labTri = scatteringTriangle(braggPose, K_ALPHA1, "lab");
+  near(toReciprocalFrame(si220.q, braggPose, "lab"), labTri.q);
+
+  // Rotating phi moves an in-plane reflection from +Y into the XZ plane (Qy -> 0).
+  const si022 = silicon.find((r) => r.hkl.join(",") === "0,2,2")!;
+  assert.ok(Math.abs(si022.q[0]) < 1e-8 && si022.q[1] > 3);
+  const phiRotated = toReciprocalFrame(si022.q, { ...flat, phi: 90 }, "lab");
+  assert.ok(phiRotated[0] > 3 && Math.abs(phiRotated[1]) < 1e-8);
+
+  // Tilting chi=90 brings the in-plane +Y reflection up onto laboratory +Z.
+  const chiRotated = toReciprocalFrame(si022.q, { ...flat, chi: 90 }, "lab");
+  assert.ok(chiRotated[2] > 3 && Math.abs(chiRotated[1]) < 1e-8);
 });

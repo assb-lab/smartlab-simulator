@@ -1,8 +1,14 @@
 import { sampleName } from "./stack.ts";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
 import { axes } from "./geometry.ts";
-import type { MapBounds } from "./reciprocal.ts";
 import { modes, peakWidth, planSummary, type Scan } from "./scans.ts";
+
+interface ProfileBounds {
+  xmin: number;
+  xmax: number;
+  ymin?: number;
+  ymax?: number;
+}
 
 export function Profile(props: { scan: Scan; selected: number; choose: (i: number) => void }) {
   let canvas!: HTMLCanvasElement;
@@ -11,7 +17,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       void x;
       void y;
     };
-  const [zoom, setZoom] = createSignal<{ plan: Scan["plan"]; bounds: MapBounds }>();
+  const [zoom, setZoom] = createSignal<{ plan: Scan["plan"]; bounds: ProfileBounds }>();
   const bounds = () => (zoom()?.plan === props.scan.plan ? zoom()?.bounds : undefined);
   type Pixel = { x: number; y: number };
   type Drag = { id: number; start: Pixel; end: Pixel };
@@ -26,7 +32,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
     };
   }
   function startDrag(event: PointerEvent) {
-    if (props.scan.plan.mode !== "rsm" || !event.isPrimary || event.button !== 0) return;
+    if (!event.isPrimary || event.button !== 0) return;
     const point = position(event);
     if (Math.abs(point.x - event.offsetX) > 1 || Math.abs(point.y - event.offsetY) > 1) return;
     canvas.setPointerCapture(event.pointerId);
@@ -44,17 +50,27 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       pick(end.x, end.y);
       return;
     }
-    if (dx < 6 || dy < 6) return;
+    const isRsm = props.scan.plan.mode === "rsm";
+    if (dx < 6 || (isRsm && dy < 6)) return;
     const xmin = plotX(Math.min(d.start.x, end.x)),
       xmax = plotX(Math.max(d.start.x, end.x));
-    const ymin = plotY(Math.max(d.start.y, end.y)),
-      ymax = plotY(Math.min(d.start.y, end.y));
-    if (xmax - xmin > 1e-9 && ymax - ymin > 1e-9)
-      setZoom({ plan: props.scan.plan, bounds: { xmin, xmax, ymin, ymax } });
+    if (isRsm) {
+      const ymin = plotY(Math.max(d.start.y, end.y)),
+        ymax = plotY(Math.min(d.start.y, end.y));
+      if (xmax - xmin > 1e-9 && ymax - ymin > 1e-9)
+        setZoom({ plan: props.scan.plan, bounds: { xmin, xmax, ymin, ymax } });
+    } else if (xmax - xmin > 1e-9) {
+      setZoom({ plan: props.scan.plan, bounds: { xmin, xmax } });
+    }
   }
-  const peak = createMemo(() =>
-    props.scan.plan.mode === "rsm" ? undefined : peakWidth(props.scan.data),
-  );
+  const peak = createMemo(() => {
+    if (props.scan.plan.mode === "rsm") return undefined;
+    const window = bounds();
+    const visible = window
+      ? props.scan.data.filter((p) => p.x >= window.xmin && p.x <= window.xmax)
+      : props.scan.data;
+    return peakWidth(visible);
+  });
   const [logScale, setLogScale] = createSignal(true);
   let observer: ResizeObserver;
   onCleanup(() => observer?.disconnect());
@@ -90,21 +106,35 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
         xmin = Math.min(start, end);
         xmax = Math.max(start, end);
       }
+      const window = bounds();
+      if (window) {
+        xmin = window.xmin;
+        xmax = window.xmax;
+        if (map && window.ymin !== undefined && window.ymax !== undefined) {
+          ymin = window.ymin;
+          ymax = window.ymax;
+        } else if (!map) {
+          let localMax = -Infinity;
+          for (let i = 0; i < data.length; i++)
+            if (xs[i] >= xmin && xs[i] <= xmax && ys[i] > localMax) localMax = ys[i];
+          if (Number.isFinite(localMax)) ymax = localMax;
+        }
+      }
       if (xmin === xmax) {
         xmin -= 0.01;
         xmax += 0.01;
       }
       if (ymin === ymax) ymax = ymin + 0.01;
       if (!map) ymax = logScale() ? Math.max(1, Math.ceil(ymax)) : ymax * 1.05;
-      const window = map && bounds();
-      if (window) ({ xmin, xmax, ymin, ymax } = window);
+      canvas.dataset.viewXmin = String(xmin);
+      canvas.dataset.viewXmax = String(xmax);
       plotX = (x) => xmin + ((x - l) / (r - l)) * (xmax - xmin);
       plotY = (y) => ymin + ((b - y) / (b - t)) * (ymax - ymin);
       const X = (n: number) => l + ((r - l) * (n - xmin)) / (xmax - xmin);
       const Y = (n: number) => b - ((b - t) * (n - ymin)) / (ymax - ymin);
       const tickDigits = (span: number) =>
-        Math.max(3, Math.min(12, Math.ceil(-Math.log10(span / 4))));
-      const xDigits = map ? tickDigits(xmax - xmin) : 2;
+        Math.max(map ? 3 : 2, Math.min(12, Math.ceil(-Math.log10(span / 4))));
+      const xDigits = tickDigits(xmax - xmin);
       const yDigits = map ? tickDigits(ymax - ymin) : 0;
       ctx.strokeStyle = "#e8eaf1";
       ctx.fillStyle = "#595959";
@@ -151,6 +181,10 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
         });
         ctx.restore();
       } else {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(l, t, r - l, b - t);
+        ctx.clip();
         ctx.beginPath();
         data.forEach((_, i) => {
           if (i === 0) ctx.moveTo(X(xs[i]), Y(ys[i]));
@@ -167,6 +201,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
         gradient.addColorStop(1, "#435ea504");
         ctx.fillStyle = gradient;
         ctx.fill();
+        ctx.restore();
       }
       const j = props.selected;
       if (j >= 0 && j < data.length) {
@@ -181,7 +216,8 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
         let best = 0,
           dist = Infinity;
         data.forEach((_, i) => {
-          if (map && (xs[i] < xmin || xs[i] > xmax || ys[i] < ymin || ys[i] > ymax)) return;
+          if (xs[i] < xmin || xs[i] > xmax) return;
+          if (map && (ys[i] < ymin || ys[i] > ymax)) return;
           const v = (X(xs[i]) - x) ** 2 + (map ? (Y(ys[i]) - y) ** 2 : 0);
           if (v < dist) {
             dist = v;
@@ -226,8 +262,8 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
           ref={(el) => {
             canvas = el;
           }}
-          aria-label="模擬強度プロット。点を選ぶと装置ビューに再現します"
-          style={{ "touch-action": props.scan.plan.mode === "rsm" ? "none" : "auto" }}
+          aria-label="模擬強度プロット。ドラッグで拡大、点を選ぶと装置ビューに再現します"
+          style={{ "touch-action": "none" }}
           onPointerDown={startDrag}
           onPointerMove={(event) => {
             const active = drag();
@@ -236,22 +272,26 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
           onPointerUp={endDrag}
           onLostPointerCapture={() => setDrag(undefined)}
           onPointerCancel={() => setDrag(undefined)}
-          onClick={(e) => {
-            if (props.scan.plan.mode === "rsm") return;
-            const b = canvas.getBoundingClientRect();
-            pick(e.clientX - b.left, e.clientY - b.top);
-          }}
         />
         {drag() && (
           <div
             aria-hidden="true"
             class="rsm-rectangle"
-            style={{
-              left: Math.min(drag()!.start.x, drag()!.end.x) + "px",
-              top: Math.min(drag()!.start.y, drag()!.end.y) + "px",
-              width: Math.abs(drag()!.start.x - drag()!.end.x) + "px",
-              height: Math.abs(drag()!.start.y - drag()!.end.y) + "px",
-            }}
+            style={
+              props.scan.plan.mode === "rsm"
+                ? {
+                    left: Math.min(drag()!.start.x, drag()!.end.x) + "px",
+                    top: Math.min(drag()!.start.y, drag()!.end.y) + "px",
+                    width: Math.abs(drag()!.start.x - drag()!.end.x) + "px",
+                    height: Math.abs(drag()!.start.y - drag()!.end.y) + "px",
+                  }
+                : {
+                    left: Math.min(drag()!.start.x, drag()!.end.x) + "px",
+                    top: "18px",
+                    width: Math.abs(drag()!.start.x - drag()!.end.x) + "px",
+                    bottom: "34px",
+                  }
+            }
           />
         )}
       </div>
@@ -270,9 +310,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
             "　" +
             (props.scan.data[props.selected]?.rate.toFixed(2) ?? "—") +
             " cps"
-          : props.scan.plan.mode === "rsm"
-            ? "ドラッグで範囲拡大 · 点をクリックして測定姿勢を再現"
-            : "点をクリックして測定姿勢を再現"}
+          : "ドラッグで範囲拡大 · 点をクリックして測定姿勢を再現"}
         <span>{props.scan.data.length} 点</span>
       </div>
     </section>

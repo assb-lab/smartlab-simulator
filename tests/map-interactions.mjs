@@ -157,6 +157,103 @@ export async function checkMapInteractions(page) {
   assert.notDeepEqual(overview, await canvasFrame(stage));
   await page.getByRole("button", { name: "逆格子3Dを縮小" }).click();
   await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
+
+  // Verify Live mode (lab-frame 3D rotation synced with sample axes) in both 2D and 3D views.
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
+  await projection.selectOption("xy");
+  await map.getByRole("button", { name: "Live", exact: true }).click();
+  await expect(canvas).toHaveAttribute("data-frame", "lab");
+  await expect(page.locator(".stage-head")).toContainText("実験室座標系（Live）");
+  const live2dBefore = await canvasFrame(canvas);
+  const live3dBefore = await canvasFrame(stage);
+  await page.getByLabel("φ 試料面内回転", { exact: true }).fill("35");
+  await page.getByLabel("φ 試料面内回転", { exact: true }).press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  assert.notDeepEqual(live2dBefore, await canvasFrame(canvas));
+  assert.notDeepEqual(live3dBefore, await canvasFrame(stage));
+  await projection.selectOption("xz");
+  await expect(legend).toBeVisible();
+  await page.getByLabel("χ 試料傾斜", { exact: true }).fill("20");
+  await page.getByLabel("χ 試料傾斜", { exact: true }).press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(legend).toBeHidden();
+  await map.getByRole("button", { name: "試料基準", exact: true }).click();
+  await expect(canvas).toHaveAttribute("data-frame", "sample");
+  await page.getByLabel("χ 試料傾斜", { exact: true }).fill("0");
+  await page.getByLabel("χ 試料傾斜", { exact: true }).press("Enter");
+  await page.getByLabel("φ 試料面内回転", { exact: true }).fill("0");
+  await page.getByLabel("φ 試料面内回転", { exact: true }).press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+
+  // Verify 1D diffraction profile drag-to-zoom on default 10–100° 2θ/ω profile.
+  await page.getByLabel("試料", { exact: true }).selectOption("film");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  const profile = page.locator(".profile"),
+    profileCanvas = profile.locator("canvas");
+  await expect(page.getByLabel("開始 (°)", { exact: true })).toHaveValue("10");
+  await expect(page.getByLabel("終了 (°)", { exact: true })).toHaveValue("100");
+  await expect(page.getByLabel("ステップ (°)", { exact: true })).toHaveValue("0.02");
+  await expect(page.getByLabel("スピード (°/min)", { exact: true })).toHaveValue("3");
+  const full1dSpan = await profileCanvas.evaluate(
+    (el) => Number(el.dataset.viewXmax) - Number(el.dataset.viewXmin),
+  );
+  const pBox = await profileCanvas.boundingBox();
+  await page.mouse.move(pBox.x + pBox.width * 0.35, pBox.y + pBox.height * 0.5);
+  await page.mouse.down();
+  await page.mouse.move(pBox.x + pBox.width * 0.55, pBox.y + pBox.height * 0.5, { steps: 5 });
+  await page.mouse.up();
+  await expect(profile.getByRole("button", { name: "全範囲に戻す" })).toBeVisible();
+  const zoomed1dSpan = await profileCanvas.evaluate(
+    (el) => Number(el.dataset.viewXmax) - Number(el.dataset.viewXmin),
+  );
+  assert.ok(zoomed1dSpan < full1dSpan * 0.5);
+  await profile.getByRole("button", { name: "全範囲に戻す" }).click();
+  await expect(profile.getByRole("button", { name: "全範囲に戻す" })).toHaveCount(0);
+
+  // Verify the alignment & measurement workflow tab end-to-end.
+  await page.getByLabel("再生速度").selectOption("600");
+  await page.getByRole("button", { name: "手順", exact: true }).click();
+  await page.getByRole("button", { name: "未調整試料をセット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  const runScan = async () => {
+    await page.getByRole("button", { name: /スキャン実行/ }).click();
+    await expect(page.getByRole("button", { name: /スキャン実行/ })).toBeVisible({ timeout: 30000 });
+  };
+  await page.getByRole("button", { name: "Z走査セット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await runScan();
+  await page.getByRole("button", { name: /半割り Z=/ }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.getByRole("button", { name: "ω走査セット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await runScan();
+  await page.getByRole("button", { name: /→ Ry補正/ }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.getByRole("button", { name: "基板ωセット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await runScan();
+  await page.getByRole("button", { name: /Δω=.*→ Ry補正/ }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.getByRole("button", { name: "基板Rxセット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await runScan();
+  await page.getByRole("button", { name: /Rx=.*へ/ }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.getByRole("button", { name: "2θ/ω セット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await runScan();
+  await expect(page.locator(".plot-note")).toContainText("4501 点");
+  await page.getByRole("button", { name: "膜位置へ移動 & ωセット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await runScan();
+  await expect(page.locator(".peak-readout")).toContainText("FWHM");
+  await page.getByRole("button", { name: "整列済みに戻す" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.getByRole("button", { name: "軸位置", exact: true }).click();
+  await page.getByRole("button", { name: "逆格子", exact: true }).click();
+  await page.getByRole("button", { name: "視点リセット" }).click();
+  await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
+
   await page.setViewportSize({ width: 390, height: 844 });
   await page
     .getByRole("navigation", { name: "ワークスペース表示" })

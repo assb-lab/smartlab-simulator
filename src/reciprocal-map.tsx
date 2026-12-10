@@ -1,7 +1,15 @@
 import { createEffect, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
 import { phaseName, type Sample } from "./stack.ts";
 import { type Reflection } from "./crystal.ts";
-import { type ScatteringTriangle, type Vec } from "./geometry.ts";
+import {
+  applyRotation,
+  sampleRotationMatrix,
+  type Pose,
+  type ReciprocalFrame,
+  type SampleMount,
+  type ScatteringTriangle,
+  type Vec,
+} from "./geometry.ts";
 import {
   phaseColor,
   projectQ,
@@ -128,6 +136,9 @@ function ScatteringPlane(props: { triangle: ScatteringTriangle }) {
 export function ReciprocalProjection(props: {
   sample: Sample;
   plane: Projection;
+  frame: ReciprocalFrame;
+  pose: Pose;
+  mount?: SampleMount;
   zoom: MapZoom;
   coplanar: boolean;
   onZoom: (bounds: MapBounds) => void;
@@ -146,6 +157,9 @@ export function ReciprocalProjection(props: {
   const [gesture, setGesture] = createSignal<
     { id: number; start: Pixel; end: Pixel } | undefined
   >();
+  const rotation = createMemo(() =>
+    props.frame === "lab" ? sampleRotationMatrix(props.pose, props.mount) : undefined,
+  );
   const viewport = createMemo(() => {
     const [w, h] = size(),
       l = 45,
@@ -159,13 +173,14 @@ export function ReciprocalProjection(props: {
     if (typeof props.zoom === "object") {
       ({ xmin, xmax, ymin, ymax } = props.zoom);
     } else if (props.zoom === "plan" && props.planned.length) {
+      const rot = rotation();
       let left = Infinity,
         right = -Infinity,
         lower = Infinity,
         upper = -Infinity;
       for (const row of props.planned)
         for (const q of row) {
-          const [x, y] = projectQ(q, props.plane);
+          const [x, y] = projectQ(rot ? applyRotation(rot, q) : q, props.plane);
           left = Math.min(left, x);
           right = Math.max(right, x);
           lower = Math.min(lower, y);
@@ -205,9 +220,9 @@ export function ReciprocalProjection(props: {
     props.lattice.map((r) => ({ r, xy: projectQ(r.q, props.plane) })),
   );
   let observer: ResizeObserver | undefined;
-  // Cache the stationary lattice, grid and axes so motor animation only redraws
-  // the live paths and marker. An offscreen HTML canvas works without WebGL.
-  const background = createMemo(() => {
+  // Cache the grid, limit boundary, blind region and axis labels separately from
+  // the specimen lattice so Live mode can rotate 3D reflections at 60 fps.
+  const backdrop = createMemo(() => {
     const v = viewport(),
       plane = props.plane,
       d = Math.min(devicePixelRatio, 2);
@@ -293,6 +308,18 @@ export function ReciprocalProjection(props: {
     ctx.rotate(-Math.PI / 2);
     ctx.fillText(projectionAxes[plane][1] + " (Å⁻¹)", 0, 0);
     ctx.restore();
+    return base;
+  });
+  const background = createMemo(() => {
+    const gridCanvas = backdrop();
+    if (props.frame === "lab") return gridCanvas;
+    const v = viewport();
+    const base = document.createElement("canvas");
+    base.width = gridCanvas.width;
+    base.height = gridCanvas.height;
+    const ctx = base.getContext("2d")!;
+    ctx.drawImage(gridCanvas, 0, 0);
+    ctx.scale(base.width / v.w, base.height / v.h);
     ctx.save();
     ctx.beginPath();
     ctx.rect(v.X(v.xmin), v.Y(v.ymax), (v.xmax - v.xmin) * v.s, (v.ymax - v.ymin) * v.s);
@@ -316,21 +343,75 @@ export function ReciprocalProjection(props: {
   function draw() {
     if (!canvas) return;
     const v = viewport(),
-      base = background();
+      base = background(),
+      rot = rotation();
     if (canvas.width !== base.width) canvas.width = base.width;
     if (canvas.height !== base.height) canvas.height = base.height;
     const ctx = canvas.getContext("2d")!;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(base, 0, 0);
     ctx.scale(canvas.width / v.w, canvas.height / v.h);
-    const pixel = (q: Vec) => {
+    const framePixel = (q: Vec) => {
       const [x, y] = projectQ(q, props.plane);
       return [v.X(x), v.Y(y)] as const;
     };
+    const pixel = (q: Vec) => framePixel(rot ? applyRotation(rot, q) : q);
     ctx.save();
     ctx.beginPath();
     ctx.rect(v.X(v.xmin), v.Y(v.ymax), v.s * (v.xmax - v.xmin), v.s * (v.ymax - v.ymin));
     ctx.clip();
+    if (rot) {
+      // Draw subtle rotating specimen reference axes (surface in-plane and normal) in Live mode.
+      const guides: Vec[] =
+        props.plane === "xy"
+          ? [
+              [-props.limit, 0, 0],
+              [props.limit, 0, 0],
+              [0, -props.limit, 0],
+              [0, props.limit, 0],
+            ]
+          : [
+              [-props.limit, 0, 0],
+              [props.limit, 0, 0],
+              [0, 0, 0],
+              [0, 0, props.limit],
+            ];
+      ctx.save();
+      ctx.strokeStyle = "#435ea566";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      for (let i = 0; i < guides.length; i += 2) {
+        ctx.moveTo(...pixel(guides[i]));
+        ctx.lineTo(...pixel(guides[i + 1]));
+      }
+      ctx.stroke();
+      ctx.restore();
+      const pad = 6 / v.s;
+      for (const r of props.lattice) {
+        const q3 = applyRotation(rot, r.q);
+        const xy = projectQ(q3, props.plane);
+        if (
+          xy[0] < v.xmin - pad ||
+          xy[0] > v.xmax + pad ||
+          xy[1] < v.ymin - pad ||
+          xy[1] > v.ymax + pad
+        )
+          continue;
+        ctx.fillStyle = phaseColor(props.sample, r.phase);
+        ctx.globalAlpha = 0.72;
+        ctx.beginPath();
+        ctx.arc(
+          v.X(xy[0]),
+          v.Y(xy[1]),
+          Math.min(3.7, Math.max(1.5, 1.25 + 0.42 * Math.log10(1 + r.amplitude))),
+          0,
+          Math.PI * 2,
+        );
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
     for (const [rows, color, width, dash] of [
       [props.axis, "#595959", 1.6, [4, 3]],
       [props.acquired, "#b8480d", 2.6, []],
@@ -396,16 +477,16 @@ export function ReciprocalProjection(props: {
     }
     if (props.showTriangle) {
       const t = props.triangle,
-        o = pixel([0, 0, 0]),
-        tip = pixel(t.q);
+        o = framePixel([0, 0, 0]),
+        tip = framePixel(t.q);
       if (props.plane !== "radial") {
-        const f = pixel(t.outgoing);
-        drawArrow(ctx, pixel(t.centre), o, vectorColors.incident, "kᵢ", -1);
+        const f = framePixel(t.outgoing);
+        drawArrow(ctx, framePixel(t.centre), o, vectorColors.incident, "kᵢ", -1);
         drawArrow(ctx, o, f, vectorColors.outgoing, "kf", 1);
       }
       drawArrow(ctx, o, tip, vectorColors.q, "Q", -1);
     }
-    const [x, y] = pixel(props.triangle.q);
+    const [x, y] = framePixel(props.triangle.q);
     ctx.strokeStyle = "#202e30";
     ctx.lineWidth = 1.6;
     ctx.beginPath();
@@ -438,6 +519,9 @@ export function ReciprocalProjection(props: {
   createEffect(
     () => [
       background(),
+      rotation(),
+      props.lattice,
+      props.sample,
       props.axis,
       props.planned,
       props.acquired,
@@ -460,14 +544,17 @@ export function ReciprocalProjection(props: {
     ];
   }
   function pick([x, y]: Pixel) {
-    const v = viewport();
+    const v = viewport(),
+      rot = rotation();
     let best: Reflection | undefined,
       min = 12,
       depth = Infinity;
-    for (const { r, xy } of projected()) {
+    for (const r of props.lattice) {
+      const q3 = rot ? applyRotation(rot, r.q) : r.q;
+      const xy = projectQ(q3, props.plane);
       if (xy[0] < v.xmin || xy[0] > v.xmax || xy[1] < v.ymin || xy[1] > v.ymax) continue;
       const distance = Math.hypot(v.X(xy[0]) - x, v.Y(xy[1]) - y);
-      const d = Math.hypot(...r.q.map((n, i) => n - props.triangle.q[i]));
+      const d = Math.hypot(...q3.map((n, i) => n - props.triangle.q[i]));
       if (distance < min - 1e-6 || (Math.abs(distance - min) < 1e-6 && d < depth)) {
         best = r;
         min = distance;
@@ -499,7 +586,12 @@ export function ReciprocalProjection(props: {
     <>
       <canvas
         class="recip-projection"
-        aria-label="試料座標系の逆格子マップ。クリックで反射点を選択、ドラッグで範囲を拡大"
+        aria-label={
+          props.frame === "lab"
+            ? "実験室座標系の逆格子マップ（試料回転連動）。クリックで反射点を選択、ドラッグで範囲を拡大"
+            : "試料座標系の逆格子マップ。クリックで反射点を選択、ドラッグで範囲を拡大"
+        }
+        data-frame={props.frame}
         data-view-xmin={viewport().xmin}
         data-view-xmax={viewport().xmax}
         data-view-ymin={viewport().ymin}

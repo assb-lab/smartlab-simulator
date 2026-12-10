@@ -4,7 +4,7 @@ import { gunzipSync } from "node:zlib";
 import test from "node:test";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { Box3, Mesh, Raycaster, Vector3, type Object3D } from "three";
-import { flat, geometry, type Vec } from "../src/geometry.ts";
+import { flat, geometry, Z_HALF_CUT, type Vec } from "../src/geometry.ts";
 import { bindRig } from "../src/rig.ts";
 
 function visibleMeshes(root: Object3D) {
@@ -47,7 +47,7 @@ test("shipped GLB focal points and sample surface follow diffraction geometry in
     const g = geometry(pose);
     compare(focus.getWorldPosition(new Vector3()).multiplyScalar(-1 / 0.3), g.ki);
     compare(detector.getWorldPosition(new Vector3()).multiplyScalar(1 / 0.3), g.kf);
-    compare(surface.getWorldPosition(new Vector3()), [0, 0, pose.z / 1000]);
+    compare(surface.getWorldPosition(new Vector3()), [0, 0, (pose.z - Z_HALF_CUT) / 1000]);
     compare(new Vector3(0, 1, 0).transformDirection(surface.matrixWorld), g.normal);
   }
 });
@@ -130,11 +130,11 @@ test("the Z housing sits at the lower right of the holder when viewed from the f
   assert.ok(extent.z > extent.y && extent.x > 0 && extent.y > 0);
   assert.equal(rig.zMotor.parent, rig.zBase);
   const fixed = position(rig.zMotor);
-  for (const z of [-2, 0, 2]) {
+  for (const z of [-2, 0, Z_HALF_CUT, 2, 4]) {
     rig.apply({ ...flat, z });
     scene.updateMatrixWorld(true);
     assert.ok(position(rig.zMotor).distanceTo(fixed) < 1e-9);
-    assert.ok(position(sample).distanceTo(new Vector3(0, z / 1000, 0)) < 1e-9);
+    assert.ok(position(sample).distanceTo(new Vector3(0, (z - Z_HALF_CUT) / 1000, 0)) < 1e-9);
   }
 });
 

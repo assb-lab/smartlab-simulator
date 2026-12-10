@@ -1,4 +1,5 @@
 import {
+  alignedMount,
   axes,
   asinDeg,
   flat,
@@ -6,8 +7,10 @@ import {
   K_ALPHA1,
   rad,
   rotZ,
+  Z_HALF_CUT,
   type Axis,
   type Pose,
+  type SampleMount,
   type Vec,
   validatePose,
 } from "./geometry.ts";
@@ -127,6 +130,9 @@ export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics
     case "symmetric":
       base.twoTheta = peak;
       base.omega = peak / 2;
+      start = 10;
+      end = 100;
+      points = 4501;
       break;
     case "grazing":
       base.omega = 0.3;
@@ -171,8 +177,9 @@ export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics
       points = 401;
       break;
     case "height":
-      start = -0.24;
-      end = 0.24;
+      start = Z_HALF_CUT - 0.5;
+      end = Z_HALF_CUT + 0.5;
+      points = 101;
       break;
     case "rsm":
       base.omega = peak / 2;
@@ -199,7 +206,14 @@ export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics
     rows: 31,
     acquisition: "continuous",
     range: "absolute",
-    step: mode === "inplane" ? 0.016 : undefined,
+    step:
+      mode === "inplane"
+        ? 0.016
+        : mode === "symmetric"
+          ? 0.02
+          : mode === "height"
+            ? 0.01
+            : undefined,
     speed: mode === "height" ? 0.1 : 3,
     dwell: 1,
     slit: 0.1,
@@ -304,14 +318,15 @@ export function measure(
   sample: Sample,
   spectrum: Spectrum,
   slit = 0.1,
+  mount: SampleMount = alignedMount,
 ): ScanPoint {
-  const g = geometry(point.pose);
+  const g = geometry(point.pose, K_ALPHA1, mount);
   return {
     ...point,
     q: g.q,
     alpha: g.alpha,
     beta: g.beta,
-    rate: intensity(point.pose, sample, spectrum, slit),
+    rate: intensity(point.pose, sample, spectrum, slit, mount),
   };
 }
 // Exact flat-mount inverse with equal incident and exit angles. Resolve both detector branches.

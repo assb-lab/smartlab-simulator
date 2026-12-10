@@ -1,6 +1,8 @@
 import { reflections, type Reflection, type Sample } from "./crystal.ts";
 import {
+  alignedMount,
   axes,
+  crystalPose,
   flat,
   geometry,
   K_ALPHA1,
@@ -8,6 +10,7 @@ import {
   scale,
   validatePose,
   type Pose,
+  type SampleMount,
   type Vec,
 } from "./geometry.ts";
 import { bisectVector, planSummary, scanPoseAt, type Plan, type ScanPoint } from "./scans.ts";
@@ -71,7 +74,7 @@ export function reflectionPose(r: Reflection, wavelength: number): Pose {
 export type QRows = Vec[][];
 const maxColumns = 250,
   maxRows = 100;
-export function plannedTrace(plan: Plan, wavelength: number) {
+export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount = alignedMount) {
   const rows: QRows = [];
   try {
     const summary = planSummary(plan);
@@ -87,7 +90,7 @@ export function plannedTrace(plan: Plan, wavelength: number) {
             ? summary.end
             : summary.start + Math.sign(summary.end - summary.start) * summary.step * index;
         const p = scanPoseAt(plan, x, row);
-        line.push(geometry(p, wavelength).q);
+        line.push(geometry(p, wavelength, mount).q);
       }
       rows.push(line);
     }
@@ -97,7 +100,7 @@ export function plannedTrace(plan: Plan, wavelength: number) {
   }
 }
 
-export function axisTrace(plan: Plan, wavelength: number): QRows {
+export function axisTrace(plan: Plan, wavelength: number, mount: SampleMount = alignedMount): QRows {
   const { min, max } = axes[plan.axis];
   const rows: QRows = [];
   const values = Array.from({ length: 181 }, (_, i) => min + ((max - min) * i) / 180);
@@ -107,7 +110,7 @@ export function axisTrace(plan: Plan, wavelength: number): QRows {
     try {
       const row = plan.mode === "rsm" ? (plan.rows - 1) / 2 : 0;
       const p = scanPoseAt(plan, x, row);
-      line.push(geometry(p, wavelength).q);
+      line.push(geometry(p, wavelength, mount).q);
     } catch {
       if (line.length) rows.push(line);
       line = [];
@@ -147,6 +150,11 @@ export function projectQ([x, y, z]: Vec, plane: Projection): [number, number] {
 export type MapBounds = { xmin: number; xmax: number; ymin: number; ymax: number };
 export type MapZoom = "full" | "plan" | MapBounds;
 export const vectorColors = { incident: "#ba5400", outgoing: "#007384", q: "#751d83" } as const;
+
+export function isSampleHorizontal(p: Pose, mount: SampleMount = alignedMount) {
+  const cp = crystalPose(p, mount);
+  return Math.abs(cp.chi) < 1e-6 && Math.abs(cp.rx) < 1e-6 && Math.abs(cp.ry) < 1e-6;
+}
 
 // In the upper coplanar section Qy = 0, an incident or exit direction runs
 // through the specimen when Q lies inside either circle of radius k centred at ±k.

@@ -30,6 +30,16 @@
   font: 11px var(--mono);
   color: var(--muted);
 }
+.recip-title-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.stage-foot-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .recip-collapse {
   padding: 3px 8px;
   font-size: 11px;
