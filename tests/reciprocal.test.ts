@@ -22,6 +22,7 @@ import {
   accessibleReflections,
   axisTrace,
   coplanarBlind,
+  isOnOpticalPlane,
   isSampleHorizontal,
   measuredTrace,
   plannedTrace,
@@ -179,6 +180,9 @@ test("Live lab-frame mode rotates 3D reciprocal lattice points with sample axes 
 
   // Rotating phi moves an in-plane reflection from +Y into the XZ plane (Qy -> 0).
   const si022 = silicon.find((r) => r.hkl.join(",") === "0,2,2")!;
+  const si02m2 = silicon.find((r) => r.hkl.join(",") === "0,2,-2")!;
+  const si400 = silicon.find((r) => r.hkl.join(",") === "4,0,0")!;
+  assert.ok(si022 && si02m2 && si400);
   assert.ok(Math.abs(si022.q[0]) < 1e-8 && si022.q[1] > 3);
   const phiRotated = toReciprocalFrame(si022.q, { ...flat, phi: 90 }, "lab");
   assert.ok(phiRotated[0] > 3 && Math.abs(phiRotated[1]) < 1e-8);
@@ -186,4 +190,33 @@ test("Live lab-frame mode rotates 3D reciprocal lattice points with sample axes 
   // Tilting chi=90 brings the in-plane +Y reflection up onto laboratory +Z.
   const chiRotated = toReciprocalFrame(si022.q, { ...flat, chi: 90 }, "lab");
   assert.ok(chiRotated[2] > 3 && Math.abs(chiRotated[1]) < 1e-8);
+
+  // Live optical-plane filtering plots only reflections on the active scattering plane.
+  // Out-of-plane (xz, Qy = 0): at phi=0, (400) and (02-2) lie on the plane while (220) and (022) do not.
+  assert.equal(isOnOpticalPlane(toReciprocalFrame(si400.q, flat, "lab"), "xz", false), true);
+  assert.equal(isOnOpticalPlane(toReciprocalFrame(si02m2.q, flat, "lab"), "xz", false), true);
+  assert.equal(isOnOpticalPlane(toReciprocalFrame(si220.q, flat, "lab"), "xz", false), false);
+  assert.equal(isOnOpticalPlane(toReciprocalFrame(si022.q, flat, "lab"), "xz", false), false);
+
+  // Rotating phi=45 brings Si (220) onto the Qy=0 optical plane and moves (02-2) off it.
+  const phi45 = { ...flat, phi: 45 };
+  assert.equal(isOnOpticalPlane(toReciprocalFrame(si220.q, phi45, "lab"), "xz", false), true);
+  assert.equal(isOnOpticalPlane(toReciprocalFrame(si02m2.q, phi45, "lab"), "xz", false), false);
+
+  // Tilting Rx moves the (400) out-of-plane peak off the Qy=0 optical plane.
+  assert.equal(
+    isOnOpticalPlane(toReciprocalFrame(si400.q, { ...flat, rx: 2 }, "lab"), "xz", false),
+    false,
+  );
+  // Tilting chi=90 brings the in-plane +Y reflection (022) onto the Qy=0 optical plane.
+  assert.equal(isOnOpticalPlane(chiRotated, "xz", false), true);
+
+  // In-plane (xy, Qz = 0): only Qz≈0 reflections appear; tilting chi moves them off the plane.
+  assert.equal(isOnOpticalPlane(toReciprocalFrame(si022.q, flat, "lab"), "xy", true), true);
+  assert.equal(isOnOpticalPlane(toReciprocalFrame(si400.q, flat, "lab"), "xy", true), false);
+  assert.equal(isOnOpticalPlane(toReciprocalFrame(si220.q, flat, "lab"), "xy", true), false);
+  assert.equal(
+    isOnOpticalPlane(toReciprocalFrame(si022.q, { ...flat, chi: 10 }, "lab"), "xy", true),
+    false,
+  );
 });

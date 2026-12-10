@@ -156,6 +156,28 @@ export function isSampleHorizontal(p: Pose, mount: SampleMount = alignedMount) {
   return Math.abs(cp.chi) < 1e-6 && Math.abs(cp.rx) < 1e-6 && Math.abs(cp.ry) < 1e-6;
 }
 
+/** Half-thickness (Å⁻¹) of the optical scattering-plane slice shown in Live mode. */
+export const LIVE_SLICE_TOLERANCE = 0.06;
+
+/**
+ * Orthogonal distance (Å⁻¹) from the active optical scattering plane in laboratory
+ * coordinates: Qy = 0 for out-of-plane sections (xz, out-of-plane radial) and
+ * Qz = 0 for in-plane sections (xy, in-plane radial).
+ */
+export function opticalPlaneDistance(qLab: Vec, plane: Projection, inPlaneOptics = false): number {
+  if (plane === "xy" || (plane === "radial" && inPlaneOptics)) return Math.abs(qLab[2]);
+  return Math.abs(qLab[1]);
+}
+
+export function isOnOpticalPlane(
+  qLab: Vec,
+  plane: Projection,
+  inPlaneOptics = false,
+  tolerance = LIVE_SLICE_TOLERANCE,
+): boolean {
+  return opticalPlaneDistance(qLab, plane, inPlaneOptics) <= tolerance;
+}
+
 // In the upper coplanar section Qy = 0, an incident or exit direction runs
 // through the specimen when Q lies inside either circle of radius k centred at ±k.
 export function coplanarBlind(qx: number, qz: number, wavelength: number) {

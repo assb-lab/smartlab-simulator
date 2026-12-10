@@ -8,6 +8,7 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import {
   alignedMount,
+  applyRotation,
   axes,
   geometry,
   K_ALPHA1,
@@ -29,7 +30,9 @@ import {
   accessibleReflections,
   axisTrace,
   coplanarBlind,
+  isOnOpticalPlane,
   isSampleHorizontal,
+  LIVE_SLICE_TOLERANCE,
   measuredTrace,
   phaseColor,
   plannedTrace,
@@ -377,9 +380,9 @@ export function Instrument(props: {
       let nearest: Reflection | undefined,
         min = 11;
       for (const point of points()) {
-        const screen = toThree(
-          toReciprocalFrame(point.q, props.pose, mapFrame(), mount()),
-        ).project(camera);
+        const q = toReciprocalFrame(point.q, props.pose, mapFrame(), mount());
+        if (liveMap() && !isOnOpticalPlane(q, projection(), props.plan.optics.inPlane)) continue;
+        const screen = toThree(q).project(camera);
         if (Math.abs(screen.z) > 1) continue;
         const x = bounds.left + ((1 + screen.x) * bounds.width) / 2;
         const y = bounds.top + ((1 - screen.y) * bounds.height) / 2;
@@ -519,14 +522,31 @@ export function Instrument(props: {
         sphere.scale.setScalar(k / radius);
         sphere.position.copy(toThree(triangle().centre));
         sampleGuide.visible = liveMap();
-        if (liveMap()) {
-          const [ex, ey, ez] = sampleRotationMatrix(p, m);
-          sampleGroup.matrix.makeBasis(toThree(ex), toThree(ez), toThree(scale(ey, -1)));
+        const rot = liveMap() ? sampleRotationMatrix(p, m) : undefined;
+        if (rot) {
+          sampleGroup.matrix.makeBasis(toThree(rot[0]), toThree(rot[2]), toThree(scale(rot[1], -1)));
         } else {
           sampleGroup.matrix.identity();
         }
         sampleGroup.matrixWorldNeedsUpdate = true;
-        if (points() !== previousPoints) {
+        if (rot) {
+          // In Live mode, plot only reciprocal lattice points lying on the active optical plane.
+          previousPoints = undefined;
+          const positions: number[] = [],
+            colors: number[] = [];
+          const plane = projection(),
+            inPlane = props.plan.optics.inPlane;
+          for (const r of points()) {
+            const qLab = applyRotation(rot, r.q);
+            if (!isOnOpticalPlane(qLab, plane, inPlane)) continue;
+            positions.push(...toThree(r.q).toArray());
+            colors.push(...new THREE.Color(phaseColor(props.sample, r.phase)).toArray());
+          }
+          lattice.geometry.dispose();
+          lattice.geometry = new THREE.BufferGeometry();
+          lattice.geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+          lattice.geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+        } else if (points() !== previousPoints) {
           previousPoints = points();
           const positions: number[] = [],
             colors: number[] = [];
@@ -549,8 +569,13 @@ export function Instrument(props: {
           lines[i].geometry.dispose();
           lines[i].geometry = new THREE.BufferGeometry().setFromPoints(vertices);
         });
-        marker.visible = !!selection();
-        if (selection()) marker.position.copy(toThree(selection()!.q));
+        const sel = selection();
+        const selVisible =
+          !!sel &&
+          (!rot ||
+            isOnOpticalPlane(applyRotation(rot, sel.q), projection(), props.plan.optics.inPlane));
+        marker.visible = selVisible;
+        if (selVisible && sel) marker.position.copy(toThree(sel.q));
         const t = triangle();
         for (const [i, v] of [t.incident, t.outgoing, t.q].entries()) {
           const arrow = triangleArrows[i],
@@ -684,6 +709,8 @@ export function Instrument(props: {
       beam(),
       ewald(),
       liveMap(),
+      projection(),
+      props.plan.optics.inPlane,
       showTriangle(),
       labels(),
       stageFocus(),
@@ -917,7 +944,13 @@ export function Instrument(props: {
                 </select>
               </label>
               <span class="recip-limit">
-                上面反射 · |Q| ≤ {qLimit(wavelength()).toFixed(3)} Å⁻¹
+                {liveMap()
+                  ? `光学面上（${
+                      projection() === "xy" || (projection() === "radial" && props.plan.optics.inPlane)
+                        ? "|Qz|"
+                        : "|Qy|"
+                    } ≤ ${LIVE_SLICE_TOLERANCE}） · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`
+                  : `上面反射 · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`}
               </span>
             </div>
             <div class="recip-plot">
@@ -926,6 +959,7 @@ export function Instrument(props: {
                 frame={mapFrame()}
                 pose={props.pose}
                 mount={mount()}
+                inPlaneOptics={props.plan.optics.inPlane}
                 coplanar={showCoplanarBlind()}
                 zoom={zoom()}
                 onZoom={setZoom}

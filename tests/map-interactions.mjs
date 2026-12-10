@@ -158,12 +158,15 @@ export async function checkMapInteractions(page) {
   await page.getByRole("button", { name: "逆格子3Dを縮小" }).click();
   await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
 
-  // Verify Live mode (lab-frame 3D rotation synced with sample axes) in both 2D and 3D views.
+  // Verify Live mode (lab-frame 3D rotation & optical-plane slicing) in both 2D and 3D views.
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
   await projection.selectOption("xy");
+  const allCount = Number(await canvas.getAttribute("data-visible-count"));
   await map.getByRole("button", { name: "Live", exact: true }).click();
   await expect(canvas).toHaveAttribute("data-frame", "lab");
   await expect(page.locator(".stage-head")).toContainText("実験室座標系（Live）");
+  const liveXyCount = Number(await canvas.getAttribute("data-visible-count"));
+  assert.ok(liveXyCount > 0 && liveXyCount < allCount, "Live xy shows only in-plane peaks");
   const live2dBefore = await canvasFrame(canvas);
   const live3dBefore = await canvasFrame(stage);
   await page.getByLabel("φ 試料面内回転", { exact: true }).fill("35");
@@ -173,6 +176,14 @@ export async function checkMapInteractions(page) {
   assert.notDeepEqual(live3dBefore, await canvasFrame(stage));
   await projection.selectOption("xz");
   await expect(legend).toBeVisible();
+  await expect(map).toContainText("光学面上（|Qy|");
+  // At phi=35°, most off-axis peaks are off the Qy=0 optical plane; rotating to phi=45° brings {220}/{111} onto it.
+  const liveXzPhi35 = Number(await canvas.getAttribute("data-visible-count"));
+  await page.getByLabel("φ 試料面内回転", { exact: true }).fill("45");
+  await page.getByLabel("φ 試料面内回転", { exact: true }).press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  const liveXzPhi45 = Number(await canvas.getAttribute("data-visible-count"));
+  assert.ok(liveXzPhi45 > liveXzPhi35 && liveXzPhi45 < allCount, "phi=45 brings peaks onto Qy=0");
   await page.getByLabel("χ 試料傾斜", { exact: true }).fill("20");
   await page.getByLabel("χ 試料傾斜", { exact: true }).press("Enter");
   await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });

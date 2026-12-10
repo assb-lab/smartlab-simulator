@@ -11,6 +11,9 @@ import {
   type Vec,
 } from "./geometry.ts";
 import {
+  isOnOpticalPlane,
+  LIVE_SLICE_TOLERANCE,
+  opticalPlaneDistance,
   phaseColor,
   projectQ,
   projectionAxes,
@@ -139,6 +142,7 @@ export function ReciprocalProjection(props: {
   frame: ReciprocalFrame;
   pose: Pose;
   mount?: SampleMount;
+  inPlaneOptics?: boolean;
   zoom: MapZoom;
   coplanar: boolean;
   onZoom: (bounds: MapBounds) => void;
@@ -388,8 +392,13 @@ export function ReciprocalProjection(props: {
       ctx.stroke();
       ctx.restore();
       const pad = 6 / v.s;
+      const inPlane = Boolean(props.inPlaneOptics);
+      let visibleCount = 0;
       for (const r of props.lattice) {
         const q3 = applyRotation(rot, r.q);
+        const offPlane = opticalPlaneDistance(q3, props.plane, inPlane);
+        if (offPlane > LIVE_SLICE_TOLERANCE) continue;
+        visibleCount++;
         const xy = projectQ(q3, props.plane);
         if (
           xy[0] < v.xmin - pad ||
@@ -399,7 +408,7 @@ export function ReciprocalProjection(props: {
         )
           continue;
         ctx.fillStyle = phaseColor(props.sample, r.phase);
-        ctx.globalAlpha = 0.72;
+        ctx.globalAlpha = 0.25 + 0.65 * (1 - offPlane / LIVE_SLICE_TOLERANCE);
         ctx.beginPath();
         ctx.arc(
           v.X(xy[0]),
@@ -411,6 +420,9 @@ export function ReciprocalProjection(props: {
         ctx.fill();
       }
       ctx.globalAlpha = 1;
+      canvas.dataset.visibleCount = String(visibleCount);
+    } else {
+      canvas.dataset.visibleCount = String(props.lattice.length);
     }
     for (const [rows, color, width, dash] of [
       [props.axis, "#595959", 1.6, [4, 3]],
@@ -458,22 +470,25 @@ export function ReciprocalProjection(props: {
       }
     }
     if (props.selected) {
-      const p = pixel(props.selected.q);
-      ctx.strokeStyle = "#173c56";
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.arc(...p, 7, 0, 2 * Math.PI);
-      ctx.stroke();
-      const label =
-        phaseName(props.sample, props.selected.phase) + " (" + props.selected.hkl.join(" ") + ")";
-      ctx.font = "600 11px system-ui, sans-serif";
-      const width = ctx.measureText(label).width;
-      const tx = p[0] + width + 13 > v.X(v.xmax) ? p[0] - width - 10 : p[0] + 10;
-      const ty = p[1] < v.Y(v.ymax) + 15 ? p[1] + 16 : p[1] - 8;
-      ctx.fillStyle = "#fffffff0";
-      ctx.fillRect(tx - 3, ty - 11, width + 6, 15);
-      ctx.fillStyle = "#263d46";
-      ctx.fillText(label, tx, ty);
+      const selectedQ = rot ? applyRotation(rot, props.selected.q) : props.selected.q;
+      if (!rot || isOnOpticalPlane(selectedQ, props.plane, Boolean(props.inPlaneOptics))) {
+        const p = framePixel(selectedQ);
+        ctx.strokeStyle = "#173c56";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(...p, 7, 0, 2 * Math.PI);
+        ctx.stroke();
+        const label =
+          phaseName(props.sample, props.selected.phase) + " (" + props.selected.hkl.join(" ") + ")";
+        ctx.font = "600 11px system-ui, sans-serif";
+        const width = ctx.measureText(label).width;
+        const tx = p[0] + width + 13 > v.X(v.xmax) ? p[0] - width - 10 : p[0] + 10;
+        const ty = p[1] < v.Y(v.ymax) + 15 ? p[1] + 16 : p[1] - 8;
+        ctx.fillStyle = "#fffffff0";
+        ctx.fillRect(tx - 3, ty - 11, width + 6, 15);
+        ctx.fillStyle = "#263d46";
+        ctx.fillText(label, tx, ty);
+      }
     }
     if (props.showTriangle) {
       const t = props.triangle,
@@ -520,6 +535,7 @@ export function ReciprocalProjection(props: {
     () => [
       background(),
       rotation(),
+      props.inPlaneOptics,
       props.lattice,
       props.sample,
       props.axis,
@@ -545,12 +561,14 @@ export function ReciprocalProjection(props: {
   }
   function pick([x, y]: Pixel) {
     const v = viewport(),
-      rot = rotation();
+      rot = rotation(),
+      inPlane = Boolean(props.inPlaneOptics);
     let best: Reflection | undefined,
       min = 12,
       depth = Infinity;
     for (const r of props.lattice) {
       const q3 = rot ? applyRotation(rot, r.q) : r.q;
+      if (rot && !isOnOpticalPlane(q3, props.plane, inPlane)) continue;
       const xy = projectQ(q3, props.plane);
       if (xy[0] < v.xmin || xy[0] > v.xmax || xy[1] < v.ymin || xy[1] > v.ymax) continue;
       const distance = Math.hypot(v.X(xy[0]) - x, v.Y(xy[1]) - y);
