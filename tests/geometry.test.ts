@@ -85,7 +85,14 @@ test("Si radial and offset azimuth reproduce both in-plane examples from guide p
   ]) {
     close(target, expected, 0.004);
     const p = { ...plan.base, phi: target / 2 + offset, twoThetaChi: target };
-    const scan = { ...plan, base: p, start: target - 0.5, end: target + 0.5, points: 101 };
+    const scan = {
+      ...plan,
+      base: p,
+      start: target - 0.5,
+      end: target + 0.5,
+      step: undefined,
+      points: 101,
+    };
     const ds = planPoints(scan).map((pt) => measure(pt, "silicon", "ka1"));
     close(ds.reduce((a, b) => (a.rate > b.rate ? a : b)).x, target, 0.02);
     assert.ok(ds[50].rate > 30 * ds[0].rate);

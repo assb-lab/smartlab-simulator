@@ -1,13 +1,36 @@
 import { bindRig } from "./rig.ts";
 import modelUrl from "../models/smartlab.glb.gz?url";
-import { createEffect, createSignal, onCleanup, onSettled } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
-import { geometry, K_ALPHA1, labToSample, type Pose, type Vec } from "./geometry.ts";
-import { reflections, type Sample } from "./crystal.ts";
-import { opticalTrains, type OpticalTrain, type ScanPoint } from "./scans.ts";
+import {
+  axes,
+  geometry,
+  K_ALPHA1,
+  K_ALPHA2,
+  labToSample,
+  type Pose,
+  type Vec,
+} from "./geometry.ts";
+import { type Phase, type Reflection, type Sample } from "./crystal.ts";
+import { modes, opticalTrains, type Plan, type OpticalTrain, type ScanPoint } from "./scans.ts";
+
+import type { Spectrum } from "./intensity.ts";
+import {
+  accessibleReflections,
+  axisTrace,
+  measuredTrace,
+  phaseColors,
+  plannedTrace,
+  qLimit,
+  reflectionPose,
+  type Projection,
+  type QRows,
+} from "./reciprocal.ts";
+import { ReciprocalProjection } from "./reciprocal-map";
+import "./reciprocal.css";
 
 export type View = "goniometer" | "instrument" | "sample" | "optics" | "reciprocal";
 const views: Record<View, string> = {
@@ -41,6 +64,11 @@ export function Instrument(props: {
   train: OpticalTrain;
   sample: Sample;
   path: ScanPoint[];
+  plan: Plan;
+  spectrum: Spectrum;
+  pathSpectrum?: Spectrum;
+  onMove: (target: Pose) => void;
+  movingDisabled?: boolean;
   view: View;
   onView: (v: View) => void;
 }) {
@@ -52,6 +80,73 @@ export function Instrument(props: {
   const opticsSide = () => (opticFocus() === "incident" ? "incident" : "receiving");
   const [beam, setBeam] = createSignal(true);
   const [ewald, setEwald] = createSignal(false);
+  const [projection, setProjection] = createSignal<Projection>(
+    props.train === "inPlane" ? "xy" : "xz",
+  );
+  createEffect(
+    () => props.train,
+    (train) => {
+      setProjection(train === "inPlane" ? "xy" : "xz");
+    },
+  );
+  const [zoomPlan, setZoomPlan] = createSignal(false);
+  const [line, setLine] = createSignal<"ka1" | "ka2">("ka1");
+  const wavelength = createMemo(() =>
+    props.spectrum === "doublet" && line() === "ka2" ? K_ALPHA2 : K_ALPHA1,
+  );
+  const [axisVisible, setAxisVisible] = createSignal(true),
+    [planVisible, setPlanVisible] = createSignal(true),
+    [dataVisible, setDataVisible] = createSignal(true);
+  const [expanded, setExpanded] = createSignal(true);
+  const [phase, setPhase] = createSignal<Phase | "all">("all");
+  const phases = createMemo<Phase[]>(() =>
+    props.sample === "film" ? ["STO", "SRO", "LCO"] : ["Si"],
+  );
+  const shownPhase = () => (phases().includes(phase() as Phase) ? phase() : "all");
+  const points = createMemo(() =>
+    accessibleReflections(props.sample, wavelength())
+      .filter((r) => shownPhase() === "all" || shownPhase() === r.phase)
+      .sort((a, b) => Math.hypot(...a.q) - Math.hypot(...b.q)),
+  );
+  const [clicked, setClicked] = createSignal<Reflection>();
+  const selection = createMemo(() => {
+    const list = points(),
+      last = clicked();
+    if (last && list.includes(last)) return last;
+    const q = geometry(props.plan.base, wavelength()).q;
+    let closest = list[0],
+      min = Infinity;
+    for (const r of list) {
+      const distance = Math.hypot(r.q[0] - q[0], r.q[1] - q[1], r.q[2] - q[2]);
+      if (distance < min) {
+        min = distance;
+        closest = r;
+      }
+    }
+    return closest;
+  });
+  const axisPath = createMemo(() => (axisVisible() ? axisTrace(props.plan, wavelength()) : []));
+  const scanPath = createMemo(() =>
+    planVisible() ? plannedTrace(props.plan, wavelength()) : { rows: [], error: "" },
+  );
+  const dataPath = createMemo(() =>
+    dataVisible() && (wavelength() === K_ALPHA1 || props.pathSpectrum === "doublet")
+      ? measuredTrace(props.path, wavelength())
+      : [],
+  );
+  const currentQ = createMemo(() => geometry(props.pose, wavelength()).q);
+  const axisLabel = () =>
+    props.plan.mode === "single" ? axes[props.plan.axis].symbol : modes[props.plan.mode].label;
+  const target = createMemo(() => {
+    const r = selection();
+    if (r) {
+      try {
+        return reflectionPose(r, wavelength());
+      } catch {
+        return undefined;
+      }
+    }
+  });
   let refresh = () => {},
     home = () => {},
     dispose = () => {};
@@ -97,7 +192,7 @@ export function Instrument(props: {
       for (const c of callouts) {
         const v = c.anchor.localToWorld(c.local.clone()).project(camera);
         c.element.hidden =
-          !labels() ||
+          (!labels() && c.view !== "reciprocal") ||
           props.view !== c.view ||
           (c.detail !== undefined && stageFocus() !== c.detail) ||
           Math.abs(v.x) > 0.95 ||
@@ -149,7 +244,7 @@ export function Instrument(props: {
     );
     sphereGeometry.dispose();
     qscene.add(sphere);
-    const axesHelper = new THREE.AxesHelper(2.2);
+    const axesHelper = new THREE.AxesHelper(qLimit(K_ALPHA1));
     qscene.add(axesHelper);
     const qArrow = new THREE.ArrowHelper(
       new THREE.Vector3(0, 1, 0),
@@ -160,14 +255,52 @@ export function Instrument(props: {
       0.08,
     );
     qscene.add(qArrow);
-    const pointMaterial = new THREE.PointsMaterial({ size: 0.051, vertexColors: true });
+    const pointMaterial = new THREE.PointsMaterial({
+      size: 3.1,
+      sizeAttenuation: false,
+      toneMapped: false,
+      vertexColors: true,
+    });
     const lattice = new THREE.Points(new THREE.BufferGeometry(), pointMaterial);
     qscene.add(lattice);
-    const trajectory = new THREE.Line(
-      new THREE.BufferGeometry(),
-      new THREE.LineBasicMaterial({ color: 0xb24a1b }),
+    let pointerStart: [number, number] | undefined;
+    renderer.domElement.addEventListener("pointerdown", (event) => {
+      pointerStart = [event.clientX, event.clientY];
+    });
+    renderer.domElement.addEventListener("pointerup", (event) => {
+      if (
+        props.view !== "reciprocal" ||
+        !pointerStart ||
+        Math.hypot(event.clientX - pointerStart[0], event.clientY - pointerStart[1]) > 4
+      )
+        return;
+      const bounds = renderer.domElement.getBoundingClientRect();
+      let nearest: Reflection | undefined,
+        min = 11;
+      for (const point of points()) {
+        const screen = toThree(point.q).project(camera);
+        if (Math.abs(screen.z) > 1) continue;
+        const x = bounds.left + ((1 + screen.x) * bounds.width) / 2;
+        const y = bounds.top + ((1 - screen.y) * bounds.height) / 2;
+        const distance = Math.hypot(event.clientX - x, event.clientY - y);
+        if (distance < min) {
+          nearest = point;
+          min = distance;
+        }
+      }
+      if (nearest) setClicked(nearest);
+    });
+    const lines = [0x697d84, 0xb54d33, 0x105593].map(
+      (color) =>
+        new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color })),
     );
-    qscene.add(trajectory);
+    qscene.add(...lines);
+    const marker = new THREE.Mesh(
+      new THREE.SphereGeometry(0.095, 12, 8),
+      new THREE.MeshBasicMaterial({ color: 0x182e38 }),
+    );
+    qscene.add(marker);
+    const previousLines: (QRows | undefined)[] = [];
     let rig: ReturnType<typeof bindRig> | undefined;
     const motorFinishes: {
       mesh: THREE.Mesh;
@@ -178,8 +311,7 @@ export function Instrument(props: {
     let trackedArm: THREE.Object3D | undefined;
     const previousArmMatrix = new THREE.Matrix4();
     let previousView: View | undefined,
-      previousSample: Sample | undefined,
-      previousPath: ScanPoint[] | undefined,
+      previousPoints: Reflection[] | undefined,
       alive = true;
     home = () => {
       const v = props.view;
@@ -204,8 +336,8 @@ export function Instrument(props: {
               ],
         optics: opticsCameras[opticFocus()],
         reciprocal: [
-          [7.8, 7, 12],
-          [0, 0, 0],
+          [16, 15, 24],
+          [0, 2, 0],
         ],
       };
       const [eye, target] = configurations[v].map((x) => new THREE.Vector3().fromArray(x));
@@ -219,6 +351,7 @@ export function Instrument(props: {
       }
       const aspect = camera.aspect;
       const fit = Math.max(1, (v === "optics" ? 1.85 : 1.45) / aspect);
+      controls.maxDistance = v === "reciprocal" ? 100 : 18;
       controls.target.copy(target);
       camera.position.copy(eye).sub(controls.target).multiplyScalar(fit).add(controls.target);
       controls.update();
@@ -238,7 +371,9 @@ export function Instrument(props: {
               " の順に装着"
           : v === "optics"
             ? "入射光学系。" + opticalTrains[props.train].incident
-            : "SmartLab 3Dモデル。ドラッグで回転、ホイールで拡大",
+            : v === "reciprocal"
+              ? "試料座標系の三次元逆格子マップ。ドラッグで回転"
+              : "SmartLab 3Dモデル。ドラッグで回転、ホイールで拡大",
       );
       if (instrument) instrument.visible = v !== "reciprocal";
       if (rig) {
@@ -275,30 +410,35 @@ export function Instrument(props: {
       receiver.setDirection(toThree(g.kf));
       if (v === "reciprocal") {
         sphere.visible = ewald();
-        sphere.position.copy(toThree(labToSample(g.ki, p))).multiplyScalar(-radius);
-        if (props.sample !== previousSample) {
-          previousSample = props.sample;
+        const k = (2 * Math.PI) / wavelength();
+        sphere.scale.setScalar(k / radius);
+        sphere.position.copy(toThree(labToSample(g.ki, p))).multiplyScalar(-k);
+        if (points() !== previousPoints) {
+          previousPoints = points();
           const positions: number[] = [],
             colors: number[] = [];
-          const palette = { Si: 0x066f78, STO: 0x087e82, SRO: 0xcc732c, LCO: 0x6154ab };
-          for (const r of reflections(props.sample)) {
-            if (Math.hypot(...r.q) > 5.4) continue;
+          for (const r of points()) {
             positions.push(...toThree(r.q).toArray());
-            colors.push(...new THREE.Color(palette[r.phase]).toArray());
+            colors.push(...new THREE.Color(phaseColors[r.phase]).toArray());
           }
           lattice.geometry.dispose();
           lattice.geometry = new THREE.BufferGeometry();
           lattice.geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
           lattice.geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
         }
-        if (previousPath !== props.path) {
-          previousPath = props.path;
-          trajectory.geometry.dispose();
-          trajectory.geometry = new THREE.BufferGeometry().setFromPoints(
-            props.path.map((d) => toThree(d.q)),
-          );
-        }
-        const q = toThree(g.q);
+        [axisPath(), dataPath(), scanPath().rows].forEach((rows, i) => {
+          if (rows === previousLines[i]) return;
+          previousLines[i] = rows;
+          const vertices: THREE.Vector3[] = [];
+          for (const row of rows)
+            for (let j = 1; j < row.length; j++)
+              vertices.push(toThree(row[j - 1]), toThree(row[j]));
+          lines[i].geometry.dispose();
+          lines[i].geometry = new THREE.BufferGeometry().setFromPoints(vertices);
+        });
+        marker.visible = !!selection();
+        if (selection()) marker.position.copy(toThree(selection()!.q));
+        const q = toThree(currentQ());
         qArrow.visible = q.length() > 1e-7;
         if (qArrow.visible) {
           qArrow.setLength(q.length(), 0.14, 0.07);
@@ -349,6 +489,9 @@ export function Instrument(props: {
         host.appendChild(element);
         callouts.push({ view, element, anchor, local: toThree(xyz), detail });
       }
+      label("reciprocal", qscene, [7.7, 0, 0], "Qx");
+      label("reciprocal", qscene, [0, 7.7, 0], "Qy");
+      label("reciprocal", qscene, [0, 0, 7.7], "Qz");
       label("sample", rig.zMotor, [0, 0, 0], "Z モーター", "motor-label z", "lift");
       label("goniometer", rig.source, [-0.32, -0.07, 0.02], "θs · 線源");
       label("goniometer", rig.inplane, [0.34, -0.06, 0.02], "θd · 受光");
@@ -404,7 +547,12 @@ export function Instrument(props: {
       props.pose,
       props.train,
       props.sample,
-      props.path,
+      points(),
+      wavelength(),
+      axisPath(),
+      scanPath(),
+      dataPath(),
+      selection(),
       props.view,
       beam(),
       ewald(),
@@ -415,117 +563,268 @@ export function Instrument(props: {
     () => refresh(),
   );
   return (
-    <section class="card instrument">
-      <div class="panel-title flex items-center justify-between gap-2">
-        <h2>装置ビュー</h2>
-        <div class="segmented">
-          {(Object.keys(views) as View[]).map((v) => (
-            <button
-              class={props.view === v ? "active" : ""}
-              aria-pressed={props.view === v ? "true" : "false"}
-              onClick={() => props.onView(v)}
-            >
-              {views[v]}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div
-        class="stage"
-        ref={(el) => {
-          host = el;
-        }}
-      >
-        <div class="stage-head">
-          {props.view === "sample" ? (
-            <div class="segmented stage-presets" role="group" aria-label="試料台の表示部位">
+    <>
+      <section class="card instrument">
+        <div class="panel-title flex items-center justify-between gap-2">
+          <h2>装置ビュー</h2>
+          <div class="segmented">
+            {(Object.keys(views) as View[]).map((v) => (
               <button
-                class={stageFocus() === "head" ? "active" : ""}
-                aria-pressed={stageFocus() === "head" ? "true" : "false"}
-                onClick={() => setStageFocus("head")}
+                class={props.view === v ? "active" : ""}
+                aria-pressed={props.view === v ? "true" : "false"}
+                onClick={() => props.onView(v)}
               >
-                RxRy ヘッド
-              </button>
-              <button
-                class={stageFocus() === "lift" ? "active" : ""}
-                aria-pressed={stageFocus() === "lift" ? "true" : "false"}
-                onClick={() => setStageFocus("lift")}
-              >
-                Z 昇降部
-              </button>
-            </div>
-          ) : props.view === "optics" ? (
-            <div class="segmented stage-presets" role="group" aria-label="光学系の表示部位">
-              {(["incident", "receiving"] as const).map((side) => (
-                <button
-                  class={opticsSide() === side ? "active" : ""}
-                  aria-pressed={opticsSide() === side ? "true" : "false"}
-                  onClick={() => setOpticFocus(side)}
-                >
-                  {side === "incident" ? "入射光学系" : "受光光学系"}
-                </button>
-              ))}
-            </div>
-          ) : (
-            <>
-              <span class="crosshair">⌖</span>{" "}
-              {props.view === "reciprocal" ? "試料座標系 · Å⁻¹" : "SmartLab / 薄膜仕様"}
-            </>
-          )}
-        </div>
-        <div class="view-tools">
-          {props.view === "optics" &&
-            opticFocus() !== "incident" &&
-            (["units", "cables"] as const).map((detail) => (
-              <button
-                class="label-toggle"
-                aria-pressed={opticFocus() === detail ? "true" : "false"}
-                onClick={() => setOpticFocus(opticFocus() === detail ? "receiving" : detail)}
-              >
-                {detail === "units" ? "刻印を拡大" : "配線を拡大"}
+                {views[v]}
               </button>
             ))}
-          {(props.view === "goniometer" || props.view === "sample") && (
-            <button
-              class="label-toggle"
-              aria-pressed={labels() ? "true" : "false"}
-              onClick={() => setLabels(!labels())}
-            >
-              軸名
+          </div>
+        </div>
+        <div
+          class="stage"
+          ref={(el) => {
+            host = el;
+          }}
+        >
+          <div class="stage-head">
+            {props.view === "sample" ? (
+              <div class="segmented stage-presets" role="group" aria-label="試料台の表示部位">
+                <button
+                  class={stageFocus() === "head" ? "active" : ""}
+                  aria-pressed={stageFocus() === "head" ? "true" : "false"}
+                  onClick={() => setStageFocus("head")}
+                >
+                  RxRy ヘッド
+                </button>
+                <button
+                  class={stageFocus() === "lift" ? "active" : ""}
+                  aria-pressed={stageFocus() === "lift" ? "true" : "false"}
+                  onClick={() => setStageFocus("lift")}
+                >
+                  Z 昇降部
+                </button>
+              </div>
+            ) : props.view === "optics" ? (
+              <div class="segmented stage-presets" role="group" aria-label="光学系の表示部位">
+                {(["incident", "receiving"] as const).map((side) => (
+                  <button
+                    class={opticsSide() === side ? "active" : ""}
+                    aria-pressed={opticsSide() === side ? "true" : "false"}
+                    onClick={() => setOpticFocus(side)}
+                  >
+                    {side === "incident" ? "入射光学系" : "受光光学系"}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <>
+                <span class="crosshair">⌖</span>{" "}
+                {props.view === "reciprocal" ? "試料座標系 · Å⁻¹" : "SmartLab / 薄膜仕様"}
+              </>
+            )}
+          </div>
+          <div class="view-tools">
+            {props.view === "optics" &&
+              opticFocus() !== "incident" &&
+              (["units", "cables"] as const).map((detail) => (
+                <button
+                  class="label-toggle"
+                  aria-pressed={opticFocus() === detail ? "true" : "false"}
+                  onClick={() => setOpticFocus(opticFocus() === detail ? "receiving" : detail)}
+                >
+                  {detail === "units" ? "刻印を拡大" : "配線を拡大"}
+                </button>
+              ))}
+            {(props.view === "goniometer" || props.view === "sample") && (
+              <button
+                class="label-toggle"
+                aria-pressed={labels() ? "true" : "false"}
+                onClick={() => setLabels(!labels())}
+              >
+                軸名
+              </button>
+            )}
+            <button aria-label="視点リセット" title="視点リセット" onClick={() => home()}>
+              ⌂
             </button>
+          </div>
+          {message() && (
+            <div class="stage-msg" role="status">
+              {message()}
+            </div>
           )}
-          <button aria-label="視点リセット" title="視点リセット" onClick={() => home()}>
-            ⌂
+          <div class="stage-foot">
+            {props.view === "reciprocal" ? (
+              <button aria-pressed={ewald() ? "true" : "false"} onClick={() => setEwald(!ewald())}>
+                {ewald() ? "☑" : "☐"} Ewald 球
+              </button>
+            ) : props.view === "sample" ? (
+              <span>
+                {stageFocus() === "lift"
+                  ? "Z = " + props.pose.z.toFixed(3) + " mm"
+                  : labels()
+                    ? "モーター識別色"
+                    : "試料台単体"}
+              </span>
+            ) : (
+              <button onClick={() => setBeam(!beam())} aria-pressed={beam() ? "true" : "false"}>
+                <i class="swatch incident" />
+                入射線 <i class="swatch outgoing" />
+                回折線
+              </button>
+            )}
+            <span>ドラッグで回転</span>
+          </div>
+        </div>
+      </section>
+      <section class="card recip-map">
+        <div class="panel-title flex items-center justify-between gap-2">
+          <h2>逆格子マップ</h2>
+          <button
+            class="recip-collapse"
+            aria-expanded={expanded() ? "true" : "false"}
+            onClick={() => setExpanded(!expanded())}
+          >
+            {expanded() ? "折りたたむ" : "表示する"}
           </button>
         </div>
-        {message() && (
-          <div class="stage-msg" role="status">
-            {message()}
-          </div>
+        {expanded() && (
+          <>
+            <div class="recip-tools">
+              <label>
+                投影
+                <select
+                  aria-label="逆格子の投影"
+                  value={projection()}
+                  onChange={(e) => setProjection(e.currentTarget.value as Projection)}
+                >
+                  <option value="radial">Q∥–Qz</option>
+                  <option value="xz">Qx–Qz</option>
+                  <option value="xy">Qx–Qy</option>
+                </select>
+              </label>
+              <label>
+                波長
+                <select
+                  aria-label="逆格子の波長"
+                  value={wavelength() === K_ALPHA1 ? "ka1" : "ka2"}
+                  onChange={(e) => setLine(e.currentTarget.value as "ka1" | "ka2")}
+                >
+                  <option value="ka1">Cu Kα₁</option>
+                  {props.spectrum === "doublet" && <option value="ka2">Cu Kα₂</option>}
+                </select>
+              </label>
+              <label>
+                表示相
+                <select
+                  aria-label="逆格子の表示相"
+                  value={shownPhase()}
+                  onChange={(e) => setPhase(e.currentTarget.value as Phase | "all")}
+                >
+                  <option value="all">全相</option>
+                  {phases().map((p) => (
+                    <option value={p}>{p}</option>
+                  ))}
+                </select>
+              </label>
+              <span class="recip-limit">
+                上面反射 · |Q| ≤ {qLimit(wavelength()).toFixed(3)} Å⁻¹
+              </span>
+            </div>
+            <div class="recip-plot">
+              <ReciprocalProjection
+                zoomPlan={zoomPlan()}
+                plane={projection()}
+                limit={qLimit(wavelength())}
+                lattice={points()}
+                selected={selection()}
+                axis={axisPath()}
+                planned={scanPath().rows}
+                acquired={dataPath()}
+                current={currentQ()}
+                onPick={setClicked}
+              />
+              <div class="recip-legend">
+                {phases()
+                  .filter((p) => shownPhase() === "all" || shownPhase() === p)
+                  .map((p) => (
+                    <span>
+                      <i style={{ background: phaseColors[p] }} />
+                      {p}
+                    </span>
+                  ))}
+                <span>＋ 現在Q</span>
+              </div>
+            </div>
+            <div class="recip-paths">
+              <button
+                class="recip-zoom"
+                aria-pressed={zoomPlan() ? "true" : "false"}
+                disabled={!scanPath().rows.length}
+                onClick={() => setZoomPlan(!zoomPlan())}
+              >
+                {zoomPlan() ? "全範囲に戻す" : "予定範囲を拡大"}
+              </button>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={axisVisible()}
+                  onChange={(e) => setAxisVisible(e.currentTarget.checked)}
+                />
+                <i class="recip-axis" />
+                測定軸 {axisLabel()}
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={planVisible()}
+                  onChange={(e) => setPlanVisible(e.currentTarget.checked)}
+                />
+                <i class="recip-plan" />
+                予定範囲
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={dataVisible()}
+                  onChange={(e) => setDataVisible(e.currentTarget.checked)}
+                />
+                <i class="recip-data" />
+                測定済み
+              </label>
+            </div>
+            {scanPath().error && (
+              <p class="recip-error">予定範囲を表示できません。{scanPath().error}</p>
+            )}
+            <div class="recip-selection">
+              <label>
+                反射
+                <select
+                  aria-label="逆格子の反射"
+                  value={points().indexOf(selection()!)}
+                  onChange={(e) => setClicked(points()[Number(e.currentTarget.value)])}
+                >
+                  {points().map((r, i) => (
+                    <option value={i}>
+                      {r.phase} ({r.hkl.join(" ")}) · Q (
+                      {r.q.map((x) => (Math.abs(x) < 0.0005 ? 0 : x).toFixed(2)).join(", ")})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                class="secondary"
+                disabled={!target() || props.movingDisabled}
+                onClick={() => {
+                  const p = target();
+                  if (p) props.onMove(p);
+                }}
+              >
+                反射位置へ移動
+              </button>
+            </div>
+          </>
         )}
-        <div class="stage-foot">
-          {props.view === "reciprocal" ? (
-            <button aria-pressed={ewald() ? "true" : "false"} onClick={() => setEwald(!ewald())}>
-              {ewald() ? "☑" : "☐"} Ewald 球
-            </button>
-          ) : props.view === "sample" ? (
-            <span>
-              {stageFocus() === "lift"
-                ? "Z = " + props.pose.z.toFixed(3) + " mm"
-                : labels()
-                  ? "モーター識別色"
-                  : "試料台単体"}
-            </span>
-          ) : (
-            <button onClick={() => setBeam(!beam())} aria-pressed={beam() ? "true" : "false"}>
-              <i class="swatch incident" />
-              入射線 <i class="swatch outgoing" />
-              回折線
-            </button>
-          )}
-          <span>ドラッグで回転</span>
-        </div>
-      </div>
-    </section>
+      </section>
+    </>
   );
 }

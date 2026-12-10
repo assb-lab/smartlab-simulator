@@ -1,0 +1,134 @@
+import { reflections, type Reflection, type Sample } from "./crystal.ts";
+import {
+  axes,
+  flat,
+  geometry,
+  K_ALPHA1,
+  rad,
+  scale,
+  validatePose,
+  type Pose,
+  type Vec,
+} from "./geometry.ts";
+import { bisectVector, planSummary, scanPoseAt, type Plan, type ScanPoint } from "./scans.ts";
+
+// ki · kf = cos(2θ) cos(2θχ). The smallest product allowed by these two axes
+// occurs at (160°, 0°); ω = 80° also satisfies the individual arm limits.
+export function qLimit(wavelength: number) {
+  return ((4 * Math.PI) / wavelength) * Math.sin((axes.twoTheta.max * rad) / 2);
+}
+
+export const phaseColors = { Si: "#146f7b", STO: "#197779", SRO: "#b46726", LCO: "#6652a1" };
+export function accessibleReflections(sample: Sample, wavelength: number) {
+  const limit = qLimit(wavelength);
+  const seen = new Set<string>();
+  return reflections(sample).filter((r) => {
+    if (Math.hypot(...r.q) > limit + 1e-9 || r.q[2] < -1e-9) return false;
+    // Keep physically distinct domain directions and equivalent HKLs, while
+    // collapsing duplicates where the same domain rotation leaves Q unchanged.
+    const key = [r.phase, ...r.hkl, ...r.q.map((x) => Math.round(x * 1e8))].join(",");
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+export function reflectionPose(r: Reflection, wavelength: number): Pose {
+  const [x, y, z] = r.q;
+  const length = Math.hypot(x, y, z);
+  if (!(length > 0) || z < -1e-9 || length > qLimit(wavelength) + 1e-9)
+    throw Error("この反射はモデルの到達範囲外です。");
+  try {
+    return bisectVector(r.q, wavelength);
+  } catch {
+    // Outside the flat-mount angular limits, align this domain's Q with laboratory +Z
+    // using χ and φ, then use symmetric coplanar diffraction.
+  }
+  const omega = Math.asin(Math.min(1, (length * wavelength) / (4 * Math.PI))) / rad;
+  const xy = Math.hypot(x, y);
+  const pose = {
+    ...flat,
+    omega,
+    twoTheta: 2 * omega,
+    chi: Math.atan2(xy, Math.max(0, z)) / rad,
+    phi: xy > 1e-9 ? ((Math.atan2(y, x) / rad + 450) % 360) - 180 : 0,
+  };
+  validatePose(pose);
+  return pose;
+}
+
+export type QRows = Vec[][];
+const maxColumns = 250,
+  maxRows = 100;
+export function plannedTrace(plan: Plan, wavelength: number) {
+  const rows: QRows = [];
+  try {
+    const summary = planSummary(plan);
+    const count = Math.min(summary.rows, maxRows);
+    for (let i = 0; i < count; i++) {
+      const row = count === 1 ? 0 : Math.round((i * (summary.rows - 1)) / (count - 1));
+      const line: Vec[] = [];
+      const columns = Math.min(summary.points, maxColumns);
+      for (let j = 0; j < columns; j++) {
+        const index = Math.round((j * (summary.points - 1)) / (columns - 1));
+        const x =
+          index === summary.points - 1
+            ? summary.end
+            : summary.start + Math.sign(summary.end - summary.start) * summary.step * index;
+        const p = scanPoseAt(plan, x, row);
+        line.push(geometry(p, wavelength).q);
+      }
+      rows.push(line);
+    }
+    return { rows, error: "" };
+  } catch (e) {
+    return { rows: [], error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+export function axisTrace(plan: Plan, wavelength: number): QRows {
+  const { min, max } = axes[plan.axis];
+  const rows: QRows = [];
+  const values = Array.from({ length: 181 }, (_, i) => min + ((max - min) * i) / 180);
+  values.push(plan.base[plan.axis]); // Retain the current coordinate in a very narrow valid interval.
+  let line: Vec[] = [];
+  for (const x of values.sort((a, b) => a - b)) {
+    try {
+      const row = plan.mode === "rsm" ? (plan.rows - 1) / 2 : 0;
+      const p = scanPoseAt(plan, x, row);
+      line.push(geometry(p, wavelength).q);
+    } catch {
+      if (line.length) rows.push(line);
+      line = [];
+    }
+  }
+  if (line.length) rows.push(line);
+  return rows;
+}
+
+export function measuredTrace(points: ScanPoint[], wavelength: number): QRows {
+  const rows: QRows = [];
+  let index = 0;
+  while (index < points.length) {
+    const start = index;
+    index++;
+    while (index < points.length && points[index].row === points[start].row) index++;
+    const last = index - 1;
+    const stride = Math.max(1, Math.ceil((last - start) / (maxColumns - 1)));
+    const line: Vec[] = [];
+    for (let i = start; i < last; i += stride) line.push(scale(points[i].q, K_ALPHA1 / wavelength));
+    line.push(scale(points[last].q, K_ALPHA1 / wavelength));
+    rows.push(line);
+  }
+  return rows;
+}
+
+export type Projection = "radial" | "xy" | "xz";
+export const projectionAxes = {
+  radial: ["Q∥", "Qz"],
+  xy: ["Qx", "Qy"],
+  xz: ["Qx", "Qz"],
+};
+export function projectQ([x, y, z]: Vec, plane: Projection): [number, number] {
+  return plane === "radial" ? [Math.hypot(x, y), z] : plane === "xy" ? [x, y] : [x, z];
+}

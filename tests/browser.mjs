@@ -22,11 +22,41 @@ try {
   await expect(page.locator(".stage canvas")).toBeVisible();
   await expect(page.locator(".stage-msg")).toHaveCount(0, { timeout: 35000 });
   const stage = page.locator(".stage canvas");
+  const map = page.locator(".recip-map");
+  await expect(map.getByRole("heading", { name: "逆格子マップ" })).toBeVisible();
+  await page.getByLabel("逆格子の波長").selectOption("ka2");
+  await expect(map).toContainText("8.013 Å");
+  await page.getByLabel("逆格子の波長").selectOption("ka1");
+  await expect(map).toContainText("8.033 Å");
+  await page.getByLabel("逆格子の投影").selectOption("xy");
+  const axisTrace = map.getByRole("checkbox", { name: /測定軸/ });
+  await axisTrace.uncheck();
+  await expect(axisTrace).not.toBeChecked();
+  await axisTrace.check();
+  await page.getByLabel("逆格子の投影").selectOption("radial");
   await page.getByLabel("アームの操作座標").selectOption("physical");
   const thetaD = await page.locator("#θd").inputValue();
+  const initialThetaS = Number(await page.locator("#θs").inputValue());
+  await page.evaluate(() => {
+    const panel = document.querySelector(".readouts");
+    window.travelReadings = [];
+    window.travelObserver = new MutationObserver(() =>
+      window.travelReadings.push(parseFloat(panel.querySelector("strong").textContent)),
+    );
+    window.travelObserver.observe(panel, { subtree: true, childList: true, characterData: true });
+  });
   await page.locator("#θs").fill("15");
   await page.locator("#θs").press("Enter");
   await expect(page.locator("#θd")).toHaveValue(thetaD);
+  await expect(page.locator(".readouts > div strong").first()).toHaveText("15.000°");
+  const readings = await page.evaluate(() => {
+    window.travelObserver.disconnect();
+    return window.travelReadings;
+  });
+  assert.ok(
+    readings.some((n) => n > 15 && n < initialThetaS),
+    "the source arm crosses intermediate coordinates",
+  );
   await page.getByLabel("アームの操作座標").selectOption("scan");
   await expect(page.locator("#axis-omega")).toHaveValue("15");
   const before = await stage.screenshot();
@@ -87,19 +117,40 @@ try {
   await expect(slot1).toHaveText("PSA open");
   await expect(slot2).toHaveText("Soller slit 2.5 deg");
   await expect(stage).toHaveAccessibleName(/PSA open、Soller slit 2\.5 deg の順/);
-  await page.getByLabel("測定モード").selectOption("inplane");
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("inplane");
+  await expect(page.getByLabel("逆格子の投影")).toHaveValue("xy");
+  await page.getByLabel("逆格子の投影").selectOption("radial");
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("detector");
+  await expect(page.getByLabel("逆格子の投影")).toHaveValue("radial");
   await expect(page.locator(".settings")).toContainText("In-plane PSC 0.5deg (short)");
   await expect(slot1).toHaveText("PSA open");
   await expect(slot2).toHaveText("In-plane PSA 0.5deg");
   await expect(stage).toHaveAccessibleName(/PSA open、In-plane PSA 0\.5deg の順/);
-  await page.getByLabel("測定モード").selectOption("symmetric");
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
+  await expect(page.getByLabel("逆格子の投影")).toHaveValue("xz");
   await expect(stage).toHaveAccessibleName(/PSA open、Soller slit 2\.5 deg の順/);
-  await page.getByLabel("測定モード").selectOption("inplane");
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("inplane");
   await expect(page.locator("#axis-omega")).toHaveValue("0.3");
   await expect(page.locator("#axis-twoTheta")).toHaveValue("0.3");
   await expect(page.locator("#axis-chi")).toHaveValue("0");
   await page.getByLabel("線源", { exact: true }).selectOption("ka1");
-  await page.getByLabel("点数", { exact: true }).fill("41");
+  await expect(page.locator(".measurement-estimate")).toContainText("30 分");
+  await expect(page.locator(".measurement-estimate")).toContainText("5,626 点");
+  await page.getByLabel("範囲指定", { exact: true }).selectOption("relative");
+  await expect(page.locator(".measurement-estimate")).toContainText("絶対位置 10 ～ 100");
+  await page.getByLabel("範囲指定", { exact: true }).selectOption("absolute");
+  await page.getByLabel("スキャンモード", { exact: true }).selectOption("step");
+  await expect(page.getByLabel("計数時間 (秒/点)")).toBeVisible();
+  await page.getByLabel("スキャンモード", { exact: true }).selectOption("continuous");
+  async function setScanField(label, value) {
+    const control = page.getByLabel(label, { exact: true });
+    await control.fill(String(value));
+    await control.press("Tab");
+  }
+  await setScanField("開始 (°)", 45.303);
+  await setScanField("終了 (°)", 49.303);
+  await setScanField("ステップ (°)", 0.1);
+  await expect(page.locator(".measurement-estimate")).toContainText("41 点");
   await page.getByRole("button", { name: "スキャン実行" }).click();
   await expect(page.getByRole("button", { name: "スキャン実行" })).toBeVisible({ timeout: 30000 });
   await expect(page.locator(".plot-note")).toContainText("41 点");
@@ -130,6 +181,11 @@ try {
   await expect(page.locator(".plot-note")).toContainText("選択点");
   await page.getByRole("button", { name: "逆格子", exact: true }).click();
   await expect(page.locator(".stage-head")).toContainText("試料座標系");
+  await page
+    .getByLabel("逆格子の反射")
+    .selectOption({ label: "Si (4 0 0) · Q (0.00, 0.00, 4.63)" });
+  await page.getByRole("button", { name: "反射位置へ移動" }).click();
+  await expect(page.locator(".readouts")).toContainText("34.564");
   await page.getByRole("button", { name: "HKL", exact: true }).click();
   await page.getByLabel("h", { exact: true }).fill("4");
   await page.getByRole("button", { name: "等入出射角の反射位置へ" }).click();
@@ -140,7 +196,7 @@ try {
   const saved = JSON.parse(session);
   assert.equal(saved.scans.at(-1).data.length, 41);
   assert.deepEqual(saved.plan.optics, { inPlane: true });
-  await page.getByLabel("測定モード").selectOption("height");
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("height");
   await page.locator("input[type=file]").setInputFiles({
     name: "session.json",
     mimeType: "application/json",
@@ -162,23 +218,61 @@ try {
   });
   await expect(slot1).toHaveText("PSA open");
   await expect(slot2).toHaveText("Soller slit 2.5 deg");
+  // A completed relative run can leave the next draft beyond an axis limit.
+  const repeat = structuredClone(saved);
+  repeat.pose = { ...repeat.plan.base, twoThetaChi: 100 };
+  repeat.plan = {
+    ...repeat.plan,
+    base: repeat.pose,
+    range: "relative",
+    start: 0,
+    end: 100,
+    step: 2,
+  };
+  await page.locator("input[type=file]").setInputFiles({
+    name: "relative-repeat.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(repeat)),
+  });
+  await expect(page.locator(".measurement-error")).toContainText("2θχ");
+  await expect(page.locator(".plot-note")).toContainText("41 点");
   // A version-1 file from before optical trains were saved must still replay in-plane.
   delete saved.plan.optics;
   for (const scan of saved.scans) delete scan.plan.optics;
-  await page.getByLabel("測定モード").selectOption("symmetric");
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
   await page.locator("input[type=file]").setInputFiles({
     name: "older-session.json",
     mimeType: "application/json",
     buffer: Buffer.from(JSON.stringify(saved)),
   });
   await expect(page.locator(".settings")).toContainText("In-plane PSC 0.5deg (short)");
-  await page.getByLabel("測定モード").selectOption("rsm");
-  await page.getByLabel("点数", { exact: true }).fill("13");
-  await page.getByLabel("行数").fill("7");
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("rsm");
+  const rsmStart = Number(await page.getByLabel("開始 (°)", { exact: true }).inputValue());
+  const rsmEnd = Number(await page.getByLabel("終了 (°)", { exact: true }).inputValue());
+  await setScanField("ステップ (°)", (rsmEnd - rsmStart) / 12);
+  await setScanField("行数", 7);
+  await expect(page.locator(".measurement-estimate")).toContainText("91 点");
   await page.getByRole("button", { name: "スキャン実行" }).click();
   await expect(page.locator(".profile h2")).toHaveText("逆格子マップ");
   await expect(page.getByRole("button", { name: "スキャン実行" })).toBeVisible({ timeout: 30000 });
   await expect(page.locator(".plot-note")).toContainText("91 点");
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("inplane");
+  await page.getByLabel("範囲指定", { exact: true }).selectOption("relative");
+  await setScanField("Δ開始 (°)", 0);
+  await setScanField("Δ終了 (°)", 0.2);
+  await setScanField("ステップ (°)", 0.1);
+  await page.getByLabel("スキャンモード", { exact: true }).selectOption("step");
+  await setScanField("計数時間 (秒/点)", 0.2);
+  await page.getByLabel("再生速度").selectOption("1");
+  await expect(page.locator(".measurement-estimate")).toContainText("0.6 秒");
+  await page.getByRole("button", { name: "スキャン実行" }).click();
+  await expect(page.locator(".plot-note")).toContainText("3 点", { timeout: 15000 });
+  const recordedCount = await page.getByLabel("測定履歴").locator("option").count();
+  await setScanField("計数時間 (秒/点)", 60);
+  await page.getByRole("button", { name: "スキャン実行" }).click();
+  await page.getByRole("button", { name: "停止" }).click();
+  await expect(page.getByLabel("測定履歴").locator("option")).toHaveCount(recordedCount);
+  await expect(page.locator(".plot-note")).toContainText("3 点");
   await page.getByRole("button", { name: "モデルと資料" }).click();
   await expect(page.getByRole("dialog")).toContainText("Parratt");
   await page.getByRole("button", { name: "閉じる", exact: true }).click();

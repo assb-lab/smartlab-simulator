@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
 import { axes } from "./geometry.ts";
-import { modes, peakWidth, type Scan } from "./scans.ts";
+import { modes, peakWidth, planSummary, type Scan } from "./scans.ts";
 
 export function Profile(props: { scan: Scan; selected: number; choose: (i: number) => void }) {
   let canvas!: HTMLCanvasElement;
@@ -43,8 +43,9 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
         ymin = map ? Math.min(...ys) : 0,
         ymax = Math.max(...ys);
       if (!map) {
-        xmin = Math.min(sc.plan.start, sc.plan.end);
-        xmax = Math.max(sc.plan.start, sc.plan.end);
+        const { start, end } = planSummary(sc.plan);
+        xmin = Math.min(start, end);
+        xmax = Math.max(start, end);
       }
       if (xmin === xmax) {
         xmin -= 0.01;
@@ -87,7 +88,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
         const max = Math.max(...data.map((p) => transformed(p.rate))),
           min = Math.min(...data.map((p) => transformed(p.rate)));
         const px = Math.max(3, (r - l) / sc.plan.rows),
-          py = Math.max(3, (b - t) / sc.plan.points);
+          py = Math.max(3, (b - t) / planSummary(sc.plan).points);
         ctx.save();
         ctx.beginPath();
         ctx.rect(l, t, r - l, b - t);

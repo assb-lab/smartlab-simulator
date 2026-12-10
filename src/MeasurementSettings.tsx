@@ -1,0 +1,180 @@
+import { createMemo } from "solid-js";
+import { axes, type Axis, type Pose } from "./geometry.ts";
+import { modes, planSummary, scanPoseAt, type Mode, type Plan } from "./scans.ts";
+import "./measurement.css";
+
+interface Props {
+  plan: Plan;
+  pose: Pose;
+  busy: boolean;
+  onMode: (mode: Mode) => void;
+  onChange: (plan: Plan) => void;
+}
+
+function shown(value: number) {
+  return Number.isFinite(value) ? Number(value.toPrecision(13)) : "";
+}
+
+function duration(seconds: number) {
+  if (seconds < 60) return Number(seconds.toFixed(3)) + " 秒";
+  return Number((seconds / 60).toFixed(2)) + " 分";
+}
+
+export function MeasurementSettings(props: Props) {
+  const unit = () => axes[props.plan.axis].unit;
+  const step = () =>
+    props.plan.step ?? Math.abs(props.plan.end - props.plan.start) / (props.plan.points - 1);
+  const summary = createMemo(() => {
+    // The relative offset and linked-axis offsets are anchored on the launch pose.
+    const p = props.busy ? props.plan : { ...props.plan, base: props.pose };
+    try {
+      const s = planSummary(p);
+      // Axis limits are linear in scan coordinate and RSM row. Check the corners
+      // without allocating one pose per point just to update the form.
+      for (const row of [0, s.rows - 1]) {
+        scanPoseAt(p, s.start, row);
+        scanPoseAt(p, s.end, row);
+      }
+      return { settings: s, error: "" };
+    } catch (err) {
+      return { settings: undefined, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  function change(update: Partial<Plan>) {
+    const next = { ...props.plan, step: step(), ...update };
+    try {
+      next.points = planSummary(next).points;
+    } catch {
+      // Keep an incomplete form editable. The launch path validates it again.
+    }
+    props.onChange(next);
+  }
+  function changeRange(range: Plan["range"]) {
+    if (range === props.plan.range) return;
+    const offset = props.pose[props.plan.axis] * (range === "relative" ? -1 : 1);
+    change({ range, start: props.plan.start + offset, end: props.plan.end + offset });
+  }
+  function changeAxis(axis: Axis) {
+    const center = props.pose[axis];
+    const offset = props.plan.range === "relative" ? center : 0;
+    const start = Math.max(axes[axis].min, center - 0.2) - offset;
+    const end = Math.min(axes[axis].max, center + 0.2) - offset;
+    change({ axis, start, end, step: (end - start) / 40, speed: axis === "z" ? 0.1 : 3 });
+  }
+  const field = (
+    key: "start" | "end" | "step" | "speed" | "slit" | "dwell" | "rows" | "omegaSpan",
+    title: string,
+    value: number,
+  ) => (
+    <label>
+      {title}
+      <input
+        aria-label={title}
+        type="number"
+        step={key === "rows" ? "1" : "any"}
+        value={shown(value)}
+        onChange={(event) => change({ [key]: event.currentTarget.valueAsNumber })}
+      />
+    </label>
+  );
+  return (
+    <>
+      <fieldset disabled={props.busy} class="scan-inputs measurement-grid">
+        <label class="mode-field">
+          スキャン軸
+          <select
+            aria-label="スキャン軸"
+            value={props.plan.mode}
+            onChange={(e) => props.onMode(e.currentTarget.value as Mode)}
+          >
+            {(Object.keys(modes) as Mode[]).map((key) => (
+              <option value={key}>
+                {modes[key].label}　{modes[key].name}
+              </option>
+            ))}
+          </select>
+        </label>
+        {props.plan.mode === "single" && (
+          <label>
+            任意軸
+            <select
+              aria-label="任意軸"
+              value={props.plan.axis}
+              onChange={(e) => changeAxis(e.currentTarget.value as Axis)}
+            >
+              {(Object.keys(axes) as Axis[]).map((key) => (
+                <option value={key}>{axes[key].symbol}</option>
+              ))}
+            </select>
+          </label>
+        )}
+        <label>
+          スキャンモード
+          <select
+            aria-label="スキャンモード"
+            value={props.plan.acquisition}
+            onChange={(e) => change({ acquisition: e.currentTarget.value as Plan["acquisition"] })}
+          >
+            <option value="continuous">0D（連続）</option>
+            <option value="step">0D（ステップ）</option>
+          </select>
+        </label>
+        <label>
+          範囲指定
+          <select
+            aria-label="範囲指定"
+            value={props.plan.range}
+            onChange={(e) => changeRange(e.currentTarget.value as Plan["range"])}
+          >
+            <option value="absolute">絶対</option>
+            <option value="relative">相対</option>
+          </select>
+        </label>
+        {field(
+          "start",
+          (props.plan.range === "relative" ? "Δ開始" : "開始") + " (" + unit() + ")",
+          props.plan.start,
+        )}
+        {field(
+          "end",
+          (props.plan.range === "relative" ? "Δ終了" : "終了") + " (" + unit() + ")",
+          props.plan.end,
+        )}
+        {field("step", "ステップ (" + unit() + ")", step())}
+        {props.plan.acquisition === "step"
+          ? field("dwell", "計数時間 (秒/点)", props.plan.dwell)
+          : field("speed", "スピード (" + unit() + "/min)", props.plan.speed)}
+        {field("slit", "入射スリット (mm)", props.plan.slit)}
+        <div class="fixed-parameter">
+          <span>アッテネーター</span>
+          <output aria-label="アッテネーター">未装着（HyPix）</output>
+        </div>
+        {props.plan.mode === "rsm" && (
+          <>
+            {field("omegaSpan", "ω 半幅 (°)", props.plan.omegaSpan)}
+            {field("rows", "行数", props.plan.rows)}
+          </>
+        )}
+      </fieldset>
+      <div class="measurement-estimate" aria-live="polite">
+        {summary().settings ? (
+          <>
+            <span>
+              測定所要時間 <strong>{duration(summary().settings!.seconds)}</strong>
+            </span>
+            <span>{summary().settings!.totalPoints.toLocaleString("ja-JP")} 点</span>
+            {props.plan.range === "relative" && (
+              <span>
+                絶対位置 {shown(summary().settings!.start)} ～ {shown(summary().settings!.end)}{" "}
+                {unit()}
+              </span>
+            )}
+            <small>軸移動・整定時間を除く</small>
+          </>
+        ) : (
+          <span class="measurement-error">{summary().error}</span>
+        )}
+      </div>
+    </>
+  );
+}

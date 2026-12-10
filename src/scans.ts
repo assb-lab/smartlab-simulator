@@ -58,6 +58,12 @@ export interface Plan {
   points: number;
   omegaSpan: number;
   rows: number;
+  acquisition: "continuous" | "step";
+  range: "absolute" | "relative";
+  step?: number;
+  speed: number;
+  dwell: number;
+  slit: number;
 }
 export interface ScanPoint {
   x: number;
@@ -108,6 +114,11 @@ export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics
       base = { ...flat, omega: 0.3, twoTheta: 0.3, twoThetaChi: planePeak, phi: planePeak / 2 };
       start = planePeak - 2;
       end = planePeak + 2;
+      if (mode === "inplane") {
+        start = 10;
+        end = 100;
+        points = 5626;
+      }
       if (mode === "azimuth") {
         start = base.phi - 4;
         end = base.phi + 4;
@@ -147,37 +158,105 @@ export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics
     points,
     omegaSpan: 0.3,
     rows: 31,
+    acquisition: "continuous",
+    range: "absolute",
+    step: mode === "inplane" ? 0.016 : undefined,
+    speed: mode === "height" ? 0.1 : 3,
+    dwell: 1,
+    slit: 0.1,
   };
 }
-export function planPoints(plan: Plan) {
-  const { mode, base, start, end, points, rows, omegaSpan } = plan;
+
+// In early session files the inclusive endpoints and point count defined the grid.
+export function normalizePlan(plan: Plan): Plan {
+  const migrated = {
+    ...plan,
+    acquisition: plan.acquisition === undefined ? ("continuous" as const) : plan.acquisition,
+    range: plan.range === undefined ? ("absolute" as const) : plan.range,
+    speed: plan.speed === undefined ? (plan.axis === "z" ? 0.1 : 3) : plan.speed,
+    dwell: plan.dwell === undefined ? 1 : plan.dwell,
+    slit: plan.slit === undefined ? 0.1 : plan.slit,
+  };
+  const { points, step } = planSummary(migrated);
+  return { ...migrated, points, step };
+}
+
+export function planSummary(plan: Plan) {
+  const { mode, speed, dwell, slit, acquisition, range } = plan;
+  if (!["continuous", "step"].includes(acquisition) || !["absolute", "relative"].includes(range))
+    throw Error("スキャンモードと範囲指定を確認してください。");
+  if (![speed, dwell, slit].every((n) => Number.isFinite(n) && n > 0))
+    throw Error("スピード・計数時間・入射スリットには正の有限数を指定してください。");
+  const offset = range === "relative" ? plan.base[plan.axis] : 0;
+  const start = plan.start + offset,
+    end = plan.end + offset;
   if (!Number.isFinite(start) || !Number.isFinite(end) || start === end)
     throw Error("開始と終了には異なる有限数を指定してください。");
-  if (!Number.isInteger(points) || points < 2 || points > 4001)
-    throw Error("点数は 2 ～ 4001 の整数です。");
+  const span = Math.abs(plan.end - plan.start);
+  const step = plan.step === undefined ? span / (plan.points - 1) : plan.step;
+  if (!Number.isFinite(step) || step <= 0)
+    throw Error("ステップには正の有限数を指定してください。");
+  const intervals = span / step;
+  const points = plan.step === undefined ? plan.points : Math.round(intervals) + 1;
+  const rows = mode === "rsm" ? plan.rows : 1;
+  const totalPoints = points * rows;
+  if (
+    !Number.isInteger(points) ||
+    points < 2 ||
+    !Number.isSafeInteger(totalPoints) ||
+    totalPoints > 25000
+  )
+    throw Error("1行に2点以上、1走査は合計25,000点以内で指定してください。");
+  if (Math.abs(intervals - (points - 1)) > 1e-7)
+    throw Error("開始から終了までがステップ幅の整数倍になるように設定してください。");
   if (
     mode === "rsm" &&
     (!Number.isInteger(rows) ||
       rows < 2 ||
-      !(omegaSpan > 0) ||
-      !Number.isFinite(omegaSpan) ||
-      rows * points > 25000)
+      !(plan.omegaSpan > 0) ||
+      !Number.isFinite(plan.omegaSpan))
   )
-    throw Error("RSM は正の ω 半幅、2 行以上、合計 25000 点以内で指定してください。");
+    throw Error("RSM は正の ω 半幅と2行以上を指定してください。");
+  const intervalSeconds = acquisition === "step" ? dwell : (60 * step) / speed;
+  const seconds = acquisition === "step" ? totalPoints * dwell : ((60 * span) / speed) * rows;
+  if (
+    !Number.isFinite(seconds) ||
+    seconds <= 0 ||
+    !Number.isFinite(intervalSeconds) ||
+    intervalSeconds <= 0
+  )
+    throw Error("測定所要時間を計算できません。ステップ・スピード・計数時間を確認してください。");
+  return { start, end, step, points, rows, totalPoints, intervalSeconds, seconds };
+}
+
+export function pointTimeSeconds(
+  plan: Plan,
+  summary: ReturnType<typeof planSummary>,
+  index: number,
+) {
+  if (plan.acquisition === "step") return (index + 1) * summary.intervalSeconds;
+  return (index - Math.floor(index / summary.points)) * summary.intervalSeconds;
+}
+
+export function scanPoseAt(plan: Plan, x: number, row = 0): Pose {
+  const { mode, base, rows, omegaSpan } = plan;
+  const p = { ...base, [plan.axis]: x };
+  if (mode === "symmetric" || mode === "xrr" || mode === "rsm")
+    p.omega = x / 2 + (base.omega - base.twoTheta / 2);
+  if (mode === "inplane") p.phi = base.phi + (x - base.twoThetaChi) / 2;
+  if (mode === "rsm") p.omega += ((2 * row) / (rows - 1) - 1) * omegaSpan;
+  validatePose(p);
+  return p;
+}
+
+export function planPoints(plan: Plan) {
+  const { start, end, step, points, rows } = planSummary(plan);
   const result: { x: number; row: number; pose: Pose }[] = [];
-  const nrows = mode === "rsm" ? rows : 1;
-  for (let row = 0; row < nrows; row++)
+  const increment = Math.sign(end - start) * step;
+  for (let row = 0; row < rows; row++)
     for (let i = 0; i < points; i++) {
-      const x = start + ((end - start) * i) / (points - 1);
-      const p = { ...base, [plan.axis]: x };
-      if (mode === "symmetric" || mode === "xrr")
-        p.omega = x / 2 + (base.omega - base.twoTheta / 2);
-      if (mode === "inplane") p.phi = base.phi + (x - base.twoThetaChi) / 2;
-      if (mode === "rsm")
-        p.omega =
-          x / 2 + (base.omega - base.twoTheta / 2) + ((2 * row) / (rows - 1) - 1) * omegaSpan;
-      validatePose(p);
-      result.push({ x, row, pose: p });
+      const x = i === points - 1 ? end : start + i * increment;
+      result.push({ x, row, pose: scanPoseAt(plan, x, row) });
     }
   return result;
 }
@@ -185,6 +264,7 @@ export function measure(
   point: { x: number; row: number; pose: Pose },
   sample: Sample,
   spectrum: Spectrum,
+  slit = 0.1,
 ): ScanPoint {
   const g = geometry(point.pose);
   return {
@@ -192,14 +272,25 @@ export function measure(
     q: g.q,
     alpha: g.alpha,
     beta: g.beta,
-    rate: intensity(point.pose, sample, spectrum),
+    rate: intensity(point.pose, sample, spectrum, slit),
   };
 }
 // Exact flat-mount inverse with equal incident and exit angles. Resolve both detector branches.
 export function bisectReflection(phase: Phase, hkl: Vec): Pose {
-  const q = reciprocalVector(phase, hkl);
   braggAngle(phase, hkl, K_ALPHA1);
-  const k = (2 * Math.PI) / K_ALPHA1,
+  return bisectVector(reciprocalVector(phase, hkl));
+}
+export function bisectVector(q: Vec, wavelength = K_ALPHA1): Pose {
+  const length = Math.hypot(...q);
+  if (
+    !Number.isFinite(wavelength) ||
+    wavelength <= 0 ||
+    !Number.isFinite(length) ||
+    length <= 0 ||
+    length * wavelength > 4 * Math.PI
+  )
+    throw Error("この反射は指定波長の Ewald 球に到達しません。");
+  const k = (2 * Math.PI) / wavelength,
     alpha = asinDeg(q[2] / (2 * k));
   if (alpha < 0 || alpha >= 89.99) throw Error("この反射は上面の対称入出射配置に入りません。");
   const xy = Math.hypot(q[0], q[1]),
@@ -234,14 +325,16 @@ export function bisectReflection(phase: Phase, hkl: Vec): Pose {
       } catch {
         continue;
       }
-      if (Math.hypot(...geometry(p).q.map((n, i) => n - q[i])) < 1e-7) return p;
+      if (Math.hypot(...geometry(p, wavelength).q.map((n, i) => n - q[i])) < 1e-7) return p;
     }
   }
   throw Error("可動範囲内でこの反射に到達できません。");
 }
 export function csv(scan: Scan) {
   const keys = Object.keys(axes) as Axis[];
-  const parts = opticalTrains[mountedTrain(scan.plan.optics ?? opticsForMode(scan.plan.mode))];
+  const plan = normalizePlan(scan.plan);
+  const summary = planSummary(plan);
+  const parts = opticalTrains[mountedTrain(plan.optics ?? opticsForMode(plan.mode))];
   return [
     [
       "sample",
@@ -260,9 +353,28 @@ export function csv(scan: Scan) {
       "incident_collimator",
       "receiving_unit_1",
       "receiving_unit_2",
+      "acquisition_mode",
+      "range_mode",
+      "range_start",
+      "range_end",
+      "axis_unit",
+      "step_width",
+      "speed_per_min",
+      "dwell_s",
+      "incident_slit_mm",
+      "attenuator",
+      "elapsed_s",
+      "exposure_s",
+      "model_counts",
     ].join(","),
-    ...scan.data.map((d) =>
-      [
+    ...scan.data.map((d, i) => {
+      const col = i % summary.points;
+      // Continuous samples at each row's endpoints cover half a bin.
+      const exposure =
+        plan.acquisition === "continuous" && (col === 0 || col === summary.points - 1)
+          ? summary.intervalSeconds / 2
+          : summary.intervalSeconds;
+      return [
         scan.sample,
         scan.spectrum,
         scan.plan.mode,
@@ -276,8 +388,21 @@ export function csv(scan: Scan) {
         d.rate,
         parts.incident,
         ...parts.receiving,
-      ].join(","),
-    ),
+        plan.acquisition,
+        plan.range,
+        plan.start,
+        plan.end,
+        axes[plan.axis].unit,
+        summary.step,
+        plan.acquisition === "continuous" ? plan.speed : "",
+        plan.acquisition === "step" ? plan.dwell : "",
+        plan.slit,
+        "none",
+        pointTimeSeconds(plan, summary, i),
+        exposure,
+        d.rate * exposure,
+      ].join(",");
+    }),
   ].join("\n");
 }
 

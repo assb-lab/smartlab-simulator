@@ -156,6 +156,12 @@ main {
   background: #c9782d;
   box-shadow: 0 0 0 4px #f5e4d2;
 }
+.motion-stop {
+  padding: 3px 9px;
+  border: 1px solid var(--edge);
+  border-radius: 5px;
+  background: white;
+}
 .layout {
   display: grid;
   grid-template-columns: clamp(245px, 22vw, 306px) minmax(0, 1fr);

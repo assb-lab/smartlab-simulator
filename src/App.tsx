@@ -20,12 +20,16 @@ import {
   opticalTrains,
   opticsForMode,
   planPoints,
+  planSummary,
+  normalizePlan,
   preset,
   type Mode,
   type Plan,
   type Scan,
 } from "./scans.ts";
 import { Instrument, type View } from "./Instrument";
+import { MeasurementSettings } from "./MeasurementSettings";
+import { interpolatePose, travelMilliseconds } from "./motion.ts";
 import { Profile } from "./Profile";
 
 const axisKeys = Object.keys(axes) as Axis[];
@@ -52,7 +56,7 @@ function initialScan(): Scan {
     plan,
     sample: "film",
     spectrum: "doublet",
-    data: planPoints(plan).map((p) => measure(p, "film", "doublet")),
+    data: planPoints(plan).map((p) => measure(p, "film", "doublet", plan.slit)),
     complete: true,
   };
 }
@@ -60,6 +64,8 @@ function initialScan(): Scan {
 export function App() {
   const preview = initialScan();
   const [pose, setPose] = createSignal<Pose>(preview.plan.base);
+  const [destination, setDestination] = createSignal<Pose>(preview.plan.base);
+  const [moving, setMoving] = createSignal(false);
   const [plan, setPlan] = createSignal<Plan>(preview.plan);
   const train = createMemo(() => mountedTrain(plan().optics));
   const [sample, setSample] = createSignal<Sample>("film");
@@ -78,16 +84,14 @@ export function App() {
   const [command, setCommand] = createSignal("");
   const [jog, setJog] = createSignal(0.1);
   const [physical, setPhysical] = createSignal(false);
-  const [speed, setSpeed] = createSignal(1);
+  const [speed, setSpeed] = createSignal(120);
+  const controlPose = () => (busy() ? pose() : destination());
+  const draftPlan = createMemo(() => (busy() ? plan() : { ...plan(), base: destination() }));
   let dialog!: HTMLDialogElement, importFile!: HTMLInputElement;
-  let frame = 0,
-    stop = false;
-  onCleanup(() => {
-    stop = true;
-    cancelAnimationFrame(frame);
-  });
+  let frame = 0;
+  onCleanup(() => cancelAnimationFrame(frame));
   const g = createMemo(() => geometry(pose()));
-  const liveRate = createMemo(() => intensity(pose(), sample(), spectrum()));
+  const liveRate = createMemo(() => intensity(pose(), sample(), spectrum(), plan().slit));
   function attempt(fn: () => void) {
     try {
       fn();
@@ -96,13 +100,48 @@ export function App() {
       setError(e instanceof Error ? e.message : String(e));
     }
   }
+  function travel(target: Pose, arrived?: () => void) {
+    validatePose(target);
+    cancelAnimationFrame(frame);
+    const from = pose();
+    const duration = travelMilliseconds(from, target);
+    setDestination(target);
+    if (!duration) {
+      setPose(target);
+      setMoving(false);
+      arrived?.();
+      return;
+    }
+    setMoving(true);
+    let elapsed = 0,
+      previous = performance.now();
+    function tick(now: number) {
+      // Keep intermediate poses visible when a 3D frame stalls or the tab resumes.
+      elapsed += Math.max(0, Math.min(80, now - previous));
+      previous = now;
+      const t = Math.min(1, elapsed / duration);
+      setPose(interpolatePose(from, target, t * t * (3 - 2 * t)));
+      if (t < 1) frame = requestAnimationFrame(tick);
+      else {
+        setMoving(false);
+        arrived?.();
+      }
+    }
+    frame = requestAnimationFrame(tick);
+  }
   function move(p: Pose) {
-    validatePose(p);
-    setPose(p);
+    if (busy()) return;
+    travel(p);
     setSelected(-1);
   }
+  function halt() {
+    cancelAnimationFrame(frame);
+    setDestination(pose());
+    setMoving(false);
+    setBusy(false);
+  }
   function chooseMode(m: Mode, s = sample()) {
-    const next = preset(m, s, pose(), plan().optics);
+    const next = preset(m, s, destination(), plan().optics);
     setPlan(next);
     move(next.base);
   }
@@ -124,47 +163,77 @@ export function App() {
   }
   function startScan(options = plan()) {
     if (busy()) return;
-    const actual = { ...options, base: { ...pose() } };
-    const points = planPoints(actual),
-      s = sample(),
+    const actual = { ...options, base: destination() };
+    const points = planPoints(actual);
+    const timing = planSummary(actual);
+    const s = sample(),
       sp = spectrum();
     const scan: Scan = { plan: actual, data: [], sample: s, spectrum: sp, complete: false };
-    const history = scans().slice(-11),
-      id = history.length;
+    const history = scans().slice(-11);
     setPlan(actual);
-    setScans([...history, scan]);
-    setScanIndex(id);
     setBusy(true);
     setSelected(-1);
-    stop = false;
     let total = 0;
-    function tick() {
-      try {
-        const end = Math.min(total + (actual.mode === "rsm" ? 22 : 3) * speed(), points.length);
-        const batch = points.slice(total, end).map((p) => measure(p, s, sp));
-        scan.data.push(...batch);
-        total = end;
-        if (batch.length) setPose(batch[batch.length - 1].pose);
-        scan.complete = total === points.length;
-        setScans([...history, { ...scan, data: [...scan.data] }]);
-        if (stop || scan.complete) {
-          setBusy(false);
-          return;
+    function acquireRow() {
+      const first = total;
+      const end = first + timing.points;
+      const continuous = actual.acquisition === "continuous";
+      const slew = continuous
+        ? 0
+        : travelMilliseconds(points[first].pose, points[first + 1].pose) / 1000;
+      const interval = timing.intervalSeconds + slew;
+      let elapsed = 0,
+        previous = performance.now();
+      function tick(now: number) {
+        try {
+          elapsed += ((now - previous) * speed()) / 1000;
+          previous = now;
+          const progress = elapsed / interval;
+          const due = continuous
+            ? first + 1 + Math.floor(progress)
+            : first + 1 + Math.floor((elapsed - timing.intervalSeconds) / interval);
+          const next = Math.min(end, due, total + 512);
+          if (next > total) {
+            for (let i = total; i < next; i++)
+              scan.data.push(measure(points[i], s, sp, actual.slit));
+            total = next;
+            scan.complete = total === points.length;
+            setScans([...history, { ...scan, data: [...scan.data] }]);
+            setScanIndex(history.length);
+          }
+          if (total === end) {
+            setPose(points[end - 1].pose);
+            if (scan.complete) halt();
+            else travel(points[end].pose, acquireRow);
+            return;
+          }
+          const index = Math.max(first, total - 1);
+          // In step mode each dwell finishes before the move to the next point begins.
+          const fraction = continuous
+            ? progress - (index - first)
+            : total === first
+              ? 0
+              : (elapsed - (index - first) * interval - timing.intervalSeconds) / slew;
+          setPose(
+            interpolatePose(
+              points[index].pose,
+              points[Math.min(index + 1, end - 1)].pose,
+              fraction,
+            ),
+          );
+          frame = requestAnimationFrame(tick);
+        } catch (e) {
+          halt();
+          setError(e instanceof Error ? e.message : String(e));
         }
-        frame = requestAnimationFrame(tick);
-      } catch (e) {
-        setBusy(false);
-        setError(String(e));
       }
+      frame = requestAnimationFrame(tick);
     }
-    frame = requestAnimationFrame(tick);
+    travel(points[0].pose, acquireRow);
   }
   function setNumber(key: Axis, value: number, el?: HTMLInputElement) {
-    attempt(() => move({ ...pose(), [key]: value }));
-    if (el) el.value = String(Number(pose()[key].toFixed(5)));
-  }
-  function changePlan(key: "start" | "end" | "points" | "rows" | "omegaSpan", v: number) {
-    setPlan({ ...plan(), [key]: v });
+    attempt(() => move({ ...destination(), [key]: value }));
+    if (el) el.value = String(Number(destination()[key].toFixed(5)));
   }
   function chooseScan(index: number) {
     const sc = scans()[index];
@@ -174,14 +243,14 @@ export function App() {
     setSpectrum(sc.spectrum);
     if ((sc.sample === "silicon") !== (phase() === "Si"))
       setPhase(sc.sample === "silicon" ? "Si" : "STO");
-    setPose(sc.plan.base);
+    move(sc.plan.base);
     setSelected(-1);
   }
   function targetReflection() {
     const hkl = indices();
     if (!hkl.every(Number.isInteger)) throw Error("h k l は整数で指定してください。");
     move(bisectReflection(phase(), hkl));
-    setView("goniometer");
+    if (view() !== "reciprocal") setView("goniometer");
   }
   function runCommand() {
     const [raw, ...args] = command().trim().split(/\s+/);
@@ -209,13 +278,13 @@ export function App() {
     }
     if (op === "mv" || op === "mvr") {
       if (args.length < 2 || args.length % 2) throw Error("mv 軸名 位置 [軸名 位置 …]");
-      const p = { ...pose() };
+      const p = { ...destination() };
       for (let i = 0; i < args.length; i += 2) {
         const k = axis(args[i]);
         p[k] = (op === "mvr" ? p[k] : 0) + n(i + 1);
       }
       move(p);
-      setMessage("移動完了 · " + command());
+      setMessage("目標位置 · " + command());
       return;
     }
     if (op === "ascan" && args.length === 4) {
@@ -225,6 +294,8 @@ export function App() {
         axis: axis(args[0]),
         start: n(1),
         end: n(2),
+        range: "absolute",
+        step: undefined,
         points: n(3),
       });
       setMessage(command());
@@ -233,6 +304,7 @@ export function App() {
     throw Error("wa / ct / mv / mvr / ascan が使えます。");
   }
   function saveSession() {
+    planSummary(draftPlan());
     saveFile(
       "smartlab-session.json",
       JSON.stringify({
@@ -240,7 +312,7 @@ export function App() {
         sample: sample(),
         spectrum: spectrum(),
         pose: pose(),
-        plan: plan(),
+        plan: draftPlan(),
         scans: scans(),
         scanIndex: scanIndex(),
       }),
@@ -248,6 +320,7 @@ export function App() {
     );
   }
   function loadSession(text: string) {
+    if (busy()) return;
     const s = JSON.parse(text);
     const validSample = (v: unknown) => v === "film" || v === "silicon";
     const validSpectrum = (v: unknown) => v === "ka1" || v === "doublet";
@@ -268,8 +341,8 @@ export function App() {
         throw Error("光学系と測定モードの組み合わせを確認してください。");
       // Older files may carry a superseded PSA choice. Keep the installation used by the scan.
       p.optics = { inPlane: p.optics.inPlane };
+      Object.assign(p, normalizePlan(p));
       validatePose(p.base);
-      return planPoints(p);
     }
     if (
       s.version !== 1 ||
@@ -285,7 +358,8 @@ export function App() {
     validatePose(s.pose);
     checkPlan(s.plan);
     for (const sc of s.scans) {
-      const pts = checkPlan(sc.plan);
+      checkPlan(sc.plan);
+      const pts = planPoints(sc.plan);
       if (
         !validSample(sc.sample) ||
         !validSpectrum(sc.spectrum) ||
@@ -316,14 +390,15 @@ export function App() {
     move(s.pose);
   }
   function armField(source: boolean) {
-    const angle = () => (source ? g().thetaS : g().thetaD);
+    const angle = () =>
+      source ? controlPose().omega : controlPose().twoTheta - controlPose().omega;
     const symbol = source ? "θs" : "θd";
     const moveArm = (value: number) =>
       attempt(() => {
-        const p = pose();
+        const p = destination();
         move(
           source
-            ? { ...p, omega: value, twoTheta: value + g().thetaD }
+            ? { ...p, omega: value, twoTheta: value + (p.twoTheta - p.omega) }
             : { ...p, twoTheta: value + p.omega },
         );
       });
@@ -364,7 +439,7 @@ export function App() {
       <button
         class="jog"
         aria-label={axes[key].symbol + " 減少"}
-        onClick={() => setNumber(key, Number((pose()[key] - jog()).toFixed(6)))}
+        onClick={() => setNumber(key, Number((destination()[key] - jog()).toFixed(6)))}
       >
         −
       </button>
@@ -373,13 +448,13 @@ export function App() {
         aria-label={axes[key].symbol + " " + axes[key].name}
         type="number"
         step="any"
-        value={Number(pose()[key].toFixed(5))}
+        value={Number(controlPose()[key].toFixed(5))}
         onChange={(e) => setNumber(key, e.currentTarget.valueAsNumber, e.currentTarget)}
       />
       <button
         class="jog"
         aria-label={axes[key].symbol + " 増加"}
-        onClick={() => setNumber(key, Number((pose()[key] + jog()).toFixed(6)))}
+        onClick={() => setNumber(key, Number((destination()[key] + jog()).toFixed(6)))}
       >
         +
       </button>
@@ -411,9 +486,14 @@ export function App() {
             <h2>測定ワークスペース</h2>
             <p>水平試料型 θ–θ ゴニオメーター</p>
           </div>
-          <div class={"state " + (busy() ? "running" : "")} role="status">
+          <div class={"state " + (busy() || moving() ? "running" : "")} role="status">
             <i />
-            {busy() ? "走査中" : "操作待機中"}
+            {moving() ? "軸移動中" : busy() ? "走査中" : "操作待機中"}
+            {moving() && !busy() && (
+              <button class="motion-stop" onClick={halt}>
+                移動を中止
+              </button>
+            )}
           </div>
         </div>
         {error() && (
@@ -603,7 +683,7 @@ export function App() {
             <section class="card session">
               <h2>セッション</h2>
               <div class="flex gap-2">
-                <button disabled={busy()} onClick={saveSession}>
+                <button disabled={busy() || moving()} onClick={() => attempt(saveSession)}>
                   保存 ↓
                 </button>
                 <button disabled={busy()} onClick={() => importFile.click()}>
@@ -636,6 +716,11 @@ export function App() {
           <div class="main-col space-y-4">
             <Instrument
               pose={pose()}
+              plan={draftPlan()}
+              spectrum={spectrum()}
+              pathSpectrum={current().spectrum}
+              onMove={(target) => attempt(() => move(target))}
+              movingDisabled={busy()}
               train={train()}
               sample={sample()}
               path={current().sample === sample() ? current().data : []}
@@ -669,75 +754,13 @@ export function App() {
                 <h2>スキャン設定</h2>
                 <span class="minor">現在位置を基準に走査</span>
               </div>
-              <fieldset disabled={busy()} class="scan-inputs">
-                <label class="mode-field">
-                  測定モード
-                  <select
-                    aria-label="測定モード"
-                    value={plan().mode}
-                    onChange={(e) => attempt(() => chooseMode(e.currentTarget.value as Mode))}
-                  >
-                    {modeKeys.map((k) => (
-                      <option value={k}>
-                        {modes[k].label}　{modes[k].name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                {plan().mode === "single" && (
-                  <label>
-                    走査軸
-                    <select
-                      value={plan().axis}
-                      onChange={(e) => {
-                        const axis = e.currentTarget.value as Axis;
-                        setPlan({
-                          ...plan(),
-                          axis,
-                          start: Math.max(axes[axis].min, pose()[axis] - 0.2),
-                          end: Math.min(axes[axis].max, pose()[axis] + 0.2),
-                        });
-                      }}
-                    >
-                      {axisKeys.map((k) => (
-                        <option value={k}>{axes[k].symbol}</option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                {(["start", "end", "points"] as const).map((k, i) => (
-                  <label>
-                    {["開始", "終了", "点数"][i]} {i < 2 ? "(" + axes[plan().axis].unit + ")" : ""}
-                    <input
-                      type="number"
-                      step={k === "points" ? "1" : "any"}
-                      value={Number(plan()[k].toFixed(5))}
-                      onInput={(e) => changePlan(k, e.currentTarget.valueAsNumber)}
-                    />
-                  </label>
-                ))}
-                {plan().mode === "rsm" && (
-                  <>
-                    <label>
-                      ω 半幅 (°)
-                      <input
-                        type="number"
-                        step=".05"
-                        value={plan().omegaSpan}
-                        onInput={(e) => changePlan("omegaSpan", e.currentTarget.valueAsNumber)}
-                      />
-                    </label>
-                    <label>
-                      行数
-                      <input
-                        type="number"
-                        value={plan().rows}
-                        onInput={(e) => changePlan("rows", e.currentTarget.valueAsNumber)}
-                      />
-                    </label>
-                  </>
-                )}
-              </fieldset>
+              <MeasurementSettings
+                plan={draftPlan()}
+                pose={controlPose()}
+                busy={busy()}
+                onMode={(mode) => attempt(() => chooseMode(mode))}
+                onChange={setPlan}
+              />
               <div class="scan-actions flex flex-wrap items-center justify-between gap-2">
                 <label class="speed">
                   再生速度{" "}
@@ -746,18 +769,13 @@ export function App() {
                     value={speed()}
                     onChange={(e) => setSpeed(+e.currentTarget.value)}
                   >
-                    {[1, 4, 16].map((n) => (
+                    {[1, 16, 120, 600].map((n) => (
                       <option value={n}>{n}×</option>
                     ))}
                   </select>
                 </label>
                 {busy() ? (
-                  <button
-                    class="primary"
-                    onClick={() => {
-                      stop = true;
-                    }}
-                  >
+                  <button class="primary" onClick={halt}>
                     ■　停止
                   </button>
                 ) : (
@@ -835,6 +853,10 @@ export function App() {
               55–57）、検出器アダプターと検出窓（pp. 70, 79–80）
             </li>
             <li>SmartLab Studio II インプレーン測定 操作手順（2020年2月）pp. 2–3, 8, 15–16</li>
+            <li>
+              SmartLab Studio II XRD Measurement プラグイン ユーザーマニュアル pp. 21,
+              32–35（0D走査・測定条件）
+            </li>
             <li>SmartLab XE 薄膜モデル「装置構成」p. 3、⑦–⑨の受光側配置</li>
             <li>SmartLab + HyPix-3000/3000HE System, pp. 9–12、受光側の接続箱と配線</li>
             <li>リガクジャーナル 40(1)「薄膜X線測定法 第4回 In-plane測定」図9・11</li>
