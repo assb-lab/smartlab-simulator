@@ -1,0 +1,995 @@
+import { createMemo, createSignal, onCleanup } from "solid-js";
+import {
+  axes,
+  flat,
+  geometry,
+  K_ALPHA1,
+  type Axis,
+  type Pose,
+  type Vec,
+  validatePose,
+} from "./geometry.ts";
+import { braggAngle, hklAt, reflectionInfo, type Phase, type Sample } from "./crystal.ts";
+import { defaultStack, phaseName, sampleName, samplePhases, type FilmStack } from "./stack.ts";
+import { sampleArchive, sampleReader } from "./sample-session.ts";
+import { StackEditor } from "./StackEditor";
+import cifNotice from "./cif-data/NOTICE.txt?raw";
+import hindNotice from "./fonts/Hind-OFL.txt?raw";
+import notoNotice from "./fonts/NotoSansJP-OFL.txt?raw";
+import { intensity, type Spectrum } from "./intensity.ts";
+import {
+  bisectReflection,
+  csv,
+  measure,
+  modes,
+  mountedTrain,
+  opticalTrains,
+  opticsForMode,
+  planPoints,
+  planSummary,
+  normalizePlan,
+  preset,
+  type Mode,
+  type Plan,
+  type Scan,
+} from "./scans.ts";
+import { Instrument, type View } from "./Instrument";
+import { MeasurementSettings } from "./MeasurementSettings";
+import { interpolatePose, travelMilliseconds } from "./motion.ts";
+import { Profile } from "./Profile";
+
+const axisKeys = Object.keys(axes) as Axis[];
+const modeKeys = Object.keys(modes) as Mode[];
+const workspaceViews = {
+  instrument: "装置",
+  map: "Qマップ",
+  controls: "試料・軸",
+  scan: "測定",
+  results: "結果",
+} as const;
+const samples = {
+  film: "LiCoO₂ / SrRuO₃ / SrTiO₃ (100)",
+  silicon: "Si (100) 単結晶",
+};
+const spectra: Record<Spectrum, string> = { doublet: "Cu Kα₁ + Kα₂", ka1: "Cu Kα₁" };
+const format = (n: number, places = 3) =>
+  (Math.abs(n) < 0.5 * 10 ** -places ? 0 : n).toFixed(places);
+function saveFile(name: string, text: string, type: string) {
+  const url = URL.createObjectURL(new Blob([text], { type })),
+    link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+function initialScan(): Scan {
+  const plan = preset("symmetric", "film", flat);
+  return {
+    plan,
+    sample: "film",
+    spectrum: "doublet",
+    data: planPoints(plan).map((p) => measure(p, "film", "doublet", plan.slit)),
+    complete: true,
+  };
+}
+
+export function App() {
+  const preview = initialScan();
+  const [workspaceView, setWorkspaceView] = createSignal<keyof typeof workspaceViews>("instrument");
+  const [pose, setPose] = createSignal<Pose>(preview.plan.base);
+  const [destination, setDestination] = createSignal<Pose>(preview.plan.base);
+  const [moving, setMoving] = createSignal(false);
+  const [plan, setPlan] = createSignal<Plan>(preview.plan);
+  const train = createMemo(() => mountedTrain(plan().optics));
+  const [sample, setSample] = createSignal<Sample>("film");
+  const [customSample, setCustomSample] = createSignal<FilmStack>();
+  const recordedSample = createMemo(() => {
+    const s = sample();
+    return typeof s === "object" && s !== customSample() ? s : undefined;
+  });
+  const [editing, setEditing] = createSignal<FilmStack>();
+  const [spectrum, setSpectrum] = createSignal<Spectrum>("doublet");
+  const [scans, setScans] = createSignal<Scan[]>([preview]);
+  const [scanIndex, setScanIndex] = createSignal(0);
+  const current = createMemo(() => scans()[scanIndex()]);
+  const [selected, setSelected] = createSignal(-1);
+  const [view, setView] = createSignal<View>("goniometer");
+  const [panel, setPanel] = createSignal<"axes" | "hkl" | "command">("axes");
+  const [busy, setBusy] = createSignal(false),
+    [error, setError] = createSignal("");
+  const [phase, setPhase] = createSignal<Phase>("STO"),
+    [indices, setIndices] = createSignal<Vec>([2, 0, 0]);
+  const reflection = createMemo(() => {
+    try {
+      return reflectionInfo(sample(), phase(), indices());
+    } catch {
+      return undefined;
+    }
+  });
+  const [message, setMessage] = createSignal("wa で現在位置を確認できます。");
+  const [command, setCommand] = createSignal("");
+  const [jog, setJog] = createSignal(0.1);
+  const [physical, setPhysical] = createSignal(false);
+  const [speed, setSpeed] = createSignal(120);
+  const controlPose = () => (busy() ? pose() : destination());
+  const draftPlan = createMemo(() => (busy() ? plan() : { ...plan(), base: destination() }));
+  let dialog!: HTMLDialogElement, importFile!: HTMLInputElement;
+  let frame = 0;
+  onCleanup(() => cancelAnimationFrame(frame));
+  const g = createMemo(() => geometry(pose()));
+  const liveRate = createMemo(() => intensity(pose(), sample(), spectrum(), plan().slit));
+  function attempt(fn: () => void) {
+    try {
+      fn();
+      setError("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+  function travel(target: Pose, arrived?: () => void) {
+    validatePose(target);
+    cancelAnimationFrame(frame);
+    const from = pose();
+    const duration = travelMilliseconds(from, target);
+    setDestination(target);
+    if (!duration) {
+      setPose(target);
+      setMoving(false);
+      arrived?.();
+      return;
+    }
+    setMoving(true);
+    const start = performance.now();
+    let progress = 0;
+    function tick(now: number) {
+      // Keep intermediate poses visible when a 3D frame stalls or the tab resumes.
+      const t = Math.min(1, progress + 1 / 3, Math.max(0, (now - start) / duration));
+      progress = t;
+      setPose(interpolatePose(from, target, t * t * (3 - 2 * t)));
+      if (t < 1) frame = requestAnimationFrame(tick);
+      else {
+        setMoving(false);
+        arrived?.();
+      }
+    }
+    frame = requestAnimationFrame(tick);
+  }
+  function move(p: Pose) {
+    if (busy()) return;
+    travel(p);
+    setSelected(-1);
+  }
+  function halt() {
+    cancelAnimationFrame(frame);
+    setDestination(pose());
+    setMoving(false);
+    setBusy(false);
+  }
+  function chooseMode(m: Mode, s = sample()) {
+    const next = preset(m, s, destination(), plan().optics);
+    setPlan(next);
+    move(next.base);
+  }
+  function activateSample(s: Sample) {
+    const substrate = typeof s === "object" ? s.layers.at(-1) : undefined;
+    const defaultPhase = substrate?.id ?? (s === "silicon" ? "Si" : "STO");
+    if (s !== sample() || !samplePhases(s).includes(phase())) {
+      setPhase(defaultPhase);
+      setIndices(substrate?.normal ?? (s === "silicon" ? [4, 0, 0] : [2, 0, 0]));
+    }
+    setSample(s);
+  }
+  function chooseSample(s: Sample) {
+    chooseMode(plan().mode, s);
+    if (typeof s === "object") setCustomSample(s);
+    activateSample(s);
+  }
+  function editSample() {
+    const s = sample();
+    if (typeof s === "object") setEditing(s);
+    else if (s === "silicon")
+      setEditing({
+        kind: "stack",
+        name: "Si (100)",
+        layers: [
+          {
+            id: "substrate",
+            name: "Si",
+            source: { builtin: "Si" },
+            normal: [1, 0, 0],
+            incident: [0, 1, -1],
+            thicknessNm: null,
+          },
+        ],
+      });
+    else setEditing(defaultStack());
+  }
+  function selectPoint(i: number, sc = current()) {
+    if (busy() || !sc.data[i]) return;
+    setPlan(sc.plan);
+    activateSample(sc.sample);
+    setSpectrum(sc.spectrum);
+    move(sc.data[i].pose);
+    setSelected(i);
+  }
+  function startScan(options = plan()) {
+    if (busy()) return;
+    const actual = { ...options, base: destination() };
+    const points = planPoints(actual);
+    const timing = planSummary(actual);
+    const s = sample(),
+      sp = spectrum();
+    const scan: Scan = { plan: actual, data: [], sample: s, spectrum: sp, complete: false };
+    const history = scans().slice(-11);
+    setPlan(actual);
+    setBusy(true);
+    setSelected(-1);
+    let total = 0;
+    function acquireRow() {
+      const first = total;
+      const end = first + timing.points;
+      const continuous = actual.acquisition === "continuous";
+      const slew = continuous
+        ? 0
+        : travelMilliseconds(points[first].pose, points[first + 1].pose) / 1000;
+      const interval = timing.intervalSeconds + slew;
+      let elapsed = 0,
+        previous = performance.now();
+      function tick(now: number) {
+        try {
+          elapsed += ((now - previous) * speed()) / 1000;
+          previous = now;
+          const progress = elapsed / interval;
+          const due = continuous
+            ? first + 1 + Math.floor(progress)
+            : first + 1 + Math.floor((elapsed - timing.intervalSeconds) / interval);
+          const next = Math.min(end, due, total + 512);
+          if (next > total) {
+            for (let i = total; i < next; i++)
+              scan.data.push(measure(points[i], s, sp, actual.slit));
+            total = next;
+            scan.complete = total === points.length;
+            setScans([...history, { ...scan, data: [...scan.data] }]);
+            setScanIndex(history.length);
+          }
+          if (total === end) {
+            setPose(points[end - 1].pose);
+            if (scan.complete) halt();
+            else travel(points[end].pose, acquireRow);
+            return;
+          }
+          const index = Math.max(first, total - 1);
+          // In step mode each dwell finishes before the move to the next point begins.
+          const fraction = continuous
+            ? progress - (index - first)
+            : total === first
+              ? 0
+              : (elapsed - (index - first) * interval - timing.intervalSeconds) / slew;
+          setPose(
+            interpolatePose(
+              points[index].pose,
+              points[Math.min(index + 1, end - 1)].pose,
+              fraction,
+            ),
+          );
+          frame = requestAnimationFrame(tick);
+        } catch (e) {
+          halt();
+          setError(e instanceof Error ? e.message : String(e));
+        }
+      }
+      frame = requestAnimationFrame(tick);
+    }
+    travel(points[0].pose, acquireRow);
+  }
+  function setNumber(key: Axis, value: number, el?: HTMLInputElement) {
+    attempt(() => move({ ...destination(), [key]: value }));
+    if (el) el.value = String(Number(destination()[key].toFixed(5)));
+  }
+  function chooseScan(index: number) {
+    const sc = scans()[index];
+    setScanIndex(index);
+    setPlan(sc.plan);
+    activateSample(sc.sample);
+    setSpectrum(sc.spectrum);
+    move(sc.plan.base);
+    setSelected(-1);
+  }
+  function targetReflection() {
+    const hkl = indices();
+    if (!hkl.every(Number.isInteger)) throw Error("h k l は整数で指定してください。");
+    move(bisectReflection(phase(), hkl, sample()));
+    if (view() !== "reciprocal") setView("goniometer");
+  }
+  function runCommand() {
+    const [raw, ...args] = command().trim().split(/\s+/);
+    const op = raw.toLowerCase();
+    const n = (i: number) => {
+      const v = Number(args[i]);
+      if (!Number.isFinite(v)) throw Error("数値の引数を確認してください。");
+      return v;
+    };
+    const axis = (name: string) => {
+      const aliases: Record<string, Axis> = { om: "omega", tth: "twoTheta", tthchi: "twoThetaChi" };
+      const key =
+        axisKeys.find((k) => k.toLowerCase() === name?.toLowerCase() || axes[k].symbol === name) ||
+        aliases[name];
+      if (!key) throw Error("未知の軸です。");
+      return key;
+    };
+    if (op === "wa") {
+      setMessage(axisKeys.map((k) => axes[k].symbol + " " + format(pose()[k])).join("  "));
+      return;
+    }
+    if (op === "ct") {
+      setMessage(format(liveRate(), 2) + " model cps");
+      return;
+    }
+    if (op === "mv" || op === "mvr") {
+      if (args.length < 2 || args.length % 2) throw Error("mv 軸名 位置 [軸名 位置 …]");
+      const p = { ...destination() };
+      for (let i = 0; i < args.length; i += 2) {
+        const k = axis(args[i]);
+        p[k] = (op === "mvr" ? p[k] : 0) + n(i + 1);
+      }
+      move(p);
+      setMessage("目標位置 · " + command());
+      return;
+    }
+    if (op === "ascan" && args.length === 4) {
+      startScan({
+        ...plan(),
+        mode: "single",
+        axis: axis(args[0]),
+        start: n(1),
+        end: n(2),
+        range: "absolute",
+        step: undefined,
+        points: n(3),
+      });
+      setMessage(command());
+      return;
+    }
+    throw Error("wa / ct / mv / mvr / ascan が使えます。");
+  }
+  function saveSession() {
+    planSummary(draftPlan());
+    const archive = sampleArchive();
+    const selected = archive.reference(sample());
+    const custom = customSample();
+    const lastCustom = custom ? archive.reference(custom) : undefined;
+    const history = scans().map((sc) => ({ ...sc, sample: archive.reference(sc.sample) }));
+    saveFile(
+      "smartlab-session.json",
+      JSON.stringify({
+        version: 2,
+        sample: selected,
+        customSample: lastCustom,
+        stacks: archive.stacks,
+        spectrum: spectrum(),
+        pose: pose(),
+        plan: draftPlan(),
+        scans: history,
+        scanIndex: scanIndex(),
+      }),
+      "application/json",
+    );
+  }
+  function loadSession(text: string) {
+    if (busy()) return;
+    const s = JSON.parse(text);
+    const readSample = sampleReader(s.version, s.stacks);
+    const validSpectrum = (v: unknown) => v === "ka1" || v === "doublet";
+    function checkPlan(p: Plan) {
+      if (
+        !modeKeys.includes(p.mode) ||
+        !axisKeys.includes(p.axis) ||
+        (p.mode !== "single" && p.axis !== modes[p.mode].axis)
+      )
+        throw Error("走査軸を確認してください。");
+      // Early version-1 sessions stored the scan mode but not the installed optics.
+      if (p.optics === undefined) p.optics = opticsForMode(p.mode);
+      if (
+        !p.optics ||
+        typeof p.optics.inPlane !== "boolean" ||
+        p.optics.inPlane !== opticsForMode(p.mode, p.optics).inPlane
+      )
+        throw Error("光学系と測定モードの組み合わせを確認してください。");
+      // Older files may carry a superseded PSA choice. Keep the installation used by the scan.
+      p.optics = { inPlane: p.optics.inPlane };
+      Object.assign(p, normalizePlan(p));
+      validatePose(p.base);
+    }
+    if (
+      !validSpectrum(s.spectrum) ||
+      !Array.isArray(s.scans) ||
+      !s.scans.length ||
+      s.scans.length > 12 ||
+      !Number.isInteger(s.scanIndex) ||
+      !s.scans[s.scanIndex]
+    )
+      throw Error("SmartLab セッションを読み込めません。");
+    s.sample = readSample(s.sample);
+    const custom = s.customSample === undefined ? undefined : readSample(s.customSample);
+    if (typeof custom === "string") throw Error("カスタム試料を読み込めません。");
+    validatePose(s.pose);
+    checkPlan(s.plan);
+    for (const sc of s.scans) {
+      sc.sample = readSample(sc.sample);
+      checkPlan(sc.plan);
+      const pts = planPoints(sc.plan);
+      if (
+        !validSpectrum(sc.spectrum) ||
+        !Array.isArray(sc.data) ||
+        !sc.data.length ||
+        sc.data.length > pts.length ||
+        typeof sc.complete !== "boolean" ||
+        sc.complete !== (sc.data.length === pts.length)
+      )
+        throw Error("不正な走査データです。");
+      for (const d of sc.data) {
+        validatePose(d.pose);
+        if (
+          !Array.isArray(d.q) ||
+          d.q.length !== 3 ||
+          ![d.x, d.row, d.rate, d.alpha, d.beta, ...d.q].every(Number.isFinite) ||
+          d.rate < 0
+        )
+          throw Error("測定点に不正な値があります。");
+      }
+    }
+    setCustomSample(custom);
+    activateSample(s.sample);
+    setSpectrum(s.spectrum);
+    setScans(s.scans);
+    setScanIndex(s.scanIndex);
+    setPlan(s.plan);
+    move(s.pose);
+  }
+  function armField(source: boolean) {
+    const angle = () =>
+      source ? controlPose().omega : controlPose().twoTheta - controlPose().omega;
+    const symbol = source ? "θs" : "θd";
+    const moveArm = (value: number) =>
+      attempt(() => {
+        const p = destination();
+        move(
+          source
+            ? { ...p, omega: value, twoTheta: value + (p.twoTheta - p.omega) }
+            : { ...p, twoTheta: value + p.omega },
+        );
+      });
+    return (
+      <div class="motor-row">
+        <label for={symbol}>
+          <strong>{symbol}</strong>
+          <span>{source ? "線源アーム" : "受光アーム"}</span>
+        </label>
+        <button class="jog" aria-label={symbol + " 減少"} onClick={() => moveArm(angle() - jog())}>
+          −
+        </button>
+        <input
+          id={symbol}
+          type="number"
+          step="any"
+          value={Number(angle().toFixed(5))}
+          onChange={(e) => {
+            const el = e.currentTarget;
+            moveArm(el.valueAsNumber);
+            queueMicrotask(() => {
+              el.value = String(Number(angle().toFixed(5)));
+            });
+          }}
+        />
+        <button class="jog" aria-label={symbol + " 増加"} onClick={() => moveArm(angle() + jog())}>
+          +
+        </button>
+      </div>
+    );
+  }
+  const motorField = (key: Axis) => (
+    <div class="motor-row">
+      <label for={"axis-" + key}>
+        <strong>{axes[key].symbol}</strong>
+        <span>{axes[key].name}</span>
+      </label>
+      <button
+        class="jog"
+        aria-label={axes[key].symbol + " 減少"}
+        onClick={() => setNumber(key, Number((destination()[key] - jog()).toFixed(6)))}
+      >
+        −
+      </button>
+      <input
+        id={"axis-" + key}
+        aria-label={axes[key].symbol + " " + axes[key].name}
+        type="number"
+        step="any"
+        value={Number(controlPose()[key].toFixed(5))}
+        onChange={(e) => setNumber(key, e.currentTarget.valueAsNumber, e.currentTarget)}
+      />
+      <button
+        class="jog"
+        aria-label={axes[key].symbol + " 増加"}
+        onClick={() => setNumber(key, Number((destination()[key] + jog()).toFixed(6)))}
+      >
+        +
+      </button>
+    </div>
+  );
+  return (
+    <>
+      <header class="mast">
+        <div class="mast-inner flex items-center justify-between gap-4">
+          <div class="brand flex items-center gap-3">
+            <div>
+              <h1>SmartLab</h1>
+              <p>薄膜 XRD シミュレーター</p>
+            </div>
+          </div>
+          <h2 class="workspace-title">測定ワークスペース</h2>
+          <div class="header-actions">
+            <div class={"state " + (busy() || moving() ? "running" : "")} role="status">
+              <i />
+              {moving() ? "軸移動中" : busy() ? "走査中" : "操作待機中"}
+              {moving() && !busy() && (
+                <button class="motion-stop" onClick={halt}>
+                  移動を中止
+                </button>
+              )}
+            </div>
+            <button class="help" onClick={() => dialog.showModal()}>
+              モデルと資料 <span>↗</span>
+            </button>
+          </div>
+        </div>
+      </header>
+      <main class="workspace" data-view={workspaceView()}>
+        <nav class="workspace-nav" aria-label="ワークスペース表示">
+          {(Object.keys(workspaceViews) as (keyof typeof workspaceViews)[]).map((key) => (
+            <button
+              aria-pressed={workspaceView() === key ? "true" : "false"}
+              onClick={() => setWorkspaceView(key)}
+            >
+              {workspaceViews[key]}
+            </button>
+          ))}
+        </nav>
+        {error() && (
+          <div class="error" role="alert">
+            {error()}{" "}
+            <button onClick={() => setError("")} aria-label="エラーを閉じる">
+              ×
+            </button>
+          </div>
+        )}
+        <div class="layout">
+          <aside class="control-column">
+            <section class="card settings">
+              <div class="panel-title">
+                <h2>測定条件</h2>
+              </div>
+              <fieldset disabled={busy()} class="form-stack">
+                <label>
+                  試料
+                  <select
+                    aria-label="試料"
+                    value={
+                      recordedSample()
+                        ? "recorded"
+                        : typeof sample() === "object"
+                          ? "custom"
+                          : String(sample())
+                    }
+                    onChange={(e) => {
+                      const value = e.currentTarget.value;
+                      if (value === "recorded") return;
+                      const s =
+                        value === "custom"
+                          ? customSample()
+                          : value === "silicon"
+                            ? "silicon"
+                            : "film";
+                      if (s) attempt(() => chooseSample(s));
+                    }}
+                  >
+                    {Object.entries(samples).map(([k, v]) => (
+                      <option value={k}>{v}</option>
+                    ))}
+                    {customSample() && (
+                      <option value="custom">{sampleName(customSample()!)}</option>
+                    )}
+                    {recordedSample() && (
+                      <option value="recorded">測定時 · {sampleName(recordedSample()!)}</option>
+                    )}
+                  </select>
+                </label>
+                <button class="secondary stack-open" onClick={editSample}>
+                  薄膜スタックを編集
+                </button>
+                <label>
+                  線源
+                  <select
+                    aria-label="線源"
+                    value={spectrum()}
+                    onChange={(e) => setSpectrum(e.currentTarget.value as Spectrum)}
+                  >
+                    {Object.entries(spectra).map(([k, v]) => (
+                      <option value={k}>{v}</option>
+                    ))}
+                  </select>
+                </label>
+                <details class="optics-details">
+                  <summary>
+                    装着光学系 <span>{train() === "inPlane" ? "面内" : "面外"}</span>
+                  </summary>
+                  <div class="optics-list">
+                    <div class="optics-condition">
+                      <span id="incident-collimator-label">入射コリメータ</span>
+                      <output aria-labelledby="incident-collimator-label">
+                        {opticalTrains[train()].incident}
+                      </output>
+                    </div>
+                    <div class="optics-condition">
+                      <span id="receiving-unit-1-label">受光ユニット1（試料側）</span>
+                      <output aria-labelledby="receiving-unit-1-label">
+                        {opticalTrains[train()].receiving[0]}
+                      </output>
+                    </div>
+                    <div class="optics-condition">
+                      <span id="receiving-unit-2-label">受光ユニット2（検出器側）</span>
+                      <output aria-labelledby="receiving-unit-2-label">
+                        {opticalTrains[train()].receiving[1]}
+                      </output>
+                    </div>
+                  </div>
+                </details>
+              </fieldset>
+            </section>
+            <section class="card axes-card">
+              <div class="panel-title">
+                <h2>ゴニオ制御</h2>
+              </div>
+              <div class="subnav" role="group" aria-label="制御パネル">
+                {(["axes", "hkl", "command"] as const).map((k, i) => (
+                  <button class={panel() === k ? "chosen" : ""} onClick={() => setPanel(k)}>
+                    {["軸位置", "HKL", "コマンド"][i]}
+                  </button>
+                ))}
+              </div>
+              <fieldset disabled={busy()} class="controls">
+                {panel() === "axes" && (
+                  <>
+                    <div class="axis-bar">
+                      <label>
+                        <select
+                          aria-label="アームの操作座標"
+                          value={physical() ? "physical" : "scan"}
+                          onChange={(e) => setPhysical(e.currentTarget.value === "physical")}
+                        >
+                          <option value="scan">測定軸 ω / 2θ</option>
+                          <option value="physical">実アーム θs / θd</option>
+                        </select>
+                      </label>
+                      <label>
+                        ジョグ{" "}
+                        <select value={jog()} onChange={(e) => setJog(+e.currentTarget.value)}>
+                          {[0.001, 0.01, 0.1, 1, 5].map((n) => (
+                            <option value={n}>{n}</option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                    {physical() ? (
+                      <>
+                        {armField(true)}
+                        {armField(false)}
+                      </>
+                    ) : (
+                      <>
+                        {motorField("omega")}
+                        {motorField("twoTheta")}
+                      </>
+                    )}
+                    {axisKeys.slice(2).map(motorField)}
+                    <p class="hint">角度は °、Z は mm</p>
+                  </>
+                )}
+                {panel() === "hkl" && (
+                  <div class="form-stack inner">
+                    <label>
+                      結晶相
+                      <select
+                        aria-label="結晶相"
+                        value={phase()}
+                        onChange={(e) => setPhase(e.currentTarget.value as Phase)}
+                      >
+                        {samplePhases(sample()).map((k) => (
+                          <option value={k}>{phaseName(sample(), k)}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <div class="three-fields">
+                      {["h", "k", "l"].map((k, i) => (
+                        <label>
+                          {k}
+                          <input
+                            type="number"
+                            value={indices()[i]}
+                            onChange={(e) => {
+                              const n = [...indices()] as Vec;
+                              n[i] = e.currentTarget.valueAsNumber;
+                              setIndices(n);
+                            }}
+                          />
+                        </label>
+                      ))}
+                    </div>
+                    <p class="hint">
+                      現在の HKL　
+                      {hklAt(phase(), g().q, sample())
+                        .map((v) => format(v, 2))
+                        .join("　")}
+                    </p>
+                    <p class="hint">
+                      Bragg 2θ　
+                      {(() => {
+                        try {
+                          return format(braggAngle(phase(), indices(), K_ALPHA1, sample())) + "°";
+                        } catch {
+                          return "範囲外";
+                        }
+                      })()}
+                    </p>
+                    {reflection() && (
+                      <output class="hint" aria-label="指定反射の面間隔と構造因子">
+                        d = {format(reflection()!.d, 4)} Å　|F(hkl)|² ={" "}
+                        {Number(reflection()!.fSquared.toPrecision(6))} e²
+                      </output>
+                    )}
+                    <button class="secondary" onClick={() => attempt(targetReflection)}>
+                      等入出射角の反射位置へ
+                    </button>
+                  </div>
+                )}
+                {panel() === "command" && (
+                  <form
+                    class="form-stack inner"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      attempt(runCommand);
+                    }}
+                  >
+                    <label>
+                      模擬コマンド
+                      <input
+                        aria-label="模擬コマンド"
+                        placeholder="mv omega 10 tth 20"
+                        value={command()}
+                        onInput={(e) => setCommand(e.currentTarget.value)}
+                      />
+                    </label>
+                    <button class="secondary">実行</button>
+                    <output>{message()}</output>
+                    <p class="hint">wa · ct · mv · mvr · ascan 軸 開始 終了 点数</p>
+                  </form>
+                )}
+              </fieldset>
+            </section>
+            <section class="card session">
+              <h2>セッション</h2>
+              <div class="flex gap-2">
+                <button disabled={busy() || moving()} onClick={() => attempt(saveSession)}>
+                  保存 ↓
+                </button>
+                <button disabled={busy()} onClick={() => importFile.click()}>
+                  読込 ↑
+                </button>
+              </div>
+              <input
+                ref={(el) => {
+                  importFile = el;
+                }}
+                type="file"
+                accept=".json"
+                hidden
+                onChange={async (e) => {
+                  const input = e.currentTarget,
+                    f = input.files?.[0];
+                  input.value = "";
+                  if (f) {
+                    try {
+                      const s = await f.text();
+                      attempt(() => loadSession(s));
+                    } catch (err) {
+                      setError(String(err));
+                    }
+                  }
+                }}
+              />
+            </section>
+          </aside>
+          <div class="main-col">
+            <Instrument
+              pose={pose()}
+              plan={draftPlan()}
+              spectrum={spectrum()}
+              pathSpectrum={current().spectrum}
+              onMove={(target) => attempt(() => move(target))}
+              movingDisabled={busy()}
+              train={train()}
+              sample={sample()}
+              path={current().sample === sample() ? current().data : []}
+              view={view()}
+              onView={setView}
+            />
+            <div class="readouts card">
+              {(
+                [
+                  ["線源アーム", "θs", g().thetaS, "°"],
+                  ["受光アーム", "θd", g().thetaD, "°"],
+                  ["入射角", "α", g().alpha, "°"],
+                  ["出射角", "β", g().beta, "°"],
+                  ["面内成分", "Q∥", g().qParallel, "Å⁻¹"],
+                  ["法線成分", "Q⊥", g().q[2], "Å⁻¹"],
+                ] as const
+              ).map(([name, sym, n, u]) => (
+                <div>
+                  <span>
+                    {name} <b>{sym}</b>
+                  </span>
+                  <strong>
+                    {format(n)}
+                    <small>{u}</small>
+                  </strong>
+                </div>
+              ))}
+            </div>
+            <section class="card scan-panel">
+              <div class="panel-title flex items-center justify-between gap-2">
+                <h2>スキャン設定</h2>
+                <span class="minor">現在位置を基準に走査</span>
+              </div>
+              <MeasurementSettings
+                plan={draftPlan()}
+                pose={controlPose()}
+                busy={busy()}
+                onMode={(mode) => attempt(() => chooseMode(mode))}
+                onChange={setPlan}
+              />
+              <div class="scan-actions flex flex-wrap items-center justify-between gap-2">
+                <label class="speed">
+                  再生速度{" "}
+                  <select
+                    aria-label="再生速度"
+                    value={speed()}
+                    onChange={(e) => setSpeed(+e.currentTarget.value)}
+                  >
+                    {[1, 16, 120, 600].map((n) => (
+                      <option value={n}>{n}×</option>
+                    ))}
+                  </select>
+                </label>
+                {busy() ? (
+                  <button class="primary" onClick={halt}>
+                    ■　停止
+                  </button>
+                ) : (
+                  <button class="primary" onClick={() => attempt(() => startScan())}>
+                    ▶　スキャン実行
+                  </button>
+                )}
+              </div>
+            </section>
+            <div class="results-group">
+              <Profile scan={current()} selected={selected()} choose={selectPoint} />
+              <div class="history flex flex-wrap items-center justify-between gap-3">
+                <label>
+                  測定履歴{" "}
+                  <select
+                    disabled={busy()}
+                    value={scanIndex()}
+                    onChange={(e) => chooseScan(+e.currentTarget.value)}
+                  >
+                    {scans().map((s, i) => (
+                      <option value={i}>
+                        {i + 1} · {modes[s.plan.mode].name} · {s.data.length} 点
+                        {s.complete ? "" : "（途中）"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  disabled={!current().data.length}
+                  onClick={() =>
+                    saveFile("smartlab-scan.csv", csv(current()), "text/csv;charset=utf-8")
+                  }
+                >
+                  CSV 出力 ↓
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+      {editing() && (
+        <StackEditor
+          initial={editing()!}
+          onApply={(stack) => {
+            chooseSample(stack);
+            setEditing(undefined);
+          }}
+          onCancel={() => setEditing(undefined)}
+        />
+      )}
+      <dialog
+        ref={(el) => {
+          dialog = el;
+        }}
+      >
+        <div class="panel-title flex justify-between items-center">
+          <h2>モデルと資料</h2>
+          <button aria-label="閉じる" onClick={() => dialog.close()}>
+            閉じる ×
+          </button>
+        </div>
+        <article>
+          <h3>ゴニオと走査</h3>
+          <p>
+            水平試料を基準に、線源は θs = ω、受光アームは θd = 2θ − ω で動きます。面内軸 2θχ
+            は受光アームに載ります。2θ = ω にすると受光軌道が水平になります。面内連動では Δφ = Δ2θχ
+            / 2 です。
+          </p>
+          <h3>薄膜用ステージ</h3>
+          <p>
+            指定の SmartLab_ASC6_v3.blend をベースに、χΦZ ゴニオ、RxRy
+            あおりステージ、面内受光ゴニオを追加した模式模型です。軸範囲と干渉余裕は実機未校正です。
+          </p>
+          <h3>計算条件</h3>
+          <p>
+            Cu Kα₁ は 1.540593 Å、Kα₂ は 1.544427 Å。二重線は強度比 2:1、Q と HKL は Kα₁
+            基準です。回折は運動学的モデル、反射率は Parratt 法、計数は相対的な模擬 cps です。
+          </p>
+          <h3>薄膜スタックと CIF</h3>
+          <p>
+            各層の面法線を (hkl)、面内の入射方向を [uvw] で指定します。CIF
+            の占有率と等方性変位を含む
+            構造因子から層ごとの回折強度を求め、層間は非干渉和で合成します。XRR
+            は界面の多重反射を含み、 CIF から追加した層の吸収係数は 0 として計算します。
+          </p>
+          <h3>参照資料</h3>
+          <details>
+            <summary>CIF・散乱因子の出典とライセンス</summary>
+            <pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>
+              {cifNotice}
+            </pre>
+          </details>
+          <details>
+            <summary>フォントの出典とライセンス</summary>
+            <pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>
+              {notoNotice + "\n\n" + hindNotice}
+            </pre>
+          </details>
+          <ul>
+            <li>
+              SmartLab
+              取扱説明書「ゴニオメーター」「χφZアタッチメントプラットフォーム」「RxRyアタッチメントヘッド」
+            </li>
+            <li>
+              同取扱説明書の光学系配置図（pp. 13, 15）、入射・受光スリットの組図（pp. 37–39, 50–51,
+              55–57）、検出器アダプターと検出窓（pp. 70, 79–80）
+            </li>
+            <li>SmartLab Studio II インプレーン測定 操作手順（2020年2月）pp. 2–3, 8, 15–16</li>
+            <li>
+              SmartLab Studio II XRD Measurement プラグイン ユーザーマニュアル pp. 21,
+              32–35（0D走査・測定条件）
+            </li>
+            <li>SmartLab XE 薄膜モデル「装置構成」p. 3、⑦–⑨の受光側配置</li>
+            <li>SmartLab + HyPix-3000/3000HE System, pp. 9–12、受光側の接続箱と配線</li>
+            <li>リガクジャーナル 40(1)「薄膜X線測定法 第4回 In-plane測定」図9・11</li>
+          </ul>
+        </article>
+      </dialog>
+    </>
+  );
+}

@@ -1,0 +1,264 @@
+import { canvasFrame } from "./canvas-frame.mjs";
+import assert from "node:assert/strict";
+import { expect } from "@playwright/test";
+
+async function coordinates(canvas, x, y) {
+  return canvas.evaluate(
+    (el, point) => {
+      const box = el.getBoundingClientRect();
+      const { viewXmin, viewXmax, viewYmin, viewYmax } = el.dataset;
+      const dx = +viewXmax - +viewXmin,
+        dy = +viewYmax - +viewYmin;
+      const scale = Math.min((box.width - 62) / dx, (box.height - 55) / dy);
+      const px = 45 + (box.width - 62 - dx * scale) / 2 + (point.x - +viewXmin) * scale;
+      const py = 17 + (box.height - 55 - dy * scale) / 2 + (+viewYmax - point.y) * scale;
+      // Read the prevailing fill in a small neighbourhood; grid lines, points
+      // and antialiasing can legitimately cover its centre on different GPUs.
+      const pixels = el
+        .getContext("2d")
+        .getImageData(
+          Math.round((px * el.width) / box.width) - 4,
+          Math.round((py * el.height) / box.height) - 4,
+          9,
+          9,
+        ).data;
+      const counts = new Map();
+      for (let i = 0; i < pixels.length; i += 4) {
+        const rgb = (pixels[i] << 16) | (pixels[i + 1] << 8) | pixels[i + 2];
+        counts.set(rgb, (counts.get(rgb) ?? 0) + 1);
+      }
+      const [color] = [...counts].sort((a, b) => b[1] - a[1])[0];
+      return {
+        x: box.left + px,
+        y: box.top + py,
+        color: [color >> 16, (color >> 8) & 255, color & 255],
+      };
+    },
+    { x, y },
+  );
+}
+
+async function dragQ(page, canvas, from, to) {
+  const start = await coordinates(canvas, ...from),
+    end = await coordinates(canvas, ...to);
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(end.x, end.y, { steps: 5 });
+  await page.mouse.up();
+}
+
+const viewWidth = (canvas) => canvas.evaluate((el) => +el.dataset.viewXmax - +el.dataset.viewXmin);
+
+export async function checkMapInteractions(page) {
+  await page.setViewportSize({ width: 1320, height: 960 });
+  await page.reload();
+  await page.evaluate(() => document.fonts.ready);
+  await expect(page.locator(".stage-msg")).toHaveCount(0, { timeout: 35000 });
+  await page.getByLabel("試料", { exact: true }).selectOption("silicon");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 30000 });
+  const map = page.locator(".recip-map"),
+    canvas = map.locator("canvas"),
+    legend = map.getByText("面外共面のブラインド領域");
+  const projection = page.getByLabel("逆格子の投影"),
+    wavelength = page.getByLabel("逆格子の波長");
+  const triangle = map.getByRole("checkbox", { name: "入射・出射・Q" });
+  const select = page.getByLabel("逆格子の反射");
+  await expect(legend).toBeVisible();
+  await expect(projection).toHaveValue("xz");
+  await expect(triangle).toBeChecked();
+  const blind = [201, 205, 213];
+  const inside = [242, 244, 249];
+  const outside = [248, 249, 252];
+  for (const line of ["ka2", "ka1"]) {
+    await wavelength.selectOption(line);
+    for (const x of [-3.31, 3.31])
+      assert.deepEqual(
+        (await coordinates(canvas, x, 1.15)).color,
+        blind,
+        line + " blind region at Qx=" + x,
+      );
+    assert.deepEqual((await coordinates(canvas, -0.39, 4.73)).color, inside);
+    assert.deepEqual((await coordinates(canvas, 6.75, 7.75)).color, outside);
+  }
+  const selectedBefore = await select.inputValue(),
+    full = await viewWidth(canvas);
+  await dragQ(page, canvas, [3.6, 4.15], [-4.2, 0.65]);
+  await expect.poll(() => viewWidth(canvas)).toBeLessThan(full * 0.6);
+  const intermediate = await viewWidth(canvas);
+  assert.deepEqual((await coordinates(canvas, -3.31, 1.15)).color, blind);
+  await dragQ(page, canvas, [-1.5, 1.4], [1.3, 3]);
+  await expect.poll(() => viewWidth(canvas)).toBeLessThan(intermediate * 0.6);
+  await expect(select).toHaveValue(selectedBefore);
+  const magnified = await viewWidth(canvas);
+  await page.getByLabel("再生速度").selectOption("1");
+  await page.getByRole("button", { name: /スキャン実行/ }).click();
+  await expect(page.getByRole("button", { name: /停止/ })).toBeVisible();
+  assert.equal(await viewWidth(canvas), magnified);
+  await page.getByRole("button", { name: /停止/ }).click();
+  await map.getByRole("button", { name: "全範囲に戻す" }).click();
+  await expect.poll(() => viewWidth(canvas)).toBe(full);
+  // Click a reflection far from the default projection. Overlapping domain
+  // indices can differ, so assert its displayed Qx/Qz instead of a fixed index.
+  const reflection = await select.evaluate((el) => {
+    const parse = (choice) =>
+      choice.textContent
+        .match(/· Q \(([^)]+)\)/)[1]
+        .split(", ")
+        .map(Number);
+    const initial = parse(el.selectedOptions[0]);
+    return Array.from(el.options, parse).find(
+      ([x, , z]) => Math.abs(x - initial[0]) > 2 && z > 1 && z < 5,
+    );
+  });
+  assert.ok(reflection);
+  const point = await coordinates(canvas, reflection[0], reflection[2]);
+  await page.mouse.click(point.x, point.y);
+  await expect.poll(() => select.inputValue()).not.toBe(selectedBefore);
+  const toggled = await canvasFrame(canvas);
+  await triangle.uncheck();
+  assert.notDeepEqual(toggled, await canvasFrame(canvas));
+  await triangle.check();
+  await projection.selectOption("radial");
+  const inset = map.locator(".scattering-inset");
+  const vectors = () =>
+    inset
+      .locator("line")
+      .evaluateAll((lines) =>
+        lines.map((line) =>
+          ["x1", "y1", "x2", "y2"].map((attr) => Number(line.getAttribute(attr))),
+        ),
+      );
+  await expect(inset.locator("line")).toHaveCount(3);
+  const [ki, kf, q] = await vectors();
+  assert.deepEqual(ki.slice(2), kf.slice(0, 2));
+  assert.deepEqual(q.slice(0, 2), kf.slice(0, 2));
+  for (const axis of [0, 1]) {
+    const delta = (v) => v[2 + axis] - v[axis];
+    assert.ok(Math.abs(delta(q) - (delta(kf) - delta(ki))) < 1e-8);
+  }
+  await wavelength.selectOption("ka2");
+  await expect.poll(async () => (await vectors())[1][2]).toBeLessThan(kf[2]);
+  await triangle.uncheck();
+  await expect(inset).toBeHidden();
+  await triangle.check();
+  await expect(inset).toBeVisible();
+  await expect(legend).toBeVisible();
+  await projection.selectOption("xy");
+  await expect(legend).toBeHidden();
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("inplane");
+  await projection.selectOption("xz");
+  await expect(legend).toBeHidden();
+
+  await page.getByRole("button", { name: "逆格子", exact: true }).click();
+  const stage = page.locator(".stage canvas");
+  await expect(page.getByText(/ホイール／ピンチで拡大/)).toBeVisible();
+  const overview = await canvasFrame(stage);
+  await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
+  assert.notDeepEqual(overview, await canvasFrame(stage));
+  await page.getByRole("button", { name: "逆格子3Dを縮小" }).click();
+  await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page
+    .getByRole("navigation", { name: "ワークスペース表示" })
+    .getByRole("button", { name: "装置", exact: true })
+    .click();
+  const xTag = page.locator(".stage").getByText("Qx", { exact: true });
+  await expect(xTag).toBeVisible();
+  await canvasFrame(stage);
+  const resized = await xTag.boundingBox();
+  await page.getByRole("button", { name: "視点リセット" }).click();
+  await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
+  await canvasFrame(stage);
+  const nativeAspect = await xTag.boundingBox();
+  assert.ok(
+    Math.hypot(resized.x - nativeAspect.x, resized.y - nativeAspect.y) < 1,
+    "responsive camera fit preserves manual magnification when switching to portrait",
+  );
+  await page.setViewportSize({ width: 1320, height: 960 });
+
+  const touchContext = await page
+    .context()
+    .browser()
+    .newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+  try {
+    const phone = await touchContext.newPage();
+    await phone.goto(page.url());
+    await phone.evaluate(() => document.fonts.ready);
+    await expect(phone.locator(".stage-msg")).toHaveCount(0, { timeout: 35000 });
+    await phone
+      .getByRole("navigation", { name: "ワークスペース表示" })
+      .getByRole("button", { name: "Qマップ" })
+      .click();
+    const mobileCanvas = phone.locator(".recip-map canvas");
+    await expect(mobileCanvas).toBeVisible();
+    const before = await viewWidth(mobileCanvas);
+    const a = await coordinates(mobileCanvas, -4, 0.8),
+      b = await coordinates(mobileCanvas, 3.8, 5.2);
+    const session = await touchContext.newCDPSession(phone);
+    for (const [type, where] of [
+      ["touchStart", a],
+      ["touchMove", b],
+      ["touchEnd", null],
+    ]) {
+      await session.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints: where ? [{ x: where.x, y: where.y }] : [],
+      });
+    }
+    await expect.poll(() => viewWidth(mobileCanvas)).toBeLessThan(before * 0.6);
+    const reset = phone.getByRole("button", { name: "全範囲に戻す" });
+    await expect(reset).toBeInViewport({ ratio: 1 });
+    // Keep the drag and subsequent finger tap on the same emulated input device.
+    const box = await reset.boundingBox();
+    const tap = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    const hit = await phone.evaluate(
+      ({ x, y }) => document.elementFromPoint(x, y)?.closest("button")?.textContent.trim(),
+      tap,
+    );
+    assert.equal(hit, "全範囲に戻す");
+    await phone.evaluate(() => {
+      window.zoomInputLog = [];
+      for (const type of ["pointerdown", "pointerup", "pointercancel", "click"]) {
+        document.addEventListener(
+          type,
+          (e) =>
+            window.zoomInputLog.push([
+              type,
+              e.target.tagName,
+              e.target.textContent?.slice(0, 22),
+              e.clientX,
+              e.clientY,
+            ]),
+          { capture: true, once: true },
+        );
+      }
+    });
+    await session.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [tap],
+    });
+    await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    try {
+      await expect(reset).toBeDisabled({ timeout: 15000 });
+    } catch (error) {
+      console.error(
+        "Mobile map reset",
+        tap,
+        await phone.evaluate(() => ({
+          events: window.zoomInputLog,
+          scale: visualViewport.scale,
+          offset: visualViewport.offsetTop,
+        })),
+      );
+      throw error;
+    }
+    await expect.poll(() => viewWidth(mobileCanvas)).toBe(before);
+    assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  } finally {
+    await touchContext.close();
+  }
+}

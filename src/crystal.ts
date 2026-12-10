@@ -1,0 +1,114 @@
+import { add, cross, dot, rad, rotZ, scale, type Vec } from "./geometry.ts";
+import { crystals } from "./builtin-crystals.ts";
+import {
+  compiledLayers,
+  catalogRadius,
+  type BuiltinPhase,
+  type Sample,
+  type FilmStack,
+} from "./stack.ts";
+export { crystals };
+export type { Sample };
+export type Phase = string;
+
+function basisFor(phase: string, sample?: Sample) {
+  if (sample && typeof sample === "object") {
+    const row = compiledLayers(sample).find((l) => l.phase === phase);
+    if (!row) throw Error("指定した結晶相はこの試料にありません。");
+    return row.basis;
+  }
+  if (!Object.hasOwn(crystals, phase)) throw Error("結晶相が見つかりません。");
+  return crystals[phase as BuiltinPhase].basis;
+}
+export function reciprocalVector(phase: Phase, hkl: Vec, sample?: Sample): Vec {
+  const [u, v, w] = basisFor(phase, sample);
+  return add(add(scale(u, hkl[0]), scale(v, hkl[1])), scale(w, hkl[2]));
+}
+export function hklAt(phase: Phase, q: Vec, sample?: Sample): Vec {
+  const [u, v, w] = basisFor(phase, sample);
+  const det = dot(u, cross(v, w));
+  return scale([dot(q, cross(v, w)), dot(q, cross(w, u)), dot(q, cross(u, v))], 1 / det);
+}
+export function reflectionInfo(sample: Sample, phase: Phase, hkl: Vec) {
+  if (!hkl.every(Number.isSafeInteger) || hkl.every((i) => i === 0))
+    throw Error("hkl はゼロベクトル以外の整数で指定してください。");
+  const layer = compiledLayers(sample).find((l) => l.phase === phase);
+  if (!layer) throw Error("指定した結晶相はこの試料にありません。");
+  const q = reciprocalVector(phase, hkl, sample);
+  return { d: (2 * Math.PI) / Math.hypot(...q), fSquared: layer.factor(hkl, q) };
+}
+export interface Reflection {
+  phase: Phase;
+  hkl: Vec;
+  q: Vec;
+  amplitude: number;
+  thickness: number;
+}
+const presetCatalogs = new Map<string, Reflection[]>();
+const stackCatalogs = new WeakMap<FilmStack, Reflection[]>();
+export function reflections(sample: Sample) {
+  const cached =
+    typeof sample === "string" ? presetCatalogs.get(sample) : stackCatalogs.get(sample);
+  if (cached) return cached;
+  const points: Reflection[] = [];
+  for (const cr of compiledLayers(sample)) {
+    const [mh, mk, ml] = cr.limits;
+    const [u, v, w] = cr.basis;
+    for (let h = -mh; h <= mh; h++)
+      for (let k = -mk; k <= mk; k++)
+        for (let l = -ml; l <= ml; l++) {
+          const hkl: Vec = [h, k, l],
+            q = add(add(scale(u, h), scale(v, k)), scale(w, l));
+          const len = Math.hypot(...q);
+          if (len < 0.001 || len > catalogRadius) continue;
+          const f2 = cr.factor(hkl, q);
+          if (f2 < 1e-8) continue;
+          const amplitude =
+            ((f2 / cr.volume ** 2) * (cr.thickness ? (cr.thickness * 10) ** 2 : 350000)) /
+            cr.domains;
+          for (let d = 0; d < cr.domains; d++)
+            points.push({
+              phase: cr.phase,
+              hkl,
+              q: rotZ(q, 90 * d),
+              amplitude,
+              thickness: cr.thickness,
+            });
+        }
+  }
+  if (typeof sample === "string") presetCatalogs.set(sample, points);
+  else stackCatalogs.set(sample, points);
+  return points;
+}
+// Index xy so a scan only sums reflections within its angular resolution.
+type Bins = Map<string, Reflection[]>;
+const presetIndexes = new Map<string, Bins>();
+const stackIndexes = new WeakMap<FilmStack, Bins>();
+const binSize = 0.1;
+export function nearby(sample: Sample, q: Vec) {
+  let index = typeof sample === "string" ? presetIndexes.get(sample) : stackIndexes.get(sample);
+  if (!index) {
+    index = new Map();
+    for (const r of reflections(sample)) {
+      const key = Math.floor(r.q[0] / binSize) + "," + Math.floor(r.q[1] / binSize);
+      if (!index.has(key)) index.set(key, []);
+      index.get(key)!.push(r);
+    }
+    if (typeof sample === "string") presetIndexes.set(sample, index);
+    else stackIndexes.set(sample, index);
+  }
+  const ix = Math.floor(q[0] / binSize),
+    iy = Math.floor(q[1] / binSize);
+  const found: Reflection[] = [];
+  for (let x = ix - 1; x <= ix + 1; x++)
+    for (let y = iy - 1; y <= iy + 1; y++) {
+      const bin = index.get(x + "," + y);
+      if (bin) found.push(...bin);
+    }
+  return found;
+}
+export function braggAngle(phase: Phase, hkl: Vec, wavelength: number, sample?: Sample) {
+  const sine = (Math.hypot(...reciprocalVector(phase, hkl, sample)) * wavelength) / (4 * Math.PI);
+  if (sine <= 0 || sine > 1) throw Error("この反射は指定波長の Ewald 球に到達しません。");
+  return (2 * Math.asin(sine)) / rad;
+}

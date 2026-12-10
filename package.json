@@ -1,0 +1,35 @@
+{
+  "name": "smartlab-simulator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vp dev",
+    "build": "pnpm typecheck && vp build",
+    "preview": "vp preview",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "test:browser": "node tests/browser.mjs"
+  },
+  "dependencies": {
+    "@solidjs/web": "2.0.5",
+    "solid-js": "2.0.5",
+    "three": "0.185.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "@solidjs/vite-plugin": "3.0.1",
+    "@tailwindcss/vite": "4.3.5",
+    "@types/three": "0.185.0",
+    "tailwindcss": "4.3.5",
+    "typescript": "7.0.2",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.0",
+    "vite-plugin-singlefile": "2.3.4",
+    "vite-plus": "1.9.0"
+  },
+  "engines": {
+    "node": "26.x",
+    "pnpm": "12.x"
+  },
+  "packageManager": "pnpm@12.21.0"
+}

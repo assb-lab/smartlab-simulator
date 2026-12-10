@@ -1,0 +1,198 @@
+.recip-tools,
+.recip-paths,
+.recip-selection,
+.recip-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.recip-tools,
+.recip-paths,
+.recip-selection {
+  padding: 10px 15px;
+}
+.recip-tools label,
+.recip-selection label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.recip-tools select,
+.recip-selection select {
+  padding: 4px;
+  font-size: 12px;
+}
+.recip-tools .recip-limit {
+  margin-left: auto;
+  font: 11px var(--mono);
+  color: var(--muted);
+}
+.recip-collapse {
+  padding: 3px 8px;
+  font-size: 11px;
+}
+.recip-plot {
+  position: relative;
+  border-block: 1px solid var(--edge);
+}
+.recip-projection {
+  display: block;
+  width: 100%;
+  height: clamp(290px, 35vh, 410px);
+  cursor: crosshair;
+}
+.recip-legend {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  gap: 4px 8px;
+  padding: 3px 7px;
+  border-radius: 4px;
+  background: #ffffffdb;
+  color: var(--text);
+  font-size: 10px;
+  pointer-events: none;
+}
+.recip-legend span,
+.recip-paths label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.recip-legend i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.recip-paths {
+  font-size: 11px;
+  color: var(--text);
+  padding-bottom: 4px;
+}
+.recip-paths input {
+  accent-color: var(--science-blue);
+}
+.recip-paths i {
+  width: 15px;
+  border-top: 2px solid;
+}
+.recip-paths .recip-axis {
+  border-color: #595959;
+  border-top-style: dashed;
+}
+.recip-paths .recip-plan {
+  border-color: var(--science-blue);
+  border-top-style: dashed;
+}
+.recip-paths .recip-data {
+  border-color: #b8480d;
+}
+.recip-selection label,
+.recip-selection select {
+  min-width: 0;
+  max-width: 100%;
+}
+.recip-selection select {
+  width: min(260px, 58vw);
+}
+.recip-selection button {
+  padding: 4px 10px;
+}
+.recip-error {
+  color: #853d20;
+  font-size: 12px;
+  padding: 5px 15px;
+}
+@media (max-width: 600px) {
+  .recip-tools,
+  .recip-paths,
+  .recip-selection {
+    padding-inline: 9px;
+    gap: 6px 9px;
+  }
+  .recip-tools .recip-limit {
+    margin: 0;
+  }
+  .recip-selection select {
+    width: 48vw;
+  }
+  .recip-selection button {
+    font-size: 11px;
+  }
+  .recip-projection {
+    height: 325px;
+  }
+}
+.recip-projection {
+  touch-action: none;
+  user-select: none;
+}
+.map-gesture,
+.scattering-inset small {
+  font-size: 10px;
+  color: var(--muted);
+}
+.scattering-inset {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  border-top: 1px solid var(--edge);
+  background: #fff;
+  color: var(--text);
+  font-size: 11px;
+}
+.scattering-inset svg {
+  width: 132px;
+  height: 66px;
+}
+.scattering-inset small {
+  display: block;
+}
+.scattering-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: #ffffffe6;
+  padding: 2px 5px;
+  border-radius: 3px;
+}
+.scattering-key i {
+  font-style: normal;
+  font-weight: 600;
+}
+@media (max-width: 600px) {
+  .stage-foot:has(.scattering-key) {
+    flex-wrap: wrap;
+    gap: 3px 6px;
+  }
+}
+.recip-legend .blind-key {
+  border-radius: 1px;
+  background: #c9cdd5;
+  border: 1px solid #949ca9;
+  width: 10px;
+  height: 8px;
+}
+.recip-map .recip-plot:has(.scattering-inset) .recip-projection {
+  height: calc(100% - 45px);
+}
+.recip-plot .scattering-inset {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 45px;
+}
+.scattering-inset svg {
+  height: 44px;
+  width: 95px;
+}
+.recip-legend .scattering-key i {
+  width: auto;
+  height: auto;
+  border-radius: 0;
+}
