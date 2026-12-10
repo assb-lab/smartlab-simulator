@@ -102,6 +102,7 @@ export function Instrument(props: {
   const [stageHover, setStageHover] = createSignal<
     { px: number; py: number; w: number; h: number; r: Reflection; q: Vec } | undefined
   >();
+  const hasStageHover = createMemo(() => props.view === "reciprocal" && Boolean(stageHover()));
   const [projection, setProjection] = createSignal<Projection>(
     props.train === "inPlane" ? "xy" : "xz",
   );
@@ -373,6 +374,7 @@ export function Instrument(props: {
     let pointerStart: [number, number] | undefined;
     let hoverFrame = 0,
       hoverClient: [number, number] | undefined;
+    const scratchVec = new THREE.Vector3();
     const pick3D = (clientX: number, clientY: number) => {
       const bounds = renderer.domElement.getBoundingClientRect();
       let nearest: { r: Reflection; q: Vec } | undefined,
@@ -381,17 +383,52 @@ export function Instrument(props: {
         plane = projection(),
         inPlane = props.plan.optics.inPlane;
       const rot = inLab ? sampleRotationMatrix(props.pose, mount()) : undefined;
-      for (const point of points()) {
-        const q = rot ? applyRotation(rot, point.q) : point.q;
-        if (rot && !isOnOpticalPlane(q, plane, inPlane)) continue;
-        const screen = toThree(q).project(camera);
-        if (Math.abs(screen.z) > 1) continue;
-        const x = bounds.left + ((1 + screen.x) * bounds.width) / 2;
-        const y = bounds.top + ((1 - screen.y) * bounds.height) / 2;
-        const distance = Math.hypot(clientX - x, clientY - y);
-        if (distance < min) {
-          nearest = { r: point, q };
-          min = distance;
+      const list = points();
+      if (rot) {
+        const checkZ = plane === "xy" || (plane === "radial" && inPlane);
+        const m0 = rot[0],
+          m1 = rot[1],
+          m2 = rot[2];
+        const m00 = m0[0],
+          m01 = m0[1],
+          m02 = m0[2],
+          m10 = m1[0],
+          m11 = m1[1],
+          m12 = m1[2],
+          m20 = m2[0],
+          m21 = m2[1],
+          m22 = m2[2];
+        for (let i = 0; i < list.length; i++) {
+          const point = list[i];
+          const [rx, ry, rz] = point.q;
+          const off = checkZ ? m02 * rx + m12 * ry + m22 * rz : m01 * rx + m11 * ry + m21 * rz;
+          if (Math.abs(off) > LIVE_SLICE_TOLERANCE) continue;
+          const lx = m00 * rx + m10 * ry + m20 * rz;
+          const ly = checkZ ? m01 * rx + m11 * ry + m21 * rz : off;
+          const lz = checkZ ? off : m02 * rx + m12 * ry + m22 * rz;
+          scratchVec.set(lx, lz, -ly).project(camera);
+          if (Math.abs(scratchVec.z) > 1) continue;
+          const x = bounds.left + ((1 + scratchVec.x) * bounds.width) / 2;
+          const y = bounds.top + ((1 - scratchVec.y) * bounds.height) / 2;
+          const distance = Math.hypot(clientX - x, clientY - y);
+          if (distance < min) {
+            nearest = { r: point, q: [lx, ly, lz] };
+            min = distance;
+          }
+        }
+      } else {
+        for (let i = 0; i < list.length; i++) {
+          const point = list[i];
+          const q = point.q;
+          scratchVec.set(q[0], q[2], -q[1]).project(camera);
+          if (Math.abs(scratchVec.z) > 1) continue;
+          const x = bounds.left + ((1 + scratchVec.x) * bounds.width) / 2;
+          const y = bounds.top + ((1 - scratchVec.y) * bounds.height) / 2;
+          const distance = Math.hypot(clientX - x, clientY - y);
+          if (distance < min) {
+            nearest = { r: point, q };
+            min = distance;
+          }
         }
       }
       return { nearest, bounds };
@@ -796,28 +833,39 @@ export function Instrument(props: {
     };
   });
   createEffect(
-    () => [
-      props.pose,
-      props.mount,
-      props.train,
-      props.sample,
-      points(),
-      wavelength(),
-      axisPath(),
-      scanPath(),
-      dataPath(),
-      selection(),
-      props.view,
-      beam(),
-      ewald(),
-      liveMap(),
-      projection(),
-      props.plan.optics.inPlane,
-      showTriangle(),
-      labels(),
-      stageFocus(),
-      opticFocus(),
-    ],
+    () => {
+      const v = props.view;
+      if (v === "reciprocal") {
+        return [
+          v,
+          props.pose,
+          props.mount,
+          props.sample,
+          points(),
+          wavelength(),
+          axisPath(),
+          scanPath(),
+          dataPath(),
+          selection(),
+          ewald(),
+          liveMap(),
+          projection(),
+          props.plan.optics.inPlane,
+          showTriangle(),
+          labels(),
+        ];
+      }
+      return [
+        v,
+        props.pose,
+        props.mount,
+        props.train,
+        beam(),
+        labels(),
+        stageFocus(),
+        opticFocus(),
+      ];
+    },
     () => refresh(),
   );
   return (
@@ -932,40 +980,55 @@ export function Instrument(props: {
               {message()}
             </div>
           )}
-          {props.view === "reciprocal" && stageHover() && (
+          {hasStageHover() && (
             <div
               class="hover-tip"
               role="tooltip"
-              style={{
-                ...(stageHover()!.px > stageHover()!.w * 0.62
-                  ? { right: stageHover()!.w - stageHover()!.px + 12 + "px" }
-                  : { left: stageHover()!.px + 12 + "px" }),
-                ...(stageHover()!.py < 74
-                  ? { top: stageHover()!.py + 12 + "px" }
-                  : { bottom: stageHover()!.h - stageHover()!.py + 12 + "px" }),
-              }}
-            >
-              {(() => {
-                const h = stageHover()!;
-                const d = (2 * Math.PI) / Math.hypot(...h.r.q);
-                return (
-                  <>
-                    <div class="hover-tip-title">
-                      <i style={{ background: phaseColor(props.sample, h.r.phase) }} />
-                      <strong>
-                        {phaseName(props.sample, h.r.phase)} ({h.r.hkl.join(" ")})
-                      </strong>
-                    </div>
-                    <div>
-                      |F(hkl)|² = {formatStructureFactor(h.r.fSquared)} e² · d = {d.toFixed(4)} Å
-                    </div>
-                    <div>
-                      Q = ({h.q.map((n) => (Math.abs(n) < 0.0005 ? 0 : n).toFixed(3)).join(", ")})
-                      Å⁻¹
-                    </div>
-                  </>
-                );
+              style={(() => {
+                const h = stageHover();
+                if (!h) return undefined;
+                return {
+                  ...(h.px > h.w * 0.62
+                    ? { right: h.w - h.px + 12 + "px" }
+                    : { left: h.px + 12 + "px" }),
+                  ...(h.py < 74
+                    ? { top: h.py + 12 + "px" }
+                    : { bottom: h.h - h.py + 12 + "px" }),
+                };
               })()}
+            >
+              <div class="hover-tip-title">
+                <i
+                  style={{
+                    background: (() => {
+                      const h = stageHover();
+                      return h ? phaseColor(props.sample, h.r.phase) : "transparent";
+                    })(),
+                  }}
+                />
+                <strong>
+                  {(() => {
+                    const h = stageHover();
+                    return h ? `${phaseName(props.sample, h.r.phase)} (${h.r.hkl.join(" ")})` : "";
+                  })()}
+                </strong>
+              </div>
+              <div>
+                {(() => {
+                  const h = stageHover();
+                  if (!h) return "";
+                  const d = (2 * Math.PI) / Math.hypot(...h.r.q);
+                  return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å`;
+                })()}
+              </div>
+              <div>
+                {(() => {
+                  const h = stageHover();
+                  return h
+                    ? `Q = (${h.q.map((n) => (Math.abs(n) < 0.0005 ? 0 : n).toFixed(3)).join(", ")}) Å⁻¹`
+                    : "";
+                })()}
+              </div>
             </div>
           )}
           <div class="stage-foot">

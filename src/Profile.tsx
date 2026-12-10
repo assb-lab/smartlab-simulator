@@ -104,6 +104,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
   type Drag = { id: number; start: Pixel; end: Pixel };
   const [drag, setDrag] = createSignal<Drag>();
   const [hover, setHover] = createSignal<ProfileHover>();
+  const hasHoverTip = createMemo(() => Boolean(hover() && !drag()));
   const hoverMarkKey = createMemo(() => {
     const h = hover();
     return h ? `${h.pointIndex}:${h.peak?.reflection.phase ?? ""}` : "";
@@ -649,57 +650,69 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
             setHover(undefined);
           }}
         />
-        {hover() && !drag() && (
+        {hasHoverTip() && (
           <div
             class="hover-tip"
             role="tooltip"
-            style={{
-              ...(hover()!.px > hover()!.w * 0.58
-                ? { right: hover()!.w - hover()!.px + 12 + "px" }
-                : { left: hover()!.px + 12 + "px" }),
-              ...(hover()!.py < 68
-                ? { top: hover()!.py + 12 + "px" }
-                : { bottom: hover()!.h - hover()!.py + 12 + "px" }),
-            }}
-          >
-            {(() => {
-              const h = hover()!;
-              const sc = props.scan;
-              const isRsm = sc.plan.mode === "rsm";
-              const pt = h.pointIndex >= 0 ? sc.data[h.pointIndex] : undefined;
-              const axisInfo = axes[sc.plan.axis];
-              return (
-                <>
-                  {h.peak && (
-                    <>
-                      <div class="hover-tip-title">
-                        <i style={{ background: phaseColor(sc.sample, h.peak.reflection.phase) }} />
-                        <strong>
-                          {phaseName(sc.sample, h.peak.reflection.phase)} (
-                          {h.peak.reflection.hkl.join(" ")})
-                          {sc.spectrum === "doublet"
-                            ? h.peak.line === "ka1"
-                              ? " · Kα₁"
-                              : " · Kα₂"
-                            : ""}
-                        </strong>
-                      </div>
-                      <div>
-                        |F(hkl)|² = {formatStructureFactor(h.peak.reflection.fSquared)} e² · d ={" "}
-                        {h.peak.d.toFixed(4)} Å
-                      </div>
-                    </>
-                  )}
-                  <div>
-                    {isRsm
-                      ? `Qx = ${(pt ? pt.q[0] : h.x).toFixed(3)}, Qz = ${(pt ? pt.q[2] : h.y).toFixed(3)} Å⁻¹` +
-                        (pt ? ` · ${formatRate(pt.rate)} cps` : "")
-                      : `${axisInfo.symbol} = ${(pt ? pt.x : h.x).toFixed(3)} ${axisInfo.unit}` +
-                        (pt ? ` · ${formatRate(pt.rate)} cps` : "")}
-                  </div>
-                </>
-              );
+            style={(() => {
+              const h = hover();
+              if (!h) return undefined;
+              return {
+                ...(h.px > h.w * 0.58
+                  ? { right: h.w - h.px + 12 + "px" }
+                  : { left: h.px + 12 + "px" }),
+                ...(h.py < 68
+                  ? { top: h.py + 12 + "px" }
+                  : { bottom: h.h - h.py + 12 + "px" }),
+              };
             })()}
+          >
+            <div
+              class="hover-tip-title"
+              style={{ display: hover()?.peak ? "flex" : "none" }}
+            >
+              <i
+                style={{
+                  background: (() => {
+                    const p = hover()?.peak;
+                    return p ? phaseColor(props.scan.sample, p.reflection.phase) : "transparent";
+                  })(),
+                }}
+              />
+              <strong>
+                {(() => {
+                  const p = hover()?.peak;
+                  if (!p) return "";
+                  const sc = props.scan;
+                  const suffix =
+                    sc.spectrum === "doublet" ? (p.line === "ka1" ? " · Kα₁" : " · Kα₂") : "";
+                  return `${phaseName(sc.sample, p.reflection.phase)} (${p.reflection.hkl.join(" ")})${suffix}`;
+                })()}
+              </strong>
+            </div>
+            <div style={{ display: hover()?.peak ? "block" : "none" }}>
+              {(() => {
+                const p = hover()?.peak;
+                return p
+                  ? `|F(hkl)|² = ${formatStructureFactor(p.reflection.fSquared)} e² · d = ${p.d.toFixed(4)} Å`
+                  : "";
+              })()}
+            </div>
+            <div>
+              {(() => {
+                const h = hover();
+                if (!h) return "";
+                const sc = props.scan;
+                const isRsm = sc.plan.mode === "rsm";
+                const pt = h.pointIndex >= 0 ? sc.data[h.pointIndex] : undefined;
+                const axisInfo = axes[sc.plan.axis];
+                return isRsm
+                  ? `Qx = ${(pt ? pt.q[0] : h.x).toFixed(3)}, Qz = ${(pt ? pt.q[2] : h.y).toFixed(3)} Å⁻¹` +
+                      (pt ? ` · ${formatRate(pt.rate)} cps` : "")
+                  : `${axisInfo.symbol} = ${(pt ? pt.x : h.x).toFixed(3)} ${axisInfo.unit}` +
+                      (pt ? ` · ${formatRate(pt.rate)} cps` : "");
+              })()}
+            </div>
           </div>
         )}
         {drag() && (

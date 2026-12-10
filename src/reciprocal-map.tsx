@@ -167,6 +167,7 @@ export function ReciprocalProjection(props: {
     { id: number; start: Pixel; end: Pixel } | undefined
   >();
   const [hover, setHover] = createSignal<MapHover>();
+  const hasHoverTip = createMemo(() => Boolean(hover() && !gesture()));
   const hoveredReflection = createMemo(() => {
     const h = hover();
     return h?.kind === "reflection" ? h.r : undefined;
@@ -242,17 +243,24 @@ export function ReciprocalProjection(props: {
   );
   let observer: ResizeObserver | undefined;
   let hoverFrame = 0,
-    pendingHover: Pixel | undefined;
+    pendingHover: Pixel | undefined,
+    lastVisibleCount = "";
+  let backdropCanvas: HTMLCanvasElement | undefined,
+    staticBgCanvas: HTMLCanvasElement | undefined;
   // Cache the grid, limit boundary, blind region and axis labels separately from
   // the specimen lattice so Live mode can rotate 3D reflections at 60 fps.
   const backdrop = createMemo(() => {
     const v = viewport(),
       plane = props.plane,
       d = Math.min(devicePixelRatio, 2);
-    const base = document.createElement("canvas");
-    base.width = Math.round(v.w * d);
-    base.height = Math.round(v.h * d);
+    if (!backdropCanvas) backdropCanvas = document.createElement("canvas");
+    const base = backdropCanvas;
+    const pw = Math.round(v.w * d),
+      ph = Math.round(v.h * d);
+    if (base.width !== pw) base.width = pw;
+    if (base.height !== ph) base.height = ph;
     const ctx = base.getContext("2d")!;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.scale(d, d);
     ctx.fillStyle = "#f8f9fc";
     ctx.fillRect(0, 0, v.w, v.h);
@@ -331,16 +339,18 @@ export function ReciprocalProjection(props: {
     ctx.rotate(-Math.PI / 2);
     ctx.fillText(projectionAxes[plane][1] + " (Å⁻¹)", 0, 0);
     ctx.restore();
-    return base;
+    return { canvas: base };
   });
   const background = createMemo(() => {
-    const gridCanvas = backdrop();
-    if (props.frame === "lab") return gridCanvas;
+    const gridCanvas = backdrop().canvas;
+    if (props.frame === "lab") return { canvas: gridCanvas };
     const v = viewport();
-    const base = document.createElement("canvas");
-    base.width = gridCanvas.width;
-    base.height = gridCanvas.height;
+    if (!staticBgCanvas) staticBgCanvas = document.createElement("canvas");
+    const base = staticBgCanvas;
+    if (base.width !== gridCanvas.width) base.width = gridCanvas.width;
+    if (base.height !== gridCanvas.height) base.height = gridCanvas.height;
     const ctx = base.getContext("2d")!;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(gridCanvas, 0, 0);
     ctx.scale(base.width / v.w, base.height / v.h);
     ctx.save();
@@ -355,12 +365,12 @@ export function ReciprocalProjection(props: {
       ctx.fill();
     }
     ctx.restore();
-    return base;
+    return { canvas: base };
   });
   function draw() {
     if (!canvas) return;
     const v = viewport(),
-      base = background(),
+      base = background().canvas,
       rot = rotation();
     if (canvas.width !== base.width) canvas.width = base.width;
     if (canvas.height !== base.height) canvas.height = base.height;
@@ -443,9 +453,17 @@ export function ReciprocalProjection(props: {
         ctx.fill();
       }
       ctx.globalAlpha = 1;
-      canvas.dataset.visibleCount = String(visibleCount);
+      const countText = String(visibleCount);
+      if (countText !== lastVisibleCount) {
+        lastVisibleCount = countText;
+        canvas.dataset.visibleCount = countText;
+      }
     } else {
-      canvas.dataset.visibleCount = String(props.lattice.length);
+      const countText = String(props.lattice.length);
+      if (countText !== lastVisibleCount) {
+        lastVisibleCount = countText;
+        canvas.dataset.visibleCount = countText;
+      }
     }
     for (const [rows, color, width, dash] of [
       [props.axis, "#595959", 1.6, [4, 3]],
@@ -601,19 +619,55 @@ export function ReciprocalProjection(props: {
   ): { r: Reflection; q: Vec } | undefined {
     const v = viewport(),
       rot = rotation(),
+      plane = props.plane,
       inPlane = Boolean(props.inPlaneOptics);
     let best: { r: Reflection; q: Vec } | undefined,
       min = maxDistance,
       depth = Infinity;
-    for (const r of props.lattice) {
-      const q3 = rot ? applyRotation(rot, r.q) : r.q;
-      if (rot && !isOnOpticalPlane(q3, props.plane, inPlane)) continue;
-      const xy = projectQ(q3, props.plane);
+    const tq = props.triangle.q;
+    if (rot) {
+      const checkZ = plane === "xy" || (plane === "radial" && inPlane);
+      const m0 = rot[0],
+        m1 = rot[1],
+        m2 = rot[2];
+      const m00 = m0[0],
+        m01 = m0[1],
+        m02 = m0[2],
+        m10 = m1[0],
+        m11 = m1[1],
+        m12 = m1[2],
+        m20 = m2[0],
+        m21 = m2[1],
+        m22 = m2[2];
+      for (let i = 0; i < props.lattice.length; i++) {
+        const r = props.lattice[i];
+        const [rx, ry, rz] = r.q;
+        const off = checkZ ? m02 * rx + m12 * ry + m22 * rz : m01 * rx + m11 * ry + m21 * rz;
+        if (Math.abs(off) > LIVE_SLICE_TOLERANCE) continue;
+        const lx = m00 * rx + m10 * ry + m20 * rz;
+        const ly = checkZ ? m01 * rx + m11 * ry + m21 * rz : off;
+        const lz = checkZ ? off : m02 * rx + m12 * ry + m22 * rz;
+        const px = plane === "radial" ? Math.hypot(lx, ly) : lx;
+        const py = plane === "xy" ? ly : lz;
+        if (px < v.xmin || px > v.xmax || py < v.ymin || py > v.ymax) continue;
+        const distance = Math.hypot(v.X(px) - x, v.Y(py) - y);
+        if (distance > min + 1e-6) continue;
+        const d = Math.hypot(lx - tq[0], ly - tq[1], lz - tq[2]);
+        if (distance < min - 1e-6 || (Math.abs(distance - min) < 1e-6 && d < depth)) {
+          best = { r, q: [lx, ly, lz] };
+          min = distance;
+          depth = d;
+        }
+      }
+      return best;
+    }
+    for (const { r, xy } of projected()) {
       if (xy[0] < v.xmin || xy[0] > v.xmax || xy[1] < v.ymin || xy[1] > v.ymax) continue;
       const distance = Math.hypot(v.X(xy[0]) - x, v.Y(xy[1]) - y);
-      const d = Math.hypot(...q3.map((n, i) => n - props.triangle.q[i]));
+      if (distance > min + 1e-6) continue;
+      const d = Math.hypot(r.q[0] - tq[0], r.q[1] - tq[1], r.q[2] - tq[2]);
       if (distance < min - 1e-6 || (Math.abs(distance - min) < 1e-6 && d < depth)) {
-        best = { r, q: q3 };
+        best = { r, q: r.q };
         min = distance;
         depth = d;
       }
@@ -732,48 +786,53 @@ export function ReciprocalProjection(props: {
         }}
         onLostPointerCapture={() => setGesture(undefined)}
       />
-      {hover() && !gesture() && (
+      {hasHoverTip() && (
         <div
           class="hover-tip"
           role="tooltip"
-          style={tipStyle(hover()!.px, hover()!.py)}
-        >
-          {(() => {
-            const h = hover()!;
-            if (h.kind === "reflection") {
-              const d = (2 * Math.PI) / Math.hypot(...h.r.q);
-              return (
-                <>
-                  <div class="hover-tip-title">
-                    <i style={{ background: phaseColor(props.sample, h.r.phase) }} />
-                    <strong>
-                      {phaseName(props.sample, h.r.phase)} ({h.r.hkl.join(" ")})
-                    </strong>
-                  </div>
-                  <div>
-                    |F(hkl)|² = {formatStructureFactor(h.r.fSquared)} e² · d = {d.toFixed(4)} Å
-                  </div>
-                  <div>
-                    Q = ({h.q.map(fmtQ).join(", ")}) Å⁻¹
-                  </div>
-                </>
-              );
-            }
-            const len = Math.hypot(h.x, h.y);
-            return (
-              <>
-                <div>
-                  {projectionAxes[props.plane][0]} = {fmtQ(h.x)},{" "}
-                  {projectionAxes[props.plane][1]} = {fmtQ(h.y)} Å⁻¹
-                </div>
-                {len > 1e-4 && (
-                  <div>
-                    |Q| = {len.toFixed(3)} Å⁻¹ · d = {((2 * Math.PI) / len).toFixed(4)} Å
-                  </div>
-                )}
-              </>
-            );
+          style={(() => {
+            const h = hover();
+            return h ? tipStyle(h.px, h.py) : undefined;
           })()}
+        >
+          <div
+            class="hover-tip-title"
+            style={{ display: hover()?.kind === "reflection" ? "flex" : "none" }}
+          >
+            <i
+              style={{
+                background:
+                  hover()?.kind === "reflection"
+                    ? phaseColor(props.sample, (hover() as Extract<MapHover, { kind: "reflection" }>).r.phase)
+                    : "transparent",
+              }}
+            />
+            <strong>
+              {hover()?.kind === "reflection"
+                ? `${phaseName(props.sample, (hover() as Extract<MapHover, { kind: "reflection" }>).r.phase)} (${(hover() as Extract<MapHover, { kind: "reflection" }>).r.hkl.join(" ")})`
+                : ""}
+            </strong>
+          </div>
+          <div>
+            {(() => {
+              const h = hover();
+              if (!h) return "";
+              if (h.kind === "reflection") {
+                const d = (2 * Math.PI) / Math.hypot(...h.r.q);
+                return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å`;
+              }
+              return `${projectionAxes[props.plane][0]} = ${fmtQ(h.x)}, ${projectionAxes[props.plane][1]} = ${fmtQ(h.y)} Å⁻¹`;
+            })()}
+          </div>
+          <div>
+            {(() => {
+              const h = hover();
+              if (!h) return "";
+              if (h.kind === "reflection") return `Q = (${h.q.map(fmtQ).join(", ")}) Å⁻¹`;
+              const len = Math.hypot(h.x, h.y);
+              return len > 1e-4 ? `|Q| = ${len.toFixed(3)} Å⁻¹ · d = ${((2 * Math.PI) / len).toFixed(4)} Å` : "";
+            })()}
+          </div>
         </div>
       )}
       {props.showTriangle && props.plane === "radial" && (
