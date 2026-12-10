@@ -138,6 +138,11 @@ export function Instrument(props: {
     );
     qscene.add(trajectory);
     let rig: ReturnType<typeof bindRig> | undefined;
+    const motorFinishes: {
+      mesh: THREE.Mesh;
+      original: THREE.Material | THREE.Material[];
+      tint: THREE.Material;
+    }[] = [];
     let previousView: View | undefined,
       previousSample: Sample | undefined,
       previousPath: ScanPoint[] | undefined,
@@ -154,19 +159,23 @@ export function Instrument(props: {
           [0, -0.28, 0],
         ],
         sample: [
-          [0.19, 0.105, 0.34],
-          [0, -0.04, 0],
+          [0.185, 0.168, -0.187],
+          [0.012, -0.038, -0.014],
         ],
         reciprocal: [
           [7.8, 7, 12],
           [0, 0, 0],
         ],
       };
-      const [eye, target] = configurations[v];
+      const [eye, target] = configurations[v].map((x) => new THREE.Vector3().fromArray(x));
+      if (v === "sample" && rig) {
+        rig.phi.localToWorld(eye);
+        rig.phi.localToWorld(target);
+      }
       const aspect = camera.aspect;
       const fit = Math.max(1, 1.45 / aspect);
-      controls.target.fromArray(target);
-      camera.position.fromArray(eye).sub(controls.target).multiplyScalar(fit).add(controls.target);
+      controls.target.copy(target);
+      camera.position.copy(eye).sub(controls.target).multiplyScalar(fit).add(controls.target);
       controls.update();
       render();
     };
@@ -174,17 +183,21 @@ export function Instrument(props: {
       const p = props.pose,
         v = props.view,
         g = geometry(p);
+      if (instrument) instrument.visible = v !== "reciprocal";
+      if (rig) {
+        rig.enclosure.visible = v === "instrument";
+        const isolated = v === "sample";
+        rig.fixedBase.visible = rig.source.visible = rig.receiver.visible = !isolated;
+        for (const part of motorFinishes)
+          part.mesh.material = isolated && labels() ? part.tint : part.original;
+        rig.apply(p);
+      }
       if (previousView !== v) {
         previousView = v;
         home();
       }
-      if (instrument) instrument.visible = v !== "reciprocal";
-      if (rig) {
-        rig.enclosure.visible = v === "instrument";
-        rig.apply(p);
-      }
       qscene.visible = v === "reciprocal";
-      vectors.visible = beam() && v !== "reciprocal";
+      vectors.visible = beam() && (v === "goniometer" || v === "instrument");
       grid.visible = v === "goniometer";
       source.position.copy(toThree(g.ki).multiplyScalar(-0.3));
       source.setDirection(toThree(g.ki));
@@ -252,9 +265,9 @@ export function Instrument(props: {
       const gltf = await new GLTFLoader().parseAsync(bytes, "");
       if (!alive) return;
       rig = bindRig(gltf.scene);
-      function label(view: View, anchor: THREE.Object3D, xyz: Vec, text: string) {
+      function label(view: View, anchor: THREE.Object3D, xyz: Vec, text: string, style = "") {
         const element = document.createElement("span");
-        element.className = "rig-label";
+        element.className = "rig-label " + style;
         element.textContent = text;
         host.appendChild(element);
         callouts.push({ view, element, anchor, local: toThree(xyz) });
@@ -262,9 +275,17 @@ export function Instrument(props: {
       label("goniometer", rig.source, [-0.32, -0.07, 0.02], "θs · 線源");
       label("goniometer", rig.inplane, [0.34, -0.06, 0.02], "θd · 受光");
       label("goniometer", rig.inplane, [0.04, -0.05, -0.2], "2θχ · 面内");
-      label("sample", rig.rx, [-0.05, -0.008, -0.033], "RxRy");
-      label("sample", rig.phi, [0.037, -0.03, -0.062], "φ");
-      label("sample", rig.chi, [0, -0.03, -0.089], "χ");
+      for (const [name, anchor, color] of [
+        ["Rx", rig.rxMotor, 0xb5682b],
+        ["Ry", rig.ryMotor, 0x087d87],
+      ] as const) {
+        const tint = new THREE.MeshStandardMaterial({ color, roughness: 0.58, metalness: 0.16 });
+        anchor.traverse((part) => {
+          if (part instanceof THREE.Mesh)
+            motorFinishes.push({ mesh: part, original: part.material, tint });
+        });
+        label("sample", anchor, [0, 0, 0], name + " モーター", "motor-label " + name.toLowerCase());
+      }
       instrument = gltf.scene;
       scene.add(instrument);
       refresh();
@@ -277,6 +298,11 @@ export function Instrument(props: {
       alive = false;
       observer.disconnect();
       controls.dispose();
+      for (const part of motorFinishes) {
+        part.mesh.material = part.original;
+        part.tint.dispose();
+      }
+
       scene.traverse((o) => {
         const m = o as THREE.Mesh;
         if (m.geometry) m.geometry.dispose();
@@ -314,7 +340,11 @@ export function Instrument(props: {
       >
         <div class="stage-head">
           <span class="crosshair">⌖</span>{" "}
-          {props.view === "reciprocal" ? "試料座標系 · Å⁻¹" : "SmartLab / 薄膜仕様"}
+          {props.view === "reciprocal"
+            ? "試料座標系 · Å⁻¹"
+            : props.view === "sample"
+              ? "χΦZ ゴニオ / RxRy ステージ"
+              : "SmartLab / 薄膜仕様"}
         </div>
         <div class="view-tools">
           {(props.view === "goniometer" || props.view === "sample") && (
@@ -340,6 +370,8 @@ export function Instrument(props: {
             <button aria-pressed={ewald() ? "true" : "false"} onClick={() => setEwald(!ewald())}>
               {ewald() ? "☑" : "☐"} Ewald 球
             </button>
+          ) : props.view === "sample" ? (
+            <span>{labels() ? "モーター識別色" : "試料台単体"}</span>
           ) : (
             <button onClick={() => setBeam(!beam())} aria-pressed={beam() ? "true" : "false"}>
               <i class="swatch incident" />

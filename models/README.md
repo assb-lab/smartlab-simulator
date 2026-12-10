@@ -23,6 +23,15 @@
 
 Three.js の角度はラジアンです。すべての駆動ノードの初期位置と回転はゼロ、スケールは 1 です。`SL_SAMPLE` は `SL_RX` の子で、原点は試料表面、局所 +Y は GLB 上の表面法線です。`SL_SOURCE_FOCUS` と `SL_DETECTOR_CENTER` はそれぞれ `SL_OMEGA` と `SL_TWO_THETA_CHI` に付属する光学基準点です。`SL_ENCLOSURE` は筐体、`SL_GONIO_BASE` は内部の固定機構です。
 
+### Rx・Ry のモーターを見分ける
+
+試料台には直交する2台のモーターがあります。上段の Rx モーターは背面方向、下段の Ry モーターは検出器方向に張り出します。Blender のカメラ `RxRy head | both motor cases` でゼロ姿勢を見ると、Ry が左手前、Rx が右奥に見えます。各ノードはケースと端部のコネクターをまとめ、原点をケース中央に置いています。
+
+| モーターノード | 取り付け先 | ケース中央の親ローカル座標（Blender、mm） |
+| --- | --- | --- |
+| `SL_RX_MOTOR` | `SL_RY` | (−12, +45, −35) |
+| `SL_RY_MOTOR` | `SL_PHI` | (+51, +15, −48) |
+
 ## 出典と寸法
 
 追加機構の配置と外形は Rigaku *SmartLab Automated Multipurpose X-ray Diffractometer, Instruction Manual* の印刷版 p. 12（面内アーム）、p. 83（χφZ 台）、p. 101（RxRy ヘッド）を参照しています。θd と面内走査面の関係は小林信太郎「薄膜X線測定法 基礎講座 第4回 In-plane 測定」『リガクジャーナル』40(1), 2009, p. 18, 図 11 に対応します。追加部品の外形、モーター、締結、配管、試料外観は模式形状です。薄膜面の表示厚さと回折計算で扱う層厚は独立しています。実機の干渉限界や製造寸法は未校正です。

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import test from "node:test";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
-import { Vector3 } from "three";
+import { Box3, Mesh, Vector3 } from "three";
 import { flat, geometry, type Vec } from "../src/geometry.ts";
 import { bindRig } from "../src/rig.ts";
 
@@ -42,4 +42,30 @@ test("shipped GLB focal points and sample surface follow diffraction geometry in
     compare(surface.getWorldPosition(new Vector3()), [0, 0, pose.z / 1000]);
     compare(new Vector3(0, 1, 0).transformDirection(surface.matrixWorld), g.normal);
   }
+});
+
+test("the Rx and Ry motor housings are separate visible solids attached to their driving stage", async () => {
+  const bytes = gunzipSync(readFileSync(new URL("../models/smartlab.glb.gz", import.meta.url)));
+  const { scene } = await new GLTFLoader().parseAsync(new Uint8Array(bytes).buffer, "");
+  const rig = bindRig(scene);
+  for (const [motor, parent, orientation] of [
+    [rig.rxMotor, "SL_RY", "z"],
+    [rig.ryMotor, "SL_PHI", "x"],
+  ] as const) {
+    assert.equal(motor.parent?.name, parent);
+    const meshes: Mesh[] = [];
+    motor.traverse((n) => {
+      if (n instanceof Mesh && n.visible) meshes.push(n);
+    });
+    assert.ok(meshes.length > 0);
+    const extent = new Box3().setFromObject(motor).getSize(new Vector3());
+    assert.ok(extent[orientation] > 0.045 && extent[orientation] > 1.8 * extent.y);
+  }
+  rig.apply({ ...flat, phi: 40, ry: 2 });
+  scene.updateMatrixWorld(true);
+  assert.ok(
+    rig.rxMotor
+      .getWorldPosition(new Vector3())
+      .distanceTo(rig.ryMotor.getWorldPosition(new Vector3())) > 0.06,
+  );
 });

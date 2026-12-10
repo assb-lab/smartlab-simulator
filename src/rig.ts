@@ -17,6 +17,9 @@ export function bindRig(root: Object3D) {
     rx = node("SL_RX");
   return {
     enclosure: node("SL_ENCLOSURE"),
+    fixedBase: node("SL_GONIO_BASE"),
+    rxMotor: node("SL_RX_MOTOR"),
+    ryMotor: node("SL_RY_MOTOR"),
     source,
     receiver,
     inplane,

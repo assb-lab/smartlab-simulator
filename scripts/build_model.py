@@ -261,27 +261,29 @@ def make_stage():
     block("Ry | fixed bed", (0, 0, -0.047), (0.063, 0.064, 0.011), phi, "silver", 0.003)
     for y in (-0.022, 0.022):
         block("Ry | guide", (0, y, -0.040), (0.056, 0.006, 0.006), phi, "steel")
+    axis("SL_RY_MOTOR", phi, (0.051, 0.015, -0.048))
     block(
         "Ry | differential screw motor",
-        (0.051, 0.015, -0.048),
+        (0, 0, 0),
         (0.054, 0.024, 0.023),
-        phi,
+        "SL_RY_MOTOR",
         "gun",
         0.0025,
     )
-    block("Ry | connector cap", (0.079, 0.015, -0.048), (0.006, 0.021, 0.020), phi, "seal")
+    block("Ry | connector cap", (0.028, 0, 0), (0.006, 0.021, 0.020), "SL_RY_MOTOR", "seal")
     block("Ry | tilting saddle", (0, 0, -0.037), (0.057, 0.058, 0.010), ry, "alloy", 0.003)
     for x in (-0.019, 0.019):
         block("Rx | guide", (x, 0, -0.030), (0.006, 0.052, 0.006), ry, "steel")
+    axis("SL_RX_MOTOR", ry, (-0.012, 0.045, -0.035))
     block(
         "Rx | differential screw motor",
-        (-0.012, 0.045, -0.035),
+        (0, 0, 0),
         (0.024, 0.048, 0.022),
-        ry,
+        "SL_RX_MOTOR",
         "gun",
         0.0025,
     )
-    block("Rx | connector cap", (-0.012, 0.070, -0.035), (0.021, 0.006, 0.018), ry, "seal")
+    block("Rx | connector cap", (0, 0.025, 0), (0.021, 0.006, 0.018), "SL_RX_MOTOR", "seal")
     block("Rx | tilting saddle", (0, 0, -0.026), (0.052, 0.055, 0.010), rx, "alloy", 0.002)
     drum("RxRy | upper platen", (0, 0, -0.018), 0.041, 0.009, rx, "silver", hole=0.010)
     drum("Wafer plate | removable spacer", (0, 0, -0.011), 0.031, 0.006, rx, "gun")
@@ -648,6 +650,18 @@ def setup_native():
     target = Vector((0, 0.055, -0.080))
     view.rotation_euler = (target - view.location).to_track_quat("-Z", "Y").to_euler()
     scene.camera = view
+    head_camera = bpy.data.cameras.new("Crossed motors camera")
+    head_view = bpy.data.objects.new("RxRy head | both motor cases", head_camera)
+    studio.objects.link(head_view)
+    head_view.parent = RIG["SL_PHI"]
+    head_view.location = (0.185, 0.187, 0.168)
+    head_view.rotation_euler = (
+        (Vector((0.012, 0.014, -0.038)) - head_view.location).to_track_quat("-Z", "Y").to_euler()
+    )
+    head_camera.sensor_fit = "VERTICAL"
+    head_camera.sensor_height = 32
+    head_camera.lens = head_camera.sensor_height / (2 * math.tan(math.radians(31 / 2)))
+    head_camera.clip_start = 0.001
     for label, where, energy, size in (
         ("Front softbox", (0.1, -1.4, 1.6), 130, 1.25),
         ("Left fill", (-1.4, -0.3, 0.62), 65, 1.1),
@@ -761,7 +775,9 @@ def export_browser(filepath):
                 geo.materials[index] = cache[mat]
         web_obj = bpy.data.objects.new("Baked part", geo)
         delivery.collection.objects.link(web_obj)
-        web_obj.matrix_world = original.matrix_world.copy()
+        # Join the evaluated vertices in the owning body's coordinates. Motor
+        # cases have their own origins away from the common goniometer centre.
+        web_obj.matrix_world = parent.matrix_world.inverted() @ original.matrix_world
         meshes.setdefault(parent.name, []).append(web_obj)
     bpy.context.window.scene = delivery
     layer = bpy.context.view_layer

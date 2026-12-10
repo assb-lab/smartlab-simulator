@@ -34,6 +34,22 @@ try {
   const after = await stage.screenshot();
   assert.notDeepEqual(before, after);
   await page.getByRole("button", { name: "試料台", exact: true }).click();
+  const rxLabel = page.getByText("Rx モーター", { exact: true });
+  const ryLabel = page.getByText("Ry モーター", { exact: true });
+  await expect(rxLabel).toBeVisible();
+  await expect(ryLabel).toBeVisible();
+  const rxBox = await rxLabel.boundingBox(),
+    ryBox = await ryLabel.boundingBox();
+  assert.ok(
+    rxBox.x + rxBox.width < ryBox.x ||
+      ryBox.x + ryBox.width < rxBox.x ||
+      rxBox.y + rxBox.height < ryBox.y ||
+      ryBox.y + ryBox.height < rxBox.y,
+  );
+  await page.getByRole("button", { name: "軸名", exact: true }).click();
+  await expect(rxLabel).toBeHidden();
+  await expect(ryLabel).toBeHidden();
+  await page.getByRole("button", { name: "軸名", exact: true }).click();
   await page.getByLabel("χ 試料傾斜", { exact: true }).fill("25");
   await page.getByLabel("χ 試料傾斜", { exact: true }).press("Enter");
   await expect(page.locator(".readouts > div").nth(2)).not.toContainText("23.236");
