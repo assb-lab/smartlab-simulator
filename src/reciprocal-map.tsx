@@ -11,6 +11,7 @@ import {
   type Vec,
 } from "./geometry.ts";
 import {
+  formatStructureFactor,
   isOnOpticalPlane,
   LIVE_SLICE_TOLERANCE,
   opticalPlaneDistance,
@@ -25,6 +26,11 @@ import {
 } from "./reciprocal.ts";
 
 type Pixel = readonly [number, number];
+type MapHover =
+  | { kind: "reflection"; px: number; py: number; r: Reflection; q: Vec }
+  | { kind: "coord"; px: number; py: number; x: number; y: number };
+
+const fmtQ = (n: number) => (Math.abs(n) < 0.0005 ? 0 : n).toFixed(3);
 
 function drawArrow(
   ctx: CanvasRenderingContext2D,
@@ -161,6 +167,7 @@ export function ReciprocalProjection(props: {
   const [gesture, setGesture] = createSignal<
     { id: number; start: Pixel; end: Pixel } | undefined
   >();
+  const [hover, setHover] = createSignal<MapHover>();
   const rotation = createMemo(() =>
     props.frame === "lab" ? sampleRotationMatrix(props.pose, props.mount) : undefined,
   );
@@ -469,6 +476,15 @@ export function ReciprocalProjection(props: {
         }
       }
     }
+    const hovered = hover();
+    if (hovered?.kind === "reflection" && hovered.r !== props.selected) {
+      const p = framePixel(hovered.q);
+      ctx.strokeStyle = "#435ea5";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(...p, 6, 0, 2 * Math.PI);
+      ctx.stroke();
+    }
     if (props.selected) {
       const selectedQ = rot ? applyRotation(rot, props.selected.q) : props.selected.q;
       if (!rot || isOnOpticalPlane(selectedQ, props.plane, Boolean(props.inPlaneOptics))) {
@@ -544,6 +560,7 @@ export function ReciprocalProjection(props: {
       props.triangle,
       props.showTriangle,
       gesture(),
+      hover(),
       props.selected,
     ],
     () => draw(),
@@ -559,12 +576,15 @@ export function ReciprocalProjection(props: {
       Math.max(v.Y(v.ymax), Math.min(v.Y(v.ymin), y)),
     ];
   }
-  function pick([x, y]: Pixel) {
+  function findReflection(
+    [x, y]: Pixel,
+    maxDistance = 12,
+  ): { r: Reflection; q: Vec } | undefined {
     const v = viewport(),
       rot = rotation(),
       inPlane = Boolean(props.inPlaneOptics);
-    let best: Reflection | undefined,
-      min = 12,
+    let best: { r: Reflection; q: Vec } | undefined,
+      min = maxDistance,
       depth = Infinity;
     for (const r of props.lattice) {
       const q3 = rot ? applyRotation(rot, r.q) : r.q;
@@ -574,12 +594,43 @@ export function ReciprocalProjection(props: {
       const distance = Math.hypot(v.X(xy[0]) - x, v.Y(xy[1]) - y);
       const d = Math.hypot(...q3.map((n, i) => n - props.triangle.q[i]));
       if (distance < min - 1e-6 || (Math.abs(distance - min) < 1e-6 && d < depth)) {
-        best = r;
+        best = { r, q: q3 };
         min = distance;
         depth = d;
       }
     }
-    if (best) props.onPick(best);
+    return best;
+  }
+  function pick(point: Pixel) {
+    const found = findReflection(point);
+    if (found) props.onPick(found.r);
+  }
+  function updateHover(pos: Pixel) {
+    const inside = clampPoint(pos);
+    if (Math.hypot(inside[0] - pos[0], inside[1] - pos[1]) > 1) {
+      setHover(undefined);
+      return;
+    }
+    const found = findReflection(pos, 8);
+    if (found) {
+      setHover({ kind: "reflection", px: pos[0], py: pos[1], r: found.r, q: found.q });
+      return;
+    }
+    const v = viewport();
+    setHover({
+      kind: "coord",
+      px: pos[0],
+      py: pos[1],
+      x: (pos[0] - v.ox) / v.s,
+      y: (v.oy - pos[1]) / v.s,
+    });
+  }
+  function tipStyle(px: number, py: number) {
+    const v = viewport();
+    return {
+      ...(px > v.w * 0.62 ? { right: v.w - px + 12 + "px" } : { left: px + 12 + "px" }),
+      ...(py < 74 ? { top: py + 12 + "px" } : { bottom: v.h - py + 12 + "px" }),
+    };
   }
   function finish(e: PointerEvent) {
     const g = gesture();
@@ -622,17 +673,71 @@ export function ReciprocalProjection(props: {
           const start = pointerPosition(e),
             inside = clampPoint(start);
           if (Math.hypot(inside[0] - start[0], inside[1] - start[1]) > 1) return;
+          setHover(undefined);
           canvas.setPointerCapture(e.pointerId);
           setGesture({ id: e.pointerId, start, end: start });
         }}
         onPointerMove={(e) => {
+          const pos = pointerPosition(e);
           const g = gesture();
-          if (g?.id === e.pointerId) setGesture({ ...g, end: clampPoint(pointerPosition(e)) });
+          if (g?.id === e.pointerId) {
+            setGesture({ ...g, end: clampPoint(pos) });
+            return;
+          }
+          if (e.pointerType !== "touch") updateHover(pos);
         }}
         onPointerUp={finish}
-        onPointerCancel={() => setGesture(undefined)}
+        onPointerLeave={() => setHover(undefined)}
+        onPointerCancel={() => {
+          setGesture(undefined);
+          setHover(undefined);
+        }}
         onLostPointerCapture={() => setGesture(undefined)}
       />
+      {hover() && !gesture() && (
+        <div
+          class="hover-tip"
+          role="tooltip"
+          style={tipStyle(hover()!.px, hover()!.py)}
+        >
+          {(() => {
+            const h = hover()!;
+            if (h.kind === "reflection") {
+              const d = (2 * Math.PI) / Math.hypot(...h.r.q);
+              return (
+                <>
+                  <div class="hover-tip-title">
+                    <i style={{ background: phaseColor(props.sample, h.r.phase) }} />
+                    <strong>
+                      {phaseName(props.sample, h.r.phase)} ({h.r.hkl.join(" ")})
+                    </strong>
+                  </div>
+                  <div>
+                    |F(hkl)|² = {formatStructureFactor(h.r.fSquared)} e² · d = {d.toFixed(4)} Å
+                  </div>
+                  <div>
+                    Q = ({h.q.map(fmtQ).join(", ")}) Å⁻¹
+                  </div>
+                </>
+              );
+            }
+            const len = Math.hypot(h.x, h.y);
+            return (
+              <>
+                <div>
+                  {projectionAxes[props.plane][0]} = {fmtQ(h.x)},{" "}
+                  {projectionAxes[props.plane][1]} = {fmtQ(h.y)} Å⁻¹
+                </div>
+                {len > 1e-4 && (
+                  <div>
+                    |Q| = {len.toFixed(3)} Å⁻¹ · d = {((2 * Math.PI) / len).toFixed(4)} Å
+                  </div>
+                )}
+              </>
+            );
+          })()}
+        </div>
+      )}
       {props.showTriangle && props.plane === "radial" && (
         <ScatteringPlane triangle={props.triangle} />
       )}

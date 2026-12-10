@@ -17,11 +17,12 @@ import {
   validatePose,
   type Vec,
 } from "../src/geometry.ts";
-import { reflections } from "../src/crystal.ts";
+import { braggAngle, reflectionInfo, reflections } from "../src/crystal.ts";
 import {
   accessibleReflections,
   axisTrace,
   coplanarBlind,
+  identifyPeak,
   isOnOpticalPlane,
   isSampleHorizontal,
   measuredTrace,
@@ -30,7 +31,7 @@ import {
   qLimit,
   reflectionPose,
 } from "../src/reciprocal.ts";
-import { planPoints, preset, type ScanPoint } from "../src/scans.ts";
+import { measure, planPoints, preset, type ScanPoint } from "../src/scans.ts";
 
 const near = (a: Vec, b: Vec) => assert.ok(Math.hypot(...a.map((x, i) => x - b[i])) < 1e-7);
 test("Cu Kα map shows only upper-surface reflections reached by the modeled arms at each wavelength", () => {
@@ -219,4 +220,58 @@ test("Live lab-frame mode rotates 3D reciprocal lattice points with sample axes 
     isOnOpticalPlane(toReciprocalFrame(si022.q, { ...flat, chi: 10 }, "lab"), "xy", true),
     false,
   );
+});
+
+test("reflections carry |F(hkl)|^2 and identifyPeak resolves Bragg peaks vs background", () => {
+  const sto200 = accessibleReflections("film", K_ALPHA1).find(
+    (r) => r.phase === "STO" && r.hkl.join(",") === "2,0,0",
+  )!;
+  assert.ok(sto200);
+  const info = reflectionInfo("film", "STO", [2, 0, 0]);
+  assert.ok(Math.abs(sto200.fSquared - info.fSquared) < 1e-6);
+
+  const angleKa1 = braggAngle("STO", [2, 0, 0], K_ALPHA1);
+  const angleKa2 = braggAngle("STO", [2, 0, 0], K_ALPHA2);
+  const ptKa1 = measure(
+    { x: angleKa1, row: 0, pose: { ...flat, twoTheta: angleKa1, omega: angleKa1 / 2 } },
+    "film",
+    "doublet",
+  );
+  const foundKa1 = identifyPeak(ptKa1, "film", "doublet");
+  assert.ok(foundKa1);
+  assert.equal(foundKa1.reflection.phase, "STO");
+  assert.deepEqual(foundKa1.reflection.hkl, [2, 0, 0]);
+  assert.equal(foundKa1.line, "ka1");
+  assert.ok(Math.abs(foundKa1.reflection.fSquared - info.fSquared) < 1e-6);
+
+  const ptKa2 = measure(
+    { x: angleKa2, row: 0, pose: { ...flat, twoTheta: angleKa2, omega: angleKa2 / 2 } },
+    "film",
+    "doublet",
+  );
+  const foundKa2 = identifyPeak(ptKa2, "film", "doublet");
+  assert.ok(foundKa2);
+  assert.equal(foundKa2.reflection.phase, "STO");
+  assert.equal(foundKa2.line, "ka2");
+
+  const lcoAngle = braggAngle("LCO", [1, 0, 4], K_ALPHA1);
+  const ptLco = measure(
+    { x: lcoAngle, row: 0, pose: { ...flat, twoTheta: lcoAngle, omega: lcoAngle / 2 } },
+    "film",
+    "ka1",
+  );
+  const foundLco = identifyPeak(ptLco, "film", "ka1");
+  assert.ok(foundLco);
+  assert.equal(foundLco.reflection.phase, "LCO");
+  assert.deepEqual(foundLco.reflection.hkl, [1, 0, 4]);
+
+  const ptBg = measure(
+    { x: 35, row: 0, pose: { ...flat, twoTheta: 35, omega: 17.5 } },
+    "film",
+    "doublet",
+  );
+  assert.equal(identifyPeak(ptBg, "film", "doublet"), undefined);
+
+  const ptDirect = measure({ x: 1, row: 0, pose: flat }, "film", "doublet");
+  assert.equal(identifyPeak(ptDirect, "film", "doublet"), undefined);
 });

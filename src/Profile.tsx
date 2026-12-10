@@ -1,6 +1,12 @@
-import { sampleName } from "./stack.ts";
+import { phaseName, sampleName } from "./stack.ts";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
 import { axes } from "./geometry.ts";
+import {
+  formatStructureFactor,
+  identifyPeak,
+  phaseColor,
+  type IdentifiedPeak,
+} from "./reciprocal.ts";
 import { modes, peakWidth, planSummary, type Scan } from "./scans.ts";
 
 interface ProfileBounds {
@@ -10,10 +16,31 @@ interface ProfileBounds {
   ymax?: number;
 }
 
+interface ProfileHover {
+  px: number;
+  py: number;
+  w: number;
+  h: number;
+  x: number;
+  y: number;
+  pointIndex: number;
+  peak?: IdentifiedPeak;
+}
+
+function formatRate(rate: number) {
+  if (!Number.isFinite(rate)) return "—";
+  if (rate >= 1e4) return rate.toExponential(2);
+  return rate >= 100 ? rate.toFixed(0) : rate.toFixed(1);
+}
+
 export function Profile(props: { scan: Scan; selected: number; choose: (i: number) => void }) {
   let canvas!: HTMLCanvasElement;
   let draw = () => {},
     pick = (x: number, y: number) => {
+      void x;
+      void y;
+    },
+    inspect = (x: number, y: number) => {
       void x;
       void y;
     };
@@ -22,6 +49,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
   type Pixel = { x: number; y: number };
   type Drag = { id: number; start: Pixel; end: Pixel };
   const [drag, setDrag] = createSignal<Drag>();
+  const [hover, setHover] = createSignal<ProfileHover>();
   let plotX = (x: number) => x,
     plotY = (y: number) => y;
   function position(event: PointerEvent): Pixel {
@@ -35,6 +63,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
     if (!event.isPrimary || event.button !== 0) return;
     const point = position(event);
     if (Math.abs(point.x - event.offsetX) > 1 || Math.abs(point.y - event.offsetY) > 1) return;
+    setHover(undefined);
     canvas.setPointerCapture(event.pointerId);
     setDrag({ id: event.pointerId, start: point, end: point });
   }
@@ -203,6 +232,34 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
         ctx.fill();
         ctx.restore();
       }
+      const hovered = hover();
+      if (hovered && !drag() && hovered.pointIndex >= 0 && hovered.pointIndex < data.length) {
+        const hx = X(xs[hovered.pointIndex]),
+          hy = Y(ys[hovered.pointIndex]);
+        if (hx >= l && hx <= r && hy >= t && hy <= b) {
+          ctx.save();
+          if (!map) {
+            ctx.strokeStyle = "#435ea566";
+            ctx.lineWidth = 1;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(hx, t);
+            ctx.lineTo(hx, b);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+          ctx.strokeStyle = hovered.peak
+            ? phaseColor(sc.sample, hovered.peak.reflection.phase)
+            : "#1c3177";
+          ctx.fillStyle = "#fff";
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(hx, hy, hovered.peak ? 4.5 : 3.2, 0, 2 * Math.PI);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
       const j = props.selected;
       if (j >= 0 && j < data.length) {
         const x = X(xs[j]),
@@ -226,13 +283,66 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
         });
         if (Number.isFinite(dist)) props.choose(best);
       };
+      inspect = (px, py) => {
+        if (px < l || px > r || py < t || py > b) {
+          setHover(undefined);
+          return;
+        }
+        let nearest = -1,
+          nearestDist = Infinity,
+          closeBest = -1,
+          closeRate = -Infinity,
+          strongest = -1,
+          strongestRate = -Infinity;
+        const radius = map ? 10 : 5;
+        const closeRadius = map ? 4 : 2;
+        for (let i = 0; i < data.length; i++) {
+          if (xs[i] < xmin || xs[i] > xmax) continue;
+          if (map && (ys[i] < ymin || ys[i] > ymax)) continue;
+          const sx = X(xs[i]),
+            sy = Y(ys[i]);
+          const dist = map ? Math.hypot(sx - px, sy - py) : Math.abs(sx - px);
+          if (dist < nearestDist) {
+            nearestDist = dist;
+            nearest = i;
+          }
+          if (dist <= closeRadius && data[i].rate > closeRate) {
+            closeRate = data[i].rate;
+            closeBest = i;
+          }
+          if (dist <= radius && data[i].rate > strongestRate) {
+            strongestRate = data[i].rate;
+            strongest = i;
+          }
+        }
+        const closePeak =
+          closeBest >= 0 ? identifyPeak(data[closeBest], sc.sample, sc.spectrum) : undefined;
+        const peakCandidate =
+          closePeak ??
+          (strongest >= 0 ? identifyPeak(data[strongest], sc.sample, sc.spectrum) : undefined);
+        const activeIndex = closePeak ? closeBest : peakCandidate ? strongest : nearest;
+        setHover({
+          px,
+          py,
+          w,
+          h,
+          x: plotX(px),
+          y: plotY(py),
+          pointIndex: activeIndex,
+          peak: peakCandidate,
+        });
+      };
     };
     observer = new ResizeObserver(draw);
     observer.observe(canvas);
     draw();
   });
   createEffect(
-    () => [props.scan, props.selected, logScale(), bounds()],
+    () => [props.scan],
+    () => setHover(undefined),
+  );
+  createEffect(
+    () => [props.scan, props.selected, logScale(), bounds(), hover()],
     () => draw(),
   );
   return (
@@ -267,12 +377,75 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
           onPointerDown={startDrag}
           onPointerMove={(event) => {
             const active = drag();
-            if (active?.id === event.pointerId) setDrag({ ...active, end: position(event) });
+            if (active?.id === event.pointerId) {
+              setDrag({ ...active, end: position(event) });
+              return;
+            }
+            if (event.pointerType === "touch") return;
+            const rect = canvas.getBoundingClientRect();
+            inspect(event.clientX - rect.left, event.clientY - rect.top);
           }}
           onPointerUp={endDrag}
+          onPointerLeave={() => setHover(undefined)}
           onLostPointerCapture={() => setDrag(undefined)}
-          onPointerCancel={() => setDrag(undefined)}
+          onPointerCancel={() => {
+            setDrag(undefined);
+            setHover(undefined);
+          }}
         />
+        {hover() && !drag() && (
+          <div
+            class="hover-tip"
+            role="tooltip"
+            style={{
+              ...(hover()!.px > hover()!.w * 0.58
+                ? { right: hover()!.w - hover()!.px + 12 + "px" }
+                : { left: hover()!.px + 12 + "px" }),
+              ...(hover()!.py < 68
+                ? { top: hover()!.py + 12 + "px" }
+                : { bottom: hover()!.h - hover()!.py + 12 + "px" }),
+            }}
+          >
+            {(() => {
+              const h = hover()!;
+              const sc = props.scan;
+              const isRsm = sc.plan.mode === "rsm";
+              const pt = h.pointIndex >= 0 ? sc.data[h.pointIndex] : undefined;
+              const axisInfo = axes[sc.plan.axis];
+              return (
+                <>
+                  {h.peak && (
+                    <>
+                      <div class="hover-tip-title">
+                        <i style={{ background: phaseColor(sc.sample, h.peak.reflection.phase) }} />
+                        <strong>
+                          {phaseName(sc.sample, h.peak.reflection.phase)} (
+                          {h.peak.reflection.hkl.join(" ")})
+                          {sc.spectrum === "doublet"
+                            ? h.peak.line === "ka1"
+                              ? " · Kα₁"
+                              : " · Kα₂"
+                            : ""}
+                        </strong>
+                      </div>
+                      <div>
+                        |F(hkl)|² = {formatStructureFactor(h.peak.reflection.fSquared)} e² · d ={" "}
+                        {h.peak.d.toFixed(4)} Å
+                      </div>
+                    </>
+                  )}
+                  <div>
+                    {isRsm
+                      ? `Qx = ${(pt ? pt.q[0] : h.x).toFixed(3)}, Qz = ${(pt ? pt.q[2] : h.y).toFixed(3)} Å⁻¹` +
+                        (pt ? ` · ${formatRate(pt.rate)} cps` : "")
+                      : `${axisInfo.symbol} = ${(pt ? pt.x : h.x).toFixed(3)} ${axisInfo.unit}` +
+                        (pt ? ` · ${formatRate(pt.rate)} cps` : "")}
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        )}
         {drag() && (
           <div
             aria-hidden="true"

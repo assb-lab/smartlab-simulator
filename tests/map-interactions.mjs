@@ -112,6 +112,17 @@ export async function checkMapInteractions(page) {
   });
   assert.ok(reflection);
   const point = await coordinates(canvas, reflection[0], reflection[2]);
+  // Hovering a lattice point shows phase, HKL and |F(hkl)|^2; hovering empty space shows coordinates.
+  await page.mouse.move(point.x, point.y);
+  const mapTip = map.locator(".hover-tip");
+  await expect(mapTip).toBeVisible();
+  await expect(mapTip).toContainText("Si (");
+  await expect(mapTip).toContainText("|F(hkl)|²");
+  const emptySpot = await coordinates(canvas, -5.5, 5.5);
+  await page.mouse.move(emptySpot.x, emptySpot.y);
+  await expect(mapTip).toBeVisible();
+  await expect(mapTip).toContainText("Qx =");
+  await expect(mapTip).not.toContainText("|F(hkl)|²");
   await page.mouse.click(point.x, point.y);
   await expect.poll(() => select.inputValue()).not.toBe(selectedBefore);
   const toggled = await canvasFrame(canvas);
@@ -209,6 +220,20 @@ export async function checkMapInteractions(page) {
     (el) => Number(el.dataset.viewXmax) - Number(el.dataset.viewXmin),
   );
   const pBox = await profileCanvas.boundingBox();
+  // Hovering the STO (200) peak (~46.47° in 10..100°) shows material, HKL and |F(hkl)|^2;
+  // hovering background (~35°) shows angle and intensity only.
+  const plotLeft = pBox.x + 51,
+    plotWidth = pBox.width - 71;
+  await page.mouse.move(plotLeft + ((46.47 - 10) / 90) * plotWidth, pBox.y + pBox.height * 0.45);
+  const profileTip = profile.locator(".hover-tip");
+  await expect(profileTip).toBeVisible();
+  await expect(profileTip).toContainText("STO (2 0 0)");
+  await expect(profileTip).toContainText("|F(hkl)|²");
+  await page.mouse.move(plotLeft + ((35 - 10) / 90) * plotWidth, pBox.y + pBox.height * 0.55);
+  await expect(profileTip).toBeVisible();
+  await expect(profileTip).toContainText("2θ =");
+  await expect(profileTip).toContainText("cps");
+  await expect(profileTip).not.toContainText("|F(hkl)|²");
   await page.mouse.move(pBox.x + pBox.width * 0.35, pBox.y + pBox.height * 0.5);
   await page.mouse.down();
   await page.mouse.move(pBox.x + pBox.width * 0.55, pBox.y + pBox.height * 0.5, { steps: 5 });

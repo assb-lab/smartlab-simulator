@@ -206,3 +206,29 @@
   height: auto;
   border-radius: 0;
 }
+.hover-tip {
+  position: absolute;
+  z-index: 6;
+  pointer-events: none;
+  padding: 5px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--edge);
+  background: #fffffff2;
+  box-shadow: 0 3px 10px #11215b1f;
+  color: var(--text);
+  font: 11px/1.45 var(--mono);
+  white-space: nowrap;
+}
+.hover-tip-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--science-blue);
+  font-family: var(--font-ja);
+}
+.hover-tip-title i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}

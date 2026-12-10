@@ -30,6 +30,7 @@ import {
   accessibleReflections,
   axisTrace,
   coplanarBlind,
+  formatStructureFactor,
   isOnOpticalPlane,
   isSampleHorizontal,
   LIVE_SLICE_TOLERANCE,
@@ -99,6 +100,9 @@ export function Instrument(props: {
   const [ewald, setEwald] = createSignal(false);
   const [liveMap, setLiveMap] = createSignal(false);
   const mapFrame = (): ReciprocalFrame => (liveMap() ? "lab" : "sample");
+  const [stageHover, setStageHover] = createSignal<
+    { px: number; py: number; w: number; h: number; r: Reflection; q: Vec } | undefined
+  >();
   const [projection, setProjection] = createSignal<Projection>(
     props.train === "inPlane" ? "xy" : "xz",
   );
@@ -366,18 +370,9 @@ export function Instrument(props: {
     const lattice = new THREE.Points(new THREE.BufferGeometry(), pointMaterial);
     sampleGroup.add(lattice);
     let pointerStart: [number, number] | undefined;
-    renderer.domElement.addEventListener("pointerdown", (event) => {
-      pointerStart = [event.clientX, event.clientY];
-    });
-    renderer.domElement.addEventListener("pointerup", (event) => {
-      if (
-        props.view !== "reciprocal" ||
-        !pointerStart ||
-        Math.hypot(event.clientX - pointerStart[0], event.clientY - pointerStart[1]) > 4
-      )
-        return;
+    const pick3D = (clientX: number, clientY: number) => {
       const bounds = renderer.domElement.getBoundingClientRect();
-      let nearest: Reflection | undefined,
+      let nearest: { r: Reflection; q: Vec } | undefined,
         min = 11;
       for (const point of points()) {
         const q = toReciprocalFrame(point.q, props.pose, mapFrame(), mount());
@@ -386,13 +381,49 @@ export function Instrument(props: {
         if (Math.abs(screen.z) > 1) continue;
         const x = bounds.left + ((1 + screen.x) * bounds.width) / 2;
         const y = bounds.top + ((1 - screen.y) * bounds.height) / 2;
-        const distance = Math.hypot(event.clientX - x, event.clientY - y);
+        const distance = Math.hypot(clientX - x, clientY - y);
         if (distance < min) {
-          nearest = point;
+          nearest = { r: point, q };
           min = distance;
         }
       }
-      if (nearest) setClicked(nearest);
+      return { nearest, bounds };
+    };
+    renderer.domElement.addEventListener("pointerdown", (event) => {
+      pointerStart = [event.clientX, event.clientY];
+      setStageHover(undefined);
+    });
+    renderer.domElement.addEventListener("pointermove", (event) => {
+      if (props.view !== "reciprocal" || pointerStart || event.pointerType === "touch") {
+        if (stageHover()) setStageHover(undefined);
+        return;
+      }
+      const { nearest, bounds } = pick3D(event.clientX, event.clientY);
+      if (nearest) {
+        setStageHover({
+          px: event.clientX - bounds.left,
+          py: event.clientY - bounds.top,
+          w: bounds.width,
+          h: bounds.height,
+          r: nearest.r,
+          q: nearest.q,
+        });
+      } else if (stageHover()) {
+        setStageHover(undefined);
+      }
+    });
+    renderer.domElement.addEventListener("pointerleave", () => setStageHover(undefined));
+    renderer.domElement.addEventListener("pointerup", (event) => {
+      const start = pointerStart;
+      pointerStart = undefined;
+      if (
+        props.view !== "reciprocal" ||
+        !start ||
+        Math.hypot(event.clientX - start[0], event.clientY - start[1]) > 4
+      )
+        return;
+      const { nearest } = pick3D(event.clientX, event.clientY);
+      if (nearest) setClicked(nearest.r);
     });
     const lines = [0x595959, 0xb8480d, 0x1c3177].map(
       (color) =>
@@ -828,6 +859,42 @@ export function Instrument(props: {
           {message() && (
             <div class="stage-msg" role="status">
               {message()}
+            </div>
+          )}
+          {props.view === "reciprocal" && stageHover() && (
+            <div
+              class="hover-tip"
+              role="tooltip"
+              style={{
+                ...(stageHover()!.px > stageHover()!.w * 0.62
+                  ? { right: stageHover()!.w - stageHover()!.px + 12 + "px" }
+                  : { left: stageHover()!.px + 12 + "px" }),
+                ...(stageHover()!.py < 74
+                  ? { top: stageHover()!.py + 12 + "px" }
+                  : { bottom: stageHover()!.h - stageHover()!.py + 12 + "px" }),
+              }}
+            >
+              {(() => {
+                const h = stageHover()!;
+                const d = (2 * Math.PI) / Math.hypot(...h.r.q);
+                return (
+                  <>
+                    <div class="hover-tip-title">
+                      <i style={{ background: phaseColor(props.sample, h.r.phase) }} />
+                      <strong>
+                        {phaseName(props.sample, h.r.phase)} ({h.r.hkl.join(" ")})
+                      </strong>
+                    </div>
+                    <div>
+                      |F(hkl)|² = {formatStructureFactor(h.r.fSquared)} e² · d = {d.toFixed(4)} Å
+                    </div>
+                    <div>
+                      Q = ({h.q.map((n) => (Math.abs(n) < 0.0005 ? 0 : n).toFixed(3)).join(", ")})
+                      Å⁻¹
+                    </div>
+                  </>
+                );
+              })()}
             </div>
           )}
           <div class="stage-foot">

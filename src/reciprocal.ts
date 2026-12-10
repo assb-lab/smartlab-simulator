@@ -1,4 +1,4 @@
-import { reflections, type Reflection, type Sample } from "./crystal.ts";
+import { nearby, reflections, type Reflection, type Sample } from "./crystal.ts";
 import {
   alignedMount,
   axes,
@@ -6,6 +6,7 @@ import {
   flat,
   geometry,
   K_ALPHA1,
+  K_ALPHA2,
   rad,
   scale,
   validatePose,
@@ -13,6 +14,7 @@ import {
   type SampleMount,
   type Vec,
 } from "./geometry.ts";
+import type { Spectrum } from "./intensity.ts";
 import { bisectVector, planSummary, scanPoseAt, type Plan, type ScanPoint } from "./scans.ts";
 
 // ki · kf = cos(2θ) cos(2θχ). The smallest product allowed by these two axes
@@ -185,4 +187,69 @@ export function coplanarBlind(qx: number, qz: number, wavelength: number) {
   return (
     qz >= 0 && Math.hypot(qx, qz) <= qLimit(wavelength) && qx * qx + qz * qz < 2 * k * Math.abs(qx)
   );
+}
+
+export interface IdentifiedPeak {
+  reflection: Reflection;
+  line: "ka1" | "ka2";
+  d: number;
+  contribution: number;
+}
+
+const peakGaussian = (x: number, sigma: number) => Math.exp(-0.5 * (x / sigma) ** 2);
+
+/** Identify the dominant Bragg reflection contributing to a measured scan point, if any. */
+export function identifyPeak(
+  point: ScanPoint,
+  sample: Sample,
+  spectrum: Spectrum,
+): IdentifiedPeak | undefined {
+  if (point.alpha <= 0 || point.beta < -0.05 || point.rate < 15) return undefined;
+  const grazing = Math.abs(point.pose.twoThetaChi) > 1 && Math.abs(point.beta) < 1;
+  const sigmaZ = grazing ? 0.035 : 0.0025;
+  const lines: readonly (readonly ["ka1" | "ka2", number, number])[] =
+    spectrum === "doublet"
+      ? [
+          ["ka1", 2 / 3, 1],
+          ["ka2", 1 / 3, K_ALPHA1 / K_ALPHA2],
+        ]
+      : [["ka1", 1, 1]];
+  let best: IdentifiedPeak | undefined;
+  for (const [line, weight, ratio] of lines) {
+    const q = ratio === 1 ? point.q : scale(point.q, ratio);
+    for (const r of nearby(sample, q)) {
+      const dx = q[0] - r.q[0],
+        dy = q[1] - r.q[1],
+        dz = q[2] - r.q[2];
+      const transverse = peakGaussian(Math.hypot(dx, dy), 0.006);
+      if (transverse < 1e-6) continue;
+      let axial = peakGaussian(dz, sigmaZ);
+      if (r.thickness) {
+        if (Math.abs(dz) > Math.max(0.08, (2 * Math.PI) / (r.thickness * 10))) continue;
+        const t = r.thickness * 10;
+        const sinc2 = (v: number) => (Math.abs(v) < 1e-8 ? 1 : (Math.sin(v) / v) ** 2);
+        axial =
+          (sinc2(((dz - sigmaZ) * t) / 2) +
+            2 * sinc2((dz * t) / 2) +
+            sinc2(((dz + sigmaZ) * t) / 2)) /
+          4;
+      }
+      const contribution = weight * r.amplitude * axial * transverse;
+      if (contribution >= 15 && (!best || contribution > best.contribution)) {
+        best = {
+          reflection: r,
+          line,
+          d: (2 * Math.PI) / Math.hypot(...r.q),
+          contribution,
+        };
+      }
+    }
+  }
+  return best;
+}
+
+export function formatStructureFactor(value: number) {
+  if (!Number.isFinite(value)) return "—";
+  if (value >= 1e5 || (value > 0 && value < 0.01)) return value.toExponential(2);
+  return String(Number(value.toPrecision(4)));
 }
