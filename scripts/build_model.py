@@ -17,6 +17,11 @@ from mathutils import Matrix, Vector
 SOURCE_SHA256 = "d594e0d2d7a0a21afc44862b7ab46e2ce42cedfb7f0edd56261bb1ab7f89271c"
 CENTER = Vector((0.0, -0.120, 1.235))
 OPTICAL_RADIUS = 0.300
+# Zero-angle stations along the receiving arm, measured from the sample (m).
+RECEIVING_SLIT_FACE = 0.125
+RECEIVING_PSA = 0.170
+RECEIVING_SOLLER = 0.217
+RECEIVING_RAIL_START = 0.100
 ANGLE = math.radians(20)
 OUT_OF_PLANE_UNITS = ("SL_INCIDENT_SOLLER_OPEN", "SL_SOLLER_25")
 INPLANE_UNITS = ("SL_INCIDENT_PSC_05", "SL_PSA_05")
@@ -539,11 +544,12 @@ def make_inplane():
     )
     for x, z in ((0.145, -0.137), (0.265, -0.123), (0.421, -0.121)):
         screw("2theta-chi | rib bolt", (x, -0.0436, z), azimuth, (0, -1, 0), 0.0036)
-    for x, z in ((0.145, -0.091), (0.325, -0.083), (0.430, -0.083)):
+    for x, front, z in ((RECEIVING_PSA, 0.037, -0.091), (0.325, 0.020, -0.083), (0.430, 0.020, -0.083)):
+        rear = 0.076
         block(
             "2theta-chi | optics bed support",
-            (x, 0.048, z),
-            (0.031, 0.056, 0.091),
+            (x, (front + rear) / 2, z),
+            (0.031, rear - front, 0.091),
             azimuth,
             "gun",
             0.003,
@@ -1388,8 +1394,9 @@ def receiving_wiring(group):
     # and one separately mounted detector connector on the blue theta_d box.
     # The photo shows a common blue casting up to the rail, with its lower
     # detector-side corner cut back. Both socket banks sit inside its front face.
+    nose = RECEIVING_RAIL_START + 0.007 - origin.x
     silhouette = [
-        (-0.196, 0.025),
+        (nose, 0.025),
         (0.179, 0.025),
         (0.179, -0.002),
         (0.148, -0.030),
@@ -1397,7 +1404,7 @@ def receiving_wiring(group):
         (-0.031, -0.034),
         (-0.078, -0.026),
         (-0.145, -0.019),
-        (-0.196, -0.012),
+        (nose, -0.012),
     ]
     cover = prism(
         "Receiving panel | full sloping blue cover",
@@ -1472,9 +1479,9 @@ def receiving_wiring(group):
     # Each device-side position is on its own case or adapter foot. The open
     # ATT entry has just the socket, with its insert visible at the back.
     connections = [
-        ("RS1", 0.250, (0.102, -0.0435, -0.078), -0.156, -0.107),
-        ("ROD", 0.274, (0.145, 0.001, -0.064), -0.160, -0.096),
-        ("RPS", 0.298, (0.192, 0.001, -0.064), -0.164, -0.085),
+        ("RS1", 0.250, (RECEIVING_SLIT_FACE + 0.007, -0.0435, -0.078), -0.156, -0.107),
+        ("ROD", 0.274, (RECEIVING_PSA, 0.001, -0.064), -0.160, -0.096),
+        ("RPS", 0.298, (RECEIVING_SOLLER, 0.001, -0.064), -0.164, -0.085),
         ("ATT", 0.322, None, None, None),
         ("DETECTOR", 0.401, (0.425, -0.0485, -0.028), -0.154, -0.093),
     ]
@@ -1592,76 +1599,107 @@ def receiving_wiring(group):
         )
 
 
+def fit_detector_guides():
+    # The powder model's translation guides extend upstream into the new RPS
+    # foot. Move only their front bearings and shorten the shafts at that end;
+    # the HyPix carriage and the rear bearings stay on their original datums.
+    for name in ("Detector rail | end pedestal", "Detector rail | end pedestal.002"):
+        bpy.data.objects[name].location.x += 0.030
+
+    # Retract the low end of each span along a lab axis, keeping its far face.
+    # The rear accessory bed needs a lateral setback behind both adapter legs.
+    for name, component, setback in (
+        ("Detector rail | polished shaft", 0, 0.030),
+        ("Detector rail | polished shaft.001", 0, 0.030),
+        ("Detector rail | leadscrew", 0, 0.030),
+        ("Receiver | lower electronics bay", 0, 0.030),
+        ("Receiver | accessory mounting bed", 1, 0.011),
+    ):
+        obj = bpy.data.objects[name]
+        world = obj.matrix_world.copy()
+        limits = [(world @ Vector(corner))[component] for corner in obj.bound_box]
+        far = max(limits)
+        factor = 1 - setback / (far - min(limits))
+        resize = Matrix.Identity(4)
+        resize[component][component] = factor
+        resize[component][3] = far * (1 - factor)
+        obj.matrix_world = resize @ world
+
+
 def make_receiving_optics():
     group = "SL_RECEIVING_OPTICS"
     axis(group, "SL_TWO_THETA_CHI")
-    optical_rail("Receiver | exchange rail", 0.083, 0.305, group, height=-0.094)
-    # Fixed slit-box nose seen from the sample. Its pale front plate and metallic
-    # aperture stand above the continuous lower indigo enclosure.
+    fit_detector_guides()
+    optical_rail("Receiver | exchange rail", RECEIVING_RAIL_START, 0.305, group, height=-0.094)
+    # In the front photo, the near edge of the indigo box is roughly 1.5
+    # holder diameters from the sample centre. Its face projects slightly
+    # beyond the white slit plate. Both faces belong to one fixed unit.
+    slit = "SL_RECEIVING_SLIT"
+    axis(slit, group, (RECEIVING_SLIT_FACE, 0, 0))
     block(
         "Receiving slit | fixed lower housing",
-        (0.101, 0, -0.0515),
-        (0.044, 0.087, 0.069),
-        group,
+        (0.007, 0, -0.0515),
+        (0.032, 0.087, 0.069),
+        slit,
         "indigo",
         0.0025,
     )
     aperture(
         "Receiving slit | front wall",
-        0.100,
-        0.118,
+        0,
+        0.018,
         (-0.047, 0.046, -0.019, 0.024),
         (-0.014, 0.014, -0.009, 0.009),
-        group,
+        slit,
         "warm",
         0.0014,
     )
     aperture(
         "Receiving slit | gold inlet throat",
-        0.102,
-        0.109,
+        0.002,
+        0.009,
         (-0.014, 0.014, -0.009, 0.009),
         (-0.010, 0.010, -0.006, 0.006),
-        group,
+        slit,
         "brass",
         0.0003,
     )
     aperture(
         "Receiving slit | blade edges",
-        0.112,
-        0.116,
+        0.012,
+        0.016,
         (-0.014, 0.014, -0.009, 0.009),
         (-0.009, 0.009, -0.0015, 0.0015),
-        group,
+        slit,
         "gun",
         0.00015,
     )
     block(
         "Receiving slit | lower white step",
-        (0.114, -0.040, -0.012),
+        (0.014, -0.040, -0.012),
         (0.031, 0.020, 0.010),
-        group,
+        slit,
         "warm",
         0.001,
     )
     block(
         "Receiving slit | position indicator",
-        (0.109, -0.0471, 0.004),
+        (0.009, -0.0471, 0.004),
         (0.0030, 0.00035, 0.018),
-        group,
+        slit,
         "gun",
         0.00015,
     )
     block(
         "Receiving slit | indicator pointer",
-        (0.109, -0.04735, 0.005),
+        (0.009, -0.04735, 0.005),
         (0.0025, 0.00016, 0.0012),
-        group,
+        slit,
         "silver",
         0,
     )
     left, right = "SL_RECEIVER_PSA", "SL_RECEIVER_SOLLER"
-    for name, x, adapter in ((left, 0.145, "ROD"), (right, 0.192, "RPS")):
+    for name, x, adapter in ((left, RECEIVING_PSA, "ROD"), (right, RECEIVING_SOLLER, "RPS")):
         axis(name, group, (x, 0, 0))
         receiving_adapter(adapter, x, group)
     axis("SL_PSA_OPEN", left)
@@ -1986,8 +2024,8 @@ def setup_native():
         (
             "Receiving units | PSA and Soller inscriptions",
             "SL_RECEIVING_OPTICS",
-            (0.146, -0.165, 0.043),
-            (0.168, -0.020, -0.008),
+            (0.171, -0.165, 0.043),
+            (0.193, -0.020, -0.008),
             28,
         ),
         (
