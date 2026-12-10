@@ -27,8 +27,29 @@ export const modes = {
   single: { name: "任意軸", label: "1軸", axis: "omega" },
 } as const;
 export type Mode = keyof typeof modes;
+export interface Optics {
+  inPlane: boolean;
+  standardPsa: "open" | "0.5deg";
+}
+export const opticalTrains = {
+  open: { incident: "Soller slit open", receiver: "PSA open" },
+  standard: { incident: "Soller slit open", receiver: "PSA 0.5deg" },
+  inplane: { incident: "In-plane PSC 0.5deg (short)", receiver: "In-plane PSA 0.5deg" },
+} as const;
+export type OpticalTrain = keyof typeof opticalTrains;
+export function mountedTrain(optics: Optics): OpticalTrain {
+  return optics.inPlane ? "inplane" : optics.standardPsa === "0.5deg" ? "standard" : "open";
+}
+export function opticsForMode(mode: Mode, previous?: Optics): Optics {
+  const inPlane =
+    mode === "single" || mode === "height"
+      ? (previous?.inPlane ?? false)
+      : mode === "inplane" || mode === "detector" || mode === "azimuth";
+  return { inPlane, standardPsa: previous?.standardPsa ?? "open" };
+}
 export interface Plan {
   mode: Mode;
+  optics: Optics;
   base: Pose;
   axis: Axis;
   start: number;
@@ -53,7 +74,7 @@ export interface Scan {
   data: ScanPoint[];
   complete: boolean;
 }
-export function preset(mode: Mode, sample: Sample, current: Pose): Plan {
+export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics?: Optics): Plan {
   const silicon = sample === "silicon",
     phase = silicon ? "Si" : "STO";
   const peak = braggAngle(phase, silicon ? [4, 0, 0] : [2, 0, 0], K_ALPHA1);
@@ -115,7 +136,17 @@ export function preset(mode: Mode, sample: Sample, current: Pose): Plan {
       end = Math.min(90, base.omega + 0.5);
       break;
   }
-  return { mode, base, axis: modes[mode].axis, start, end, points, omegaSpan: 0.3, rows: 31 };
+  return {
+    mode,
+    optics: opticsForMode(mode, previousOptics),
+    base,
+    axis: modes[mode].axis,
+    start,
+    end,
+    points,
+    omegaSpan: 0.3,
+    rows: 31,
+  };
 }
 export function planPoints(plan: Plan) {
   const { mode, base, start, end, points, rows, omegaSpan } = plan;
@@ -209,6 +240,7 @@ export function bisectReflection(phase: Phase, hkl: Vec): Pose {
 }
 export function csv(scan: Scan) {
   const keys = Object.keys(axes) as Axis[];
+  const parts = opticalTrains[mountedTrain(scan.plan.optics ?? opticsForMode(scan.plan.mode))];
   return [
     [
       "sample",
@@ -224,6 +256,8 @@ export function csv(scan: Scan) {
       "Qy_A-1",
       "Qz_A-1",
       "model_cps",
+      "incident_collimator",
+      "receiving_unit_1",
     ].join(","),
     ...scan.data.map((d) =>
       [
@@ -238,6 +272,8 @@ export function csv(scan: Scan) {
         d.beta,
         ...d.q,
         d.rate,
+        parts.incident,
+        parts.receiver,
       ].join(","),
     ),
   ].join("\n");

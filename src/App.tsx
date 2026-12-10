@@ -16,6 +16,9 @@ import {
   csv,
   measure,
   modes,
+  mountedTrain,
+  opticalTrains,
+  opticsForMode,
   planPoints,
   preset,
   type Mode,
@@ -58,6 +61,7 @@ export function App() {
   const preview = initialScan();
   const [pose, setPose] = createSignal<Pose>(preview.plan.base);
   const [plan, setPlan] = createSignal<Plan>(preview.plan);
+  const train = createMemo(() => mountedTrain(plan().optics));
   const [sample, setSample] = createSignal<Sample>("film");
   const [spectrum, setSpectrum] = createSignal<Spectrum>("doublet");
   const [scans, setScans] = createSignal<Scan[]>([preview]);
@@ -98,7 +102,7 @@ export function App() {
     setSelected(-1);
   }
   function chooseMode(m: Mode, s = sample()) {
-    const next = preset(m, s, pose());
+    const next = preset(m, s, pose(), plan().optics);
     setPlan(next);
     move(next.base);
   }
@@ -110,6 +114,7 @@ export function App() {
   }
   function selectPoint(i: number, sc = current()) {
     if (busy() || !sc.data[i]) return;
+    setPlan(sc.plan);
     setSample(sc.sample);
     setSpectrum(sc.spectrum);
     if ((sc.sample === "silicon") !== (phase() === "Si"))
@@ -253,6 +258,15 @@ export function App() {
         (p.mode !== "single" && p.axis !== modes[p.mode].axis)
       )
         throw Error("走査軸を確認してください。");
+      // Early version-1 sessions stored the scan mode but not the installed optics.
+      if (p.optics === undefined) p.optics = opticsForMode(p.mode);
+      if (
+        !p.optics ||
+        typeof p.optics.inPlane !== "boolean" ||
+        !["open", "0.5deg"].includes(p.optics.standardPsa) ||
+        p.optics.inPlane !== opticsForMode(p.mode, p.optics).inPlane
+      )
+        throw Error("光学系と測定モードの組み合わせを確認してください。");
       validatePose(p.base);
       return planPoints(p);
     }
@@ -427,6 +441,33 @@ export function App() {
                       <option value={k}>{v}</option>
                     ))}
                   </select>
+                </label>
+                <div class="optics-condition">
+                  <span>入射コリメータ</span>
+                  <output>{opticalTrains[train()].incident}</output>
+                </div>
+                <label>
+                  受光ユニット1
+                  {plan().optics.inPlane ? (
+                    <output>{opticalTrains.inplane.receiver}</output>
+                  ) : (
+                    <select
+                      aria-label="受光ユニット1"
+                      value={plan().optics.standardPsa}
+                      onChange={(e) =>
+                        setPlan({
+                          ...plan(),
+                          optics: {
+                            ...plan().optics,
+                            standardPsa: e.currentTarget.value === "0.5deg" ? "0.5deg" : "open",
+                          },
+                        })
+                      }
+                    >
+                      <option value="open">PSA open</option>
+                      <option value="0.5deg">PSA 0.5deg</option>
+                    </select>
+                  )}
                 </label>
                 <label>
                   線源
@@ -603,6 +644,7 @@ export function App() {
           <div class="main-col space-y-4">
             <Instrument
               pose={pose()}
+              train={train()}
               sample={sample()}
               path={current().sample === sample() ? current().data : []}
               view={view()}

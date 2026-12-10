@@ -17,6 +17,7 @@ import {
   csv,
   measure,
   modes,
+  mountedTrain,
   planPoints,
   preset,
   type Mode,
@@ -26,6 +27,18 @@ import { intensity, reflectivity } from "../src/intensity.ts";
 function close(actual: number, target: number, tol = 1e-9) {
   assert.ok(Math.abs(actual - target) < tol, `${actual} differs from ${target}`);
 }
+
+test("in-plane presets install both collimators and independent moves retain the fitted train", () => {
+  const normal = { inPlane: false, standardPsa: "0.5deg" } as const;
+  for (const mode of ["inplane", "detector", "azimuth"] as const) {
+    const inPlane = preset(mode, "film", flat, normal).optics;
+    assert.equal(mountedTrain(inPlane), "inplane");
+    assert.equal(mountedTrain(preset("single", "film", flat, inPlane).optics), "inplane");
+    assert.equal(mountedTrain(preset("height", "film", flat, inPlane).optics), "inplane");
+    assert.equal(mountedTrain(preset("symmetric", "film", flat, inPlane).optics), "standard");
+  }
+  assert.equal(mountedTrain(preset("symmetric", "film", flat).optics), "open");
+});
 test("independent arms leave a flat specimen horizontal in a symmetric scan", () => {
   for (const angle of [0, 0.3, 25, 65]) {
     const g = geometry({ ...flat, omega: angle, twoTheta: 2 * angle });

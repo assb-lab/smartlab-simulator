@@ -7,7 +7,7 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { geometry, K_ALPHA1, labToSample, type Pose, type Vec } from "./geometry.ts";
 import { reflections, type Sample } from "./crystal.ts";
-import { type ScanPoint } from "./scans.ts";
+import { opticalTrains, type OpticalTrain, type ScanPoint } from "./scans.ts";
 
 export type View = "goniometer" | "instrument" | "sample" | "optics" | "reciprocal";
 const views: Record<View, string> = {
@@ -38,6 +38,7 @@ const opticsCameras = {
 } satisfies Record<string, [number[], number[]]>;
 export function Instrument(props: {
   pose: Pose;
+  train: OpticalTrain;
   sample: Sample;
   path: ScanPoint[];
   view: View;
@@ -232,8 +233,12 @@ export function Instrument(props: {
         v === "optics" && opticsSide() === "receiving"
           ? opticFocus() === "cables"
             ? "受光側の配線。⑦・⑧・⑨は接続、⑩は空き。離れた端子に検出器を接続"
-            : "受光光学系。試料側から PSA open、Soller slit 2.5 deg の順に装着"
-          : "SmartLab 3Dモデル。ドラッグで回転、ホイールで拡大",
+            : "受光光学系。試料側から " +
+              opticalTrains[props.train].receiver +
+              "、Soller slit 2.5 deg の順に装着"
+          : v === "optics"
+            ? "入射光学系。" + opticalTrains[props.train].incident
+            : "SmartLab 3Dモデル。ドラッグで回転、ホイールで拡大",
       );
       if (instrument) instrument.visible = v !== "reciprocal";
       if (rig) {
@@ -244,6 +249,7 @@ export function Instrument(props: {
         for (const part of motorFinishes)
           part.mesh.material = isolated && labels() ? part.tint : part.original;
         rig.apply(p);
+        rig.setOptics(props.train);
       }
       const focus = v === "sample" ? stageFocus() : v === "optics" ? opticFocus() : undefined;
       if (previousView !== v || previousFocus !== focus) {
@@ -396,6 +402,7 @@ export function Instrument(props: {
   createEffect(
     () => [
       props.pose,
+      props.train,
       props.sample,
       props.path,
       props.view,

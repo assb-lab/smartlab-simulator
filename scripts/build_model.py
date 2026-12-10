@@ -3,8 +3,10 @@
 import argparse
 import gzip
 import hashlib
+import json
 import math
 import shutil
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -16,6 +18,10 @@ SOURCE_SHA256 = "d594e0d2d7a0a21afc44862b7ab46e2ce42cedfb7f0edd56261bb1ab7f89271
 CENTER = Vector((0.0, -0.120, 1.235))
 OPTICAL_RADIUS = 0.300
 ANGLE = math.radians(20)
+OPEN_UNITS = ("SL_INCIDENT_SOLLER_OPEN", "SL_PSA_OPEN")
+INPLANE_UNITS = ("SL_INCIDENT_PSC_05", "SL_PSA_05")
+OPEN_COLLECTION = "09 | Open exchange units"
+INPLANE_COLLECTION = "10 | In-plane exchange units"
 RIG = {}
 PAINT = {}
 
@@ -175,6 +181,16 @@ def screw(name, xyz, parent, direction=(0, 0, 1), radius=0.0024):
         direction,
         segments=6,
     )
+
+
+def cut_opening(target, cutter, label):
+    bpy.context.view_layer.update()
+    modifier = target.modifiers.new(label, "BOOLEAN")
+    modifier.operation, modifier.solver, modifier.object = "DIFFERENCE", "EXACT", cutter
+    bpy.context.view_layer.objects.active = target
+    bpy.ops.object.modifier_move_to_index(modifier=modifier.name, index=0)
+    bpy.ops.object.modifier_apply(modifier=modifier.name)
+    bpy.data.objects.remove(cutter, do_unlink=True)
 
 
 def chi_arc(name, inner, outer, left, right, a0, a1, parent, finish, bevel=0.0005):
@@ -580,7 +596,7 @@ def aperture(name, x0, x1, outer, clear, group, finish, bevel=0.0006):
     return beam_housing(name, x0, x1, rim(outer), rim(clear), group, finish, bevel)
 
 
-def side_print(name, caption, xyz, size, group, finish, mesh_letters=False):
+def side_print(name, caption, xyz, size, group, finish, mesh_letters=False, top=False):
     font = bpy.data.curves.new(name, "FONT")
     font.body = caption
     font.size = size
@@ -601,7 +617,9 @@ def side_print(name, caption, xyz, size, group, finish, mesh_letters=False):
         obj["Inscription"] = " ".join(caption.split())
     obj.parent = RIG[group]
     obj.location = xyz
-    obj.rotation_euler.x = math.pi / 2
+    if not top:
+        obj.rotation_euler.x = math.pi / 2
+    return obj
 
 
 def signal_harness(name, points, group, finish="wire", radius=0.003):
@@ -701,6 +719,123 @@ def optical_connector_box(name, group, x, z, upper_sockets):
         )
 
 
+def blue_diamond(name, x, y, z, radius, group):
+    prism(
+        name,
+        [(z + radius, x), (z, x + radius), (z - radius, x), (z, x - radius)],
+        y - 0.000045,
+        y + 0.000025,
+        "ZX",
+        group,
+        "blue_ink",
+    )
+
+
+def counterbored_fastener(plate, name, center, normal, group, radius=0.0033):
+    """Drill the cover and seat its screw underneath a chamfered rim."""
+    p, out = Vector(center), Vector(normal)
+    cutter = drum("Temporary counterbore", p, radius, 0.010, group, "gun", out, segments=32)
+    cut_opening(plate, cutter, "Counterbore")
+    lathe(
+        name + " | counterbore chamfer",
+        p,
+        [(radius * 0.66, -0.0018), (radius, -0.0018), (radius, -0.00001), (radius * 0.66, -0.0011)],
+        out,
+        group,
+        "silver",
+        32,
+    )
+    screw(name + " | recessed fastener", p - out * 0.0017, group, out, radius * 0.62)
+
+
+def incident_short_unit(group, collimator):
+    prefix = "PSC short" if collimator else "Soller open short"
+    # Both accessories fit beside the Ge crystal. The open version presents a
+    # recessed top tray; the PSC has an enclosed lid and a stack of vertical foils.
+    opening = (-0.00635, 0.00635, -0.009, 0.009) if collimator else (-0.014, 0.014, -0.0044, 0.0044)
+    ceiling = 0.025 if collimator else 0.011
+    aperture(
+        prefix + " | short machined body",
+        -0.0134,
+        0.0134,
+        (-0.0415, 0.040, -0.010, ceiling),
+        opening,
+        group,
+        "alloy",
+        0.0004,
+    )
+    face = block(
+        prefix + " | front cover", (0, -0.0427, 0.009), (0.0268, 0.0026, 0.038), group, "silver", 0.00035
+    )
+    for x in (-0.0122, 0.0122):
+        block(
+            prefix + " | upper edge ledge",
+            (x, -0.0004, 0.0258 if collimator else 0.0190),
+            (0.0023, 0.082, 0.0022 if collimator else 0.0165),
+            group,
+            "silver",
+            0.00025,
+        )
+    if collimator:
+        block(
+            "PSC short | removable top lid",
+            (0, 0, 0.02565),
+            (0.0217, 0.078, 0.0014),
+            group,
+            "silver",
+            0.00022,
+        )
+        for z in (-0.0059, 0.0222):
+            counterbored_fastener(face, prefix, (0, -0.044, z), (0, -1, 0), group, 0.00245)
+        for i in range(56):
+            block(
+                "PSC short | collimating foil",
+                (0, (i - 27.5) * 0.000225, 0),
+                (0.024, 0.000040, 0.0184),
+                group,
+                "steel",
+                0,
+            )
+        for x in (-0.01345, 0.01345):
+            for z in (-0.006, 0.021):
+                screw(
+                    "PSC short | side plate screw",
+                    (x, 0.032, z),
+                    group,
+                    (1 if x > 0 else -1, 0, 0),
+                    0.00125,
+                )
+        legend, z, mark = "In-plane\nPSC\n0.5deg", 0.0080, 0.0169
+    else:
+        block(
+            "Soller open short | back of top pocket",
+            (0, 0.0398, 0.0187),
+            (0.0264, 0.0022, 0.0163),
+            group,
+            "silver",
+            0.00035,
+        )
+        block(
+            "Soller open short | recessed upper floor",
+            (0, -0.0004, 0.0113),
+            (0.0222, 0.076, 0.0008),
+            group,
+            "alloy",
+            0.0003,
+        )
+        legend, z, mark = "Soller\nslit\nopen", 0.0086, 0.0191
+    blue_diamond(prefix + " | blue orientation diamond", 0, -0.04407, mark, 0.00195, group)
+    side_print(
+        prefix + " | model engraving",
+        legend,
+        (0, -0.04407, z),
+        0.00535,
+        group,
+        "blue_ink",
+        mesh_letters=True,
+    )
+
+
 def make_incident_optics():
     group = "SL_INCIDENT_OPTICS"
     axis(group, "SL_OMEGA")
@@ -754,15 +889,12 @@ def make_incident_optics():
         group,
         "silver",
     )
-    aperture(
-        "Soller | open short cassette",
-        -0.162,
-        -0.135,
-        (-0.044, 0.042, -0.010, 0.028),
-        (-0.014, 0.014, -0.004, 0.004),
-        group,
-        "alloy",
-    )
+    slot = "SL_INCIDENT_SLOT"
+    axis(slot, group, (-0.1485, 0, 0))
+    for unit in (OPEN_UNITS[0], INPLANE_UNITS[0]):
+        axis(unit, slot)
+    incident_short_unit(OPEN_UNITS[0], False)
+    incident_short_unit(INPLANE_UNITS[0], True)
     block("Ge module | lower seat", (-0.161, -0.040, -0.011), (0.061, 0.015, 0.005), group, "steel")
     for x in (-0.1905, -0.165):
         for y in (-0.045, 0.042):
@@ -775,11 +907,15 @@ def make_incident_optics():
                 0.0005,
             )
     side_print(
-        "Ge module | cartridge legend", "Ge(220) x 2", (-0.178, -0.0481, 0.013), 0.0038, group, "seal"
+        "Ge module | cartridge legend",
+        "Ge(220)×2",
+        (-0.1767, -0.04810, 0.013),
+        0.00445,
+        group,
+        "blue_ink",
+        mesh_letters=True,
     )
-    side_print(
-        "Soller | cassette legend", "Soller  open", (-0.148, -0.0441, 0.010), 0.0034, group, "gun"
-    )
+    blue_diamond("Ge module | blue diamond", -0.188, -0.04808, 0.013, 0.00155, group)
     screw("Ge module | captive lock", (-0.178, -0.049, 0.030), group, (0, -1, 0), 0.0024)
     drum("Ge module | top locator", (-0.174, 0.023, 0.0362), 0.0053, 0.0005, group, "gun")
 
@@ -829,7 +965,16 @@ def make_incident_optics():
         "indigo",
         0.0007,
     )
-    side_print("Incident slit | selector 5", "5", (-0.118, -0.0677, 0.006), 0.006, group, "silver")
+    side_print("Incident slit | selector 10", "10", (-0.118, -0.06765, 0.005), 0.0056, group, "silver")
+    prism(
+        "Incident slit | downward selector index",
+        [(0.016, -0.1212), (0.016, -0.1148), (0.012, -0.118)],
+        -0.0677,
+        -0.06753,
+        "ZX",
+        group,
+        "silver",
+    )
     for y in (-0.041, 0.038):
         screw("Incident slit | lid retainer", (-0.121, y, 0.0343), group, radius=0.0018)
     optical_connector_box(
@@ -870,7 +1015,7 @@ def red_alignment_cross(name, x, y, z, radius, group, angle=0):
     ]
     c, s = math.cos(angle), math.sin(angle)
     profile = [(z + u * s + v * c, x + u * c - v * s) for u, v in outline]
-    prism(name, profile, y - 0.00005, y + 0.00004, "ZX", group, "ink")
+    return prism(name, profile, y - 0.00005, y + 0.00004, "ZX", group, "ink")
 
 
 def receiver_psa(group):
@@ -932,6 +1077,98 @@ def receiver_psa(group):
         mesh_letters=True,
     )
     red_alignment_cross("PSA | red alignment cross", -0.0128, -0.02607, -0.0037, 0.0018, group)
+
+
+def receiver_half_degree_psa(group):
+    # The two red legends belong to adjacent faces of the same cassette. In its
+    # neutral orientation the slit plates are horizontal; all parts turn about X together.
+    port = (-0.0125, 0.0125, -0.0071, 0.0071)
+    outer = (-0.0178, 0.0208, -0.0205, 0.0180)
+    aperture("PSA 0.5 | collimator body", -0.0203, 0.0203, outer, port, group, "alloy", 0.00055)
+    for x0, x1 in ((-0.0214, -0.0203), (0.0203, 0.0214)):
+        aperture("PSA 0.5 | side plate and clear window", x0, x1, outer, port, group, "silver", 0.0002)
+    for i in range(42):
+        block(
+            "PSA 0.5 | parallel foil",
+            (0, 0, (i - 20.5) * 0.000335),
+            (0.039, 0.0253, 0.000054),
+            group,
+            "steel",
+            0,
+        )
+    # The front plate has side runners, a separate name bar and the recessed
+    # numbered indicator visible in the accessory photo.
+    for x in (-0.0195, 0.0195):
+        block(
+            "PSA 0.5 | front edge rail",
+            (x, -0.01955, -0.00025),
+            (0.0032, 0.0030, 0.0405),
+            group,
+            "silver",
+            0.00024,
+        )
+    block(
+        "PSA 0.5 | designation bar",
+        (0, -0.01955, 0.01204),
+        (0.0352, 0.0030, 0.0082),
+        group,
+        "silver",
+        0.0002,
+    )
+    side_print(
+        "PSA 0.5 | PSA 0.5deg",
+        "PSA 0.5deg",
+        (0.00225, -0.02112, 0.01205),
+        0.0049,
+        group,
+        "ink",
+        mesh_letters=True,
+    )
+    red_alignment_cross("PSA 0.5 | front cross", -0.0125, -0.02112, 0.01205, 0.00165, group)
+    # The gauge is a recess through the small front cover, clear of the X-ray path.
+    plate = block(
+        "PSA 0.5 | gauge plate", (0, -0.01955, -0.006), (0.0352, 0.0030, 0.0256), group, "silver", 0.0003
+    )
+    window = block(
+        "Temporary gauge aperture", (0, -0.0194, 0.0002), (0.019, 0.008, 0.008), group, "gun", 0.0005
+    )
+    cut_opening(plate, window, "Gauge opening")
+    block(
+        "PSA 0.5 | recessed gauge", (0, -0.01798, 0.0002), (0.020, 0.0006, 0.0088), group, "seal", 0.0003
+    )
+    side_print("PSA 0.5 | scale figure", "5", (-0.006, -0.01837, -0.0015), 0.0031, group, "silver")
+    block(
+        "PSA 0.5 | gauge tab",
+        (0.0040, -0.0188, 0.0022),
+        (0.0065, 0.0012, 0.0034),
+        group,
+        "silver",
+        0.0002,
+    )
+    # Four real counterbores and the scallop in the top cover become front-facing
+    # after a positive quarter turn. The top text reads with +X right and +Y up.
+    outline = [(-0.0214, 0.0208), (0.0214, 0.0208), (0.0214, -0.0208), (0.007, -0.0208)]
+    for i in range(17):
+        a = math.pi * i / 16
+        outline.append((0.0067 * math.cos(a), -0.0208 + 0.0048 * math.sin(a)))
+    outline.append((-0.0214, -0.0208))
+    lid = prism(
+        "PSA 0.5 | scalloped top cover", outline, 0.01805, 0.0209, "XY", group, "silver", 0.00024
+    )
+    for x, y in ((-0.0127, 0.0153), (0.0127, 0.0153), (-0.0108, -0.0159), (0.0108, -0.0159)):
+        counterbored_fastener(lid, "PSA 0.5 lid", (x, y, 0.0209), (0, 0, 1), group)
+    side_print(
+        "PSA 0.5 | In-plane PSA 0.5deg",
+        "In-plane\nPSA\n0.5deg",
+        (0, -0.0026, 0.02097),
+        0.0057,
+        group,
+        "ink",
+        mesh_letters=True,
+        top=True,
+    )
+    cross = red_alignment_cross("PSA 0.5 | top cross", 0, -0.02097, 0.0078, 0.0019, group, math.pi / 4)
+    cross.rotation_euler.x = -math.pi / 2
 
 
 def receiver_soller(group):
@@ -1054,7 +1291,7 @@ def receiving_adapter(name, x, group):
         (-0.010, -0.065),
         (-0.011, -0.057),
     ]
-    prism(
+    leg = prism(
         name + " | stepped adapter leg",
         [(z, x + u) for u, z in side],
         -0.019,
@@ -1064,6 +1301,15 @@ def receiving_adapter(name, x, group):
         "alloy",
         0.0011,
     )
+    notch = block(
+        "Temporary adapter cable pocket",
+        (x, -0.013, -0.0698),
+        (0.0136, 0.028, 0.0204),
+        group,
+        "gun",
+        0.0006,
+    )
+    cut_opening(leg, notch, "Recess for adapter cable")
     block(name + " | rail shoe", (x, 0, -0.082), (0.034, 0.071, 0.010), group, "silver", 0.0008)
     for u in (-0.0105, 0.0105):
         screw(name + " | shoe fixing", (x + u, -0.029, -0.07645), group, radius=0.0018)
@@ -1079,7 +1325,7 @@ def receiving_plug(name, group, position):
         [(0.0030, 0.0018), (0.0056, 0.0018), (0.0056, 0.0047), (0.0050, 0.0054), (0.0030, 0.0054)],
         out,
         group,
-        "steel",
+        "gun",
         32,
     )
     lathe(
@@ -1110,6 +1356,28 @@ def receiving_plug(name, group, position):
             out,
             segments=32,
         )
+    drum(
+        name + " | blue coupling ring",
+        Vector(position) + Vector(out) * 0.0052,
+        0.00583,
+        0.00115,
+        group,
+        "coupling_blue",
+        out,
+        hole=0.0047,
+        segments=40,
+    )
+
+
+def rounded_panel(name, cx, cz, width, height, radius, front, back, group, finish):
+    rim = []
+    for sx, sz, start in ((1, -1, -90), (1, 1, 0), (-1, 1, 90), (-1, -1, 180)):
+        for j in range(8):
+            a = math.radians(start + 90 * j / 7)
+            x = cx + sx * (width / 2 - radius) + radius * math.cos(a)
+            z = cz + sz * (height / 2 - radius) + radius * math.sin(a)
+            rim.append((z, x))
+    return prism(name, rim, front, back, "ZX", group, finish)
 
 
 def receiving_wiring(group):
@@ -1118,34 +1386,95 @@ def receiving_wiring(group):
     axis(panel, group, origin)
     # HyPix-3000 installation manual, p. 10: one common four-position plate
     # and one separately mounted detector connector on the blue theta_d box.
-    block(
-        "Receiving panel | fascia", (0.042, 0.014, 0.001), (0.196, 0.026, 0.035), panel, "indigo", 0.0015
-    )
-    block(
-        "Receiving panel | four-gang plate",
-        (0, 0.0012, 0),
-        (0.098, 0.0026, 0.028),
+    # The photo shows a common blue casting up to the rail, with its lower
+    # detector-side corner cut back. Both socket banks sit inside its front face.
+    silhouette = [
+        (-0.196, 0.025),
+        (0.179, 0.025),
+        (0.179, -0.002),
+        (0.148, -0.030),
+        (0.126, -0.034),
+        (-0.031, -0.034),
+        (-0.078, -0.026),
+        (-0.145, -0.019),
+        (-0.196, -0.012),
+    ]
+    cover = prism(
+        "Receiving panel | full sloping blue cover",
+        [(z, x) for x, z in silhouette],
+        -0.0037,
+        0.096,
+        "ZX",
         panel,
-        "silver",
-        0.001,
+        "indigo",
+        0.0020,
     )
-    block(
-        "Receiving panel | separate detector plate",
-        (0.115, 0.0012, 0),
-        (0.029, 0.0026, 0.028),
-        panel,
-        "silver",
-        0.001,
-    )
-    for x in (-0.046, 0.046, 0.103, 0.127):
-        for z in (-0.0105, 0.0105):
-            screw("Receiving panel | plate fixing", (x, 0.0002, z), panel, (0, -1, 0), 0.0012)
+    for name, x, width, sockets in (
+        ("four-way", 0, 0.099, (-0.036, -0.012, 0.012, 0.036)),
+        ("detector", 0.115, 0.032, (0.115,)),
+    ):
+        cutter = rounded_panel(
+            "Temporary panel recess", x, 0, width + 0.0018, 0.030, 0.0032, -0.012, 0.0042, panel, "gun"
+        )
+        cut_opening(cover, cutter, "Recessed " + name + " socket bank")
+        trim = rounded_panel(
+            name + " | thin white rounded rim",
+            x,
+            0,
+            width,
+            0.0276,
+            0.0028,
+            -0.0018,
+            0.0015,
+            panel,
+            "legend_band",
+        )
+        window = rounded_panel(
+            "Temporary legend band aperture",
+            x,
+            -0.00235,
+            width - 0.0042,
+            0.0192,
+            0.0015,
+            -0.010,
+            0.010,
+            panel,
+            "gun",
+        )
+        cut_opening(trim, window, "Inset black connector field")
+        field = rounded_panel(
+            name + " | black recessed field",
+            x,
+            -0.00235,
+            width - 0.0041,
+            0.0193,
+            0.0015,
+            -0.0009,
+            0.0020,
+            panel,
+            "seal",
+        )
+        for sx in sockets:
+            cutter = drum(
+                "Temporary connector opening",
+                (sx, 0, 0),
+                0.0058,
+                0.015,
+                panel,
+                "seal",
+                (0, 1, 0),
+                segments=32,
+            )
+            cut_opening(field, cutter, "Socket opening")
+    # Reuse the inherited SmartLab marking on the new front surface.
+    badge = bpy.data.objects["Receiver | model ID print"]
+    badge.location.y -= 0.02195
     # Each device-side position is on its own case or adapter foot. The open
     # ATT entry has just the socket, with its insert visible at the back.
     connections = [
-        ("RS1", 0.250, (0.102, -0.0435, -0.069), -0.148, -0.115),
-        ("ROD", 0.274, (0.145, -0.019, -0.064), -0.161, -0.099),
-        ("RPS", 0.298, (0.192, -0.019, -0.064), -0.173, -0.083),
+        ("RS1", 0.250, (0.102, -0.0435, -0.078), -0.156, -0.107),
+        ("ROD", 0.274, (0.145, 0.001, -0.064), -0.160, -0.096),
+        ("RPS", 0.298, (0.192, 0.001, -0.064), -0.164, -0.085),
         ("ATT", 0.322, None, None, None),
         ("DETECTOR", 0.401, (0.425, -0.0485, -0.028), -0.154, -0.093),
     ]
@@ -1153,7 +1482,7 @@ def receiving_wiring(group):
         station = Vector((x, origin.y, origin.z))
         port = "SL_PORT_" + key
         axis(port, panel, station - origin)
-        side_print(key + " | engraved terminal name", key, (0, -0.00025, 0.0104), 0.0032, port, "gun")
+        side_print(key + " | terminal name", key, (0, -0.00192, 0.01035), 0.00365, port, "seal")
         out = (0, -1, 0)
         drum(
             key + " | hex socket mounting nut",
@@ -1161,7 +1490,7 @@ def receiving_wiring(group):
             0.0076,
             0.0018,
             port,
-            "steel",
+            "gun",
             out,
             hole=0.0056,
             segments=6,
@@ -1179,7 +1508,7 @@ def receiving_wiring(group):
             ],
             out,
             port,
-            "steel",
+            "gun",
             40,
         )
         if destination is None:
@@ -1214,15 +1543,31 @@ def receiving_wiring(group):
         drum(
             key + " | device-side inlet",
             (0, 0.0002, 0),
-            0.0059,
+            0.0044,
             0.0046,
             device,
-            "steel",
+            "gun",
             out,
             segments=6,
         )
         receiving_plug(key + " panel plug", cable, (0, 0, 0))
-        receiving_plug(key + " device plug", cable, delta)
+        jacket = "detector_wire" if key == "DETECTOR" else "wire"
+        lathe(
+            key + " | cable-entry sleeve",
+            delta,
+            [
+                (0.0027, 0.0015),
+                (0.0038, 0.0015),
+                (0.0037, 0.0055),
+                (0.00305, 0.010),
+                (0.0029, 0.0188),
+                (0.0027, 0.0188),
+            ],
+            out,
+            cable,
+            jacket,
+            32,
+        )
         sx, sy, sz = destination
         # Each lead leaves both connectors axially. The separate sag and a
         # slight outward loop at the detector let all four connections be traced.
@@ -1232,17 +1577,17 @@ def receiving_wiring(group):
         points = [
             (sx, sy - 0.0185, sz),
             (sx, sy - 0.026, sz - 0.0007),
-            (sx + 0.16 * (midpoint - sx), 0.75*front + 0.25*(sy-0.026), (sz + low) / 2),
-            (midpoint, front, low),
-            (x + 0.18 * (midpoint - x), front+0.004, low + 0.009),
-            (x, -0.0765, origin.z - 0.002),
+            (sx + 0.06 * (midpoint - sx), 0.75 * front + 0.25 * (sy - 0.026), (sz + low) / 2),
+            (midpoint, front, low + 0.001),
+            (x + 0.18 * (midpoint - x), front + 0.004, low + 0.009),
+            (x, -0.0775, origin.z - 0.009),
             (x, -0.0685, origin.z),
         ]
         signal_harness(
             key + " | continuous flexible lead",
             [Vector(p) - station for p in points],
             cable,
-            "detector_wire" if key == "DETECTOR" else "wire",
+            jacket,
             0.0028,
         )
 
@@ -1319,7 +1664,10 @@ def make_receiving_optics():
     for name, x, adapter in ((psa, 0.145, "ROD"), (soller, 0.192, "RPS")):
         axis(name, group, (x, 0, 0))
         receiving_adapter(adapter, x, group)
-    receiver_psa(psa)
+    for unit in (OPEN_UNITS[1], INPLANE_UNITS[1]):
+        axis(unit, psa)
+    receiver_psa(OPEN_UNITS[1])
+    receiver_half_degree_psa(INPLANE_UNITS[1])
     receiver_soller(soller)
 
     # The fixed adapter and its two open side guides remain in place when the
@@ -1526,7 +1874,10 @@ def prepare_materials():
     PAINT["film"] = material("Sample | thin-film face", (0.065, 0.29, 0.37), 0.48, 0.22)
     PAINT["wire"] = material("Optics | violet control cable", (0.13, 0.14, 0.34), 0.08, 0.44)
     PAINT["ink"] = material("Optics | red inscription", (0.39, 0.005, 0.010), 0.025, 0.48)
-    PAINT["detector_wire"] = material("HyPix | dark detector lead", (0.039, 0.036, 0.070), 0.08, 0.42)
+    PAINT["blue_ink"] = material("Optics | blue inscription", (0.012, 0.031, 0.210), 0.035, 0.49)
+    PAINT["detector_wire"] = material("HyPix | dark detector lead", (0.080, 0.074, 0.17), 0.08, 0.42)
+    PAINT["legend_band"] = material("Connector | white legend strip", (0.82, 0.81, 0.76), 0.04, 0.49)
+    PAINT["coupling_blue"] = material("Connector | blue coupling ring", (0.048, 0.105, 0.51), 0.10, 0.34)
 
 
 def route_source_services():
@@ -1615,6 +1966,13 @@ def setup_native():
             31,
         ),
         (
+            "Incident units | Ge and short cassette",
+            "SL_INCIDENT_OPTICS",
+            (-0.132, -0.179, 0.110),
+            (-0.157, -0.025, 0.011),
+            27,
+        ),
+        (
             "Receiving optics | open detector port",
             "SL_TWO_THETA_CHI",
             (-0.070, -0.320, 0.190),
@@ -1701,6 +2059,24 @@ def setup_native():
             for coll in list(obj.users_collection):
                 coll.objects.unlink(obj)
             housing.objects.link(obj)
+    # Use view-layer collection exclusions so both native configurations keep
+    # their editable parts, while viewport, render and ray casts agree on the installed set.
+    for collection_name, units in ((OPEN_COLLECTION, OPEN_UNITS), (INPLANE_COLLECTION, INPLANE_UNITS)):
+        target_collection = collection(collection_name)
+        for name in units:
+            unit = RIG[name]
+            for part in (unit, *unit.children_recursive):
+                for source in list(part.users_collection):
+                    source.objects.unlink(part)
+                target_collection.objects.link(part)
+    for layout in (whole, detail):
+        layout.layer_collection.children[INPLANE_COLLECTION].exclude = True
+    inplane = scene.view_layers.new("In-plane optics")
+    for entry in inplane.layer_collection.children:
+        if entry.name[:2] in ("01", "02", "03") or entry.name == OPEN_COLLECTION:
+            entry.exclude = True
+    RIG["SL_PSA_05"].rotation_euler.x = math.pi / 2
+    scene.render.use_single_layer = True
     bpy.context.window.view_layer = detail
     bpy.ops.outliner.orphans_purge(do_recursive=True)
 
@@ -1729,6 +2105,11 @@ def export_browser(filepath):
     # fasteners, legends and covers without baking over the actuator hierarchy.
     native = bpy.context.scene
     bpy.context.window.view_layer = native.view_layers["Whole instrument"]
+    bpy.context.view_layer.layer_collection.children[INPLANE_COLLECTION].exclude = False
+    # The portable cassette is supplied in its neutral orientation; apply its
+    # quarter-turn at installation. The editable file is already saved at this point.
+    RIG["SL_PSA_05"].rotation_euler.x = 0
+    bpy.context.view_layer.update()
     graph = bpy.context.evaluated_depsgraph_get()
     graph.update()
     delivery = bpy.data.scenes.new("SmartLab")
@@ -1795,6 +2176,24 @@ def export_browser(filepath):
         export_cameras=False,
         export_extras=False,
     )
+    # Export every mesh at real scale. Blender bakes a singular transform into
+    # child nodes if zero scale is applied before export. glTF 2.0 has no core
+    # visibility field, so set only the two parent scales in the finished JSON.
+    data = filepath.read_bytes()
+    length, kind = struct.unpack_from("<I4s", data, 12)
+    if data[:4] != b"glTF" or kind != b"JSON":
+        raise ValueError("Expected a glTF binary with a leading JSON chunk.")
+    gltf = json.loads(data[20 : 20 + length])
+    variants = {n["name"]: n for n in gltf["nodes"] if n.get("name") in INPLANE_UNITS}
+    if set(variants) != set(INPLANE_UNITS):
+        raise ValueError("The exported GLB is missing exchange cartridges.")
+    for node in variants.values():
+        node["scale"] = [0, 0, 0]
+    payload = json.dumps(gltf, ensure_ascii=False, separators=(",", ":")).encode()
+    payload += b" " * (-len(payload) % 4)
+    tail = data[20 + length :]
+    header = struct.pack("<4sIII4s", b"glTF", 2, 20 + len(payload) + len(tail), len(payload), b"JSON")
+    filepath.write_bytes(header + payload + tail)
 
 
 def main():

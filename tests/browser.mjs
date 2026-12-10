@@ -81,6 +81,14 @@ try {
   await page.getByLabel("χ 試料傾斜", { exact: true }).press("Enter");
   await expect(page.locator(".readouts > div").nth(2)).not.toContainText("23.236");
   await page.getByLabel("試料", { exact: true }).selectOption("silicon");
+  await page.getByLabel("受光ユニット1", { exact: true }).selectOption("0.5deg");
+  await receivingPreset.click();
+  await expect(stage).toHaveAccessibleName(/PSA 0\.5deg、Soller/);
+  await page.getByLabel("測定モード").selectOption("inplane");
+  await expect(page.locator(".settings")).toContainText("In-plane PSC 0.5deg (short)");
+  await expect(stage).toHaveAccessibleName(/In-plane PSA 0\.5deg/);
+  await page.getByLabel("測定モード").selectOption("symmetric");
+  await expect(page.getByLabel("受光ユニット1", { exact: true })).toHaveValue("0.5deg");
   await page.getByLabel("測定モード").selectOption("inplane");
   await expect(page.locator("#axis-omega")).toHaveValue("0.3");
   await expect(page.locator("#axis-twoTheta")).toHaveValue("0.3");
@@ -102,6 +110,8 @@ try {
     const point = Object.fromEntries(line.split(",").map((v, i) => [cols[i], v]));
     assert.equal(point.sample, "silicon");
     assert.equal(point.spectrum, "ka1");
+    assert.equal(point.incident_collimator, "In-plane PSC 0.5deg (short)");
+    assert.equal(point.receiving_unit_1, "In-plane PSA 0.5deg");
     assert.ok(Math.abs(+point.phi - Number(point.twoThetaChi) / 2) < 1e-7);
     assert.ok(Math.abs(+point.beta_deg) < 1e-9);
     if (+point.model_cps > max) {
@@ -123,6 +133,7 @@ try {
   const session = await readFile(await (await save).path(), "utf8");
   const saved = JSON.parse(session);
   assert.equal(saved.scans.at(-1).data.length, 41);
+  assert.deepEqual(saved.plan.optics, { inPlane: true, standardPsa: "0.5deg" });
   await page.getByLabel("測定モード").selectOption("height");
   await page.locator("input[type=file]").setInputFiles({
     name: "session.json",
@@ -130,6 +141,17 @@ try {
     buffer: Buffer.from(session),
   });
   await expect(page.locator(".readouts")).toContainText("34.564");
+  await expect(page.locator(".settings")).toContainText("In-plane PSA 0.5deg");
+  // A version-1 file from before optical trains were saved must still replay in-plane.
+  delete saved.plan.optics;
+  for (const scan of saved.scans) delete scan.plan.optics;
+  await page.getByLabel("測定モード").selectOption("symmetric");
+  await page.locator("input[type=file]").setInputFiles({
+    name: "older-session.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(saved)),
+  });
+  await expect(page.locator(".settings")).toContainText("In-plane PSC 0.5deg (short)");
   await page.getByLabel("測定モード").selectOption("rsm");
   await page.getByLabel("点数", { exact: true }).fill("13");
   await page.getByLabel("行数").fill("7");

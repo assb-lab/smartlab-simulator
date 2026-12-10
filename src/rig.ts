@@ -1,5 +1,6 @@
 import type { Object3D } from "three";
 import { rad, type Pose } from "./geometry.ts";
+import type { OpticalTrain } from "./scans.ts";
 
 export function bindRig(root: Object3D) {
   const node = (name: string) => {
@@ -15,6 +16,21 @@ export function bindRig(root: Object3D) {
     phi = node("SL_PHI"),
     ry = node("SL_RY"),
     rx = node("SL_RX");
+  const openSoller = node("SL_INCIDENT_SOLLER_OPEN"),
+    shortPsc = node("SL_INCIDENT_PSC_05"),
+    openPsa = node("SL_PSA_OPEN"),
+    halfDegreePsa = node("SL_PSA_05");
+  // The GLB parks spare parts at zero scale for viewers without a rig.
+  for (const spare of [shortPsc, halfDegreePsa]) spare.scale.setScalar(1);
+  function setOptics(train: OpticalTrain) {
+    openSoller.visible = train !== "inplane";
+    shortPsc.visible = train === "inplane";
+    openPsa.visible = train === "open";
+    halfDegreePsa.visible = train !== "open";
+    // Local beam axis is +X. A quarter-turn brings the top face to the operator.
+    halfDegreePsa.rotation.x = train === "inplane" ? Math.PI / 2 : 0;
+  }
+  setOptics("open");
   return {
     enclosure: node("SL_ENCLOSURE"),
     fixedBase: node("SL_GONIO_BASE"),
@@ -28,6 +44,7 @@ export function bindRig(root: Object3D) {
     chi,
     phi,
     rx,
+    setOptics,
     apply(p: Pose) {
       // Blender Z-up → glTF Y-up maps laboratory (x,y,z) to (x,z,-y).
       source.rotation.z = -p.omega * rad;
