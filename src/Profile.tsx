@@ -1,5 +1,5 @@
 import { phaseName, sampleName } from "./stack.ts";
-import { createEffect, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from "solid-js";
 import { axes } from "./geometry.ts";
 import {
   formatStructureFactor,
@@ -574,7 +574,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
     observer = new ResizeObserver(updateSize);
     observer.observe(canvas);
     updateSize();
-    draw();
+    untrack(draw);
   });
   onCleanup(() => {
     observer?.disconnect();
@@ -586,7 +586,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
   );
   createEffect(
     () => [basePlot(), props.selected, hoverMarkKey(), Boolean(drag())],
-    () => draw(),
+    () => untrack(draw),
   );
   return (
     <section class="card profile">
@@ -625,8 +625,12 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
               return;
             }
             if (event.pointerType === "touch") return;
-            const rect = canvas.getBoundingClientRect();
-            pendingHover = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+            if (event.target === canvas) {
+              pendingHover = { x: event.offsetX, y: event.offsetY };
+            } else {
+              const rect = canvas.getBoundingClientRect();
+              pendingHover = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+            }
             if (!hoverFrame) {
               hoverFrame = requestAnimationFrame(() => {
                 hoverFrame = 0;
@@ -657,13 +661,12 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
             style={(() => {
               const h = hover();
               if (!h) return undefined;
+              const flipX = h.px > h.w * 0.58,
+                flipY = h.py >= 68;
+              const tx = flipX ? h.px - 12 : h.px + 12,
+                ty = flipY ? h.py - 12 : h.py + 12;
               return {
-                ...(h.px > h.w * 0.58
-                  ? { right: h.w - h.px + 12 + "px" }
-                  : { left: h.px + 12 + "px" }),
-                ...(h.py < 68
-                  ? { top: h.py + 12 + "px" }
-                  : { bottom: h.h - h.py + 12 + "px" }),
+                transform: `translate3d(${tx}px, ${ty}px, 0) translate(${flipX ? "-100%" : "0"}, ${flipY ? "-100%" : "0"})`,
               };
             })()}
           >

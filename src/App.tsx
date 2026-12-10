@@ -152,30 +152,35 @@ export function App() {
     window.clearTimeout(errorTimer);
   });
   const g = createMemo(() => geometry(pose(), K_ALPHA1, mount()));
-  const liveRate = createMemo(() => intensity(pose(), sample(), spectrum(), plan().slit, mount()));
+  const liveRate = () => intensity(pose(), sample(), spectrum(), plan().slit, mount());
   const workflowSubstrate = createMemo(() => substrateTarget(sample()));
   const workflowFilm = createMemo(() => filmTarget(sample()));
   const workflowSelectedFilmAngle = createMemo(() => {
+    if (panel() !== "workflow") return undefined;
     const sc = current(),
       idx = selected();
     if (sc.plan.mode === "symmetric" && idx >= 0 && sc.data[idx]) return sc.data[idx].x;
     return undefined;
   });
   const detectedHalfCut = createMemo(() => {
+    if (panel() !== "workflow") return undefined;
     const sc = current();
     return sc.plan.axis === "z" ? halfCutZ(sc.data) : undefined;
   });
   const detectedDirectOmega = createMemo(() => {
+    if (panel() !== "workflow") return undefined;
     const sc = current();
     return sc.plan.axis === "omega" && Math.abs(sc.plan.base.twoTheta) < 0.5
       ? peakCenter(sc.data)
       : undefined;
   });
   const detectedSubstrateOmega = createMemo(() => {
+    if (panel() !== "workflow") return undefined;
     const sc = current();
     return sc.plan.axis === "omega" && sc.plan.base.twoTheta >= 5 ? peakCenter(sc.data) : undefined;
   });
   const detectedSubstrateRx = createMemo(() => {
+    if (panel() !== "workflow") return undefined;
     const sc = current();
     return sc.plan.axis === "rx" ? peakCenter(sc.data) : undefined;
   });

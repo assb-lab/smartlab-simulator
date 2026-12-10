@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from "solid-js";
 import { phaseName, type Sample } from "./stack.ts";
 import { type Reflection } from "./crystal.ts";
 import {
@@ -371,7 +371,8 @@ export function ReciprocalProjection(props: {
     if (!canvas) return;
     const v = viewport(),
       base = background().canvas,
-      rot = rotation();
+      rot = rotation(),
+      plane = props.plane;
     if (canvas.width !== base.width) canvas.width = base.width;
     if (canvas.height !== base.height) canvas.height = base.height;
     const ctx = canvas.getContext("2d")!;
@@ -379,7 +380,7 @@ export function ReciprocalProjection(props: {
     ctx.drawImage(base, 0, 0);
     ctx.scale(canvas.width / v.w, canvas.height / v.h);
     const framePixel = (q: Vec) => {
-      const [x, y] = projectQ(q, props.plane);
+      const [x, y] = projectQ(q, plane);
       return [v.X(x), v.Y(y)] as const;
     };
     const pixel = (q: Vec) => framePixel(rot ? applyRotation(rot, q) : q);
@@ -390,7 +391,7 @@ export function ReciprocalProjection(props: {
     if (rot) {
       // Draw subtle rotating specimen reference axes (surface in-plane and normal) in Live mode.
       const guides: Vec[] =
-        props.plane === "xy"
+        plane === "xy"
           ? [
               [-props.limit, 0, 0],
               [props.limit, 0, 0],
@@ -415,7 +416,6 @@ export function ReciprocalProjection(props: {
       ctx.stroke();
       ctx.restore();
       const pad = 6 / v.s;
-      const plane = props.plane;
       const checkZ = plane === "xy" || (plane === "radial" && Boolean(props.inPlaneOptics));
       const m0 = rot[0],
         m1 = rot[1],
@@ -521,7 +521,7 @@ export function ReciprocalProjection(props: {
     }
     if (props.selected) {
       const selectedQ = rot ? applyRotation(rot, props.selected.q) : props.selected.q;
-      if (!rot || isOnOpticalPlane(selectedQ, props.plane, Boolean(props.inPlaneOptics))) {
+      if (!rot || isOnOpticalPlane(selectedQ, plane, Boolean(props.inPlaneOptics))) {
         const p = framePixel(selectedQ);
         ctx.strokeStyle = "#173c56";
         ctx.lineWidth = 1.6;
@@ -544,7 +544,7 @@ export function ReciprocalProjection(props: {
       const t = props.triangle,
         o = framePixel([0, 0, 0]),
         tip = framePixel(t.q);
-      if (props.plane !== "radial") {
+      if (plane !== "radial") {
         const f = framePixel(t.outgoing);
         drawArrow(ctx, framePixel(t.centre), o, vectorColors.incident, "kᵢ", -1);
         drawArrow(ctx, o, f, vectorColors.outgoing, "kf", 1);
@@ -578,7 +578,7 @@ export function ReciprocalProjection(props: {
       if (rect.width > 62 && rect.height > 55) setSize([rect.width, rect.height]);
     });
     observer.observe(canvas);
-    draw();
+    untrack(draw);
   });
   onCleanup(() => {
     observer?.disconnect();
@@ -600,9 +600,10 @@ export function ReciprocalProjection(props: {
       hoveredReflection(),
       props.selected,
     ],
-    () => draw(),
+    () => untrack(draw),
   );
   function pointerPosition(e: PointerEvent): [number, number] {
+    if (e.target === canvas) return [e.offsetX, e.offsetY];
     const rect = canvas.getBoundingClientRect();
     return [e.clientX - rect.left, e.clientY - rect.top];
   }
@@ -700,9 +701,12 @@ export function ReciprocalProjection(props: {
   }
   function tipStyle(px: number, py: number) {
     const v = viewport();
+    const flipX = px > v.w * 0.62,
+      flipY = py >= 74;
+    const tx = flipX ? px - 12 : px + 12,
+      ty = flipY ? py - 12 : py + 12;
     return {
-      ...(px > v.w * 0.62 ? { right: v.w - px + 12 + "px" } : { left: px + 12 + "px" }),
-      ...(py < 74 ? { top: py + 12 + "px" } : { bottom: v.h - py + 12 + "px" }),
+      transform: `translate3d(${tx}px, ${ty}px, 0) translate(${flipX ? "-100%" : "0"}, ${flipY ? "-100%" : "0"})`,
     };
   }
   function finish(e: PointerEvent) {

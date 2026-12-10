@@ -1,14 +1,13 @@
 import { phaseName, samplePhases } from "./stack.ts";
 import { bindRig } from "./rig.ts";
 import modelUrl from "../models/smartlab.glb.gz?url";
-import { createEffect, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from "solid-js";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import {
   alignedMount,
-  applyRotation,
   axes,
   geometry,
   K_ALPHA1,
@@ -30,7 +29,6 @@ import {
   axisTrace,
   coplanarBlind,
   formatStructureFactor,
-  isOnOpticalPlane,
   isSampleHorizontal,
   LIVE_SLICE_TOLERANCE,
   measuredTrace,
@@ -104,7 +102,7 @@ export function Instrument(props: {
   >();
   const hasStageHover = createMemo(() => props.view === "reciprocal" && Boolean(stageHover()));
   const [projection, setProjection] = createSignal<Projection>(
-    props.train === "inPlane" ? "xy" : "xz",
+    untrack(() => props.train) === "inPlane" ? "xy" : "xz",
   );
   createEffect(
     () => props.train,
@@ -262,20 +260,22 @@ export function Instrument(props: {
       // The compact workspace keeps this scene mounted while another panel is visible.
       if (!host.clientWidth || !host.clientHeight) return;
       renderer.render(scene, camera);
-      for (const c of callouts) {
-        const v = c.anchor.localToWorld(c.local.clone()).project(camera);
-        c.element.hidden =
-          (!labels() && c.view !== "reciprocal") ||
-          props.view !== c.view ||
-          (c.detail !== undefined && stageFocus() !== c.detail) ||
-          Math.abs(v.x) > 0.95 ||
-          Math.abs(v.y) > 0.82 ||
-          Math.abs(v.z) > 1;
-        if (!c.element.hidden) {
-          c.element.style.left = (v.x + 1) * 50 + "%";
-          c.element.style.top = (1 - v.y) * 50 + "%";
+      untrack(() => {
+        for (const c of callouts) {
+          const v = c.anchor.localToWorld(c.local.clone()).project(camera);
+          c.element.hidden =
+            (!labels() && c.view !== "reciprocal") ||
+            props.view !== c.view ||
+            (c.detail !== undefined && stageFocus() !== c.detail) ||
+            Math.abs(v.x) > 0.95 ||
+            Math.abs(v.y) > 0.82 ||
+            Math.abs(v.z) > 1;
+          if (!c.element.hidden) {
+            c.element.style.left = (v.x + 1) * 50 + "%";
+            c.element.style.top = (1 - v.y) * 50 + "%";
+          }
         }
-      }
+      });
     };
     // OrbitControls, pose changes and layout can all request the same frame.
     const render = () => {
@@ -379,13 +379,9 @@ export function Instrument(props: {
       const bounds = renderer.domElement.getBoundingClientRect();
       let nearest: { r: Reflection; q: Vec } | undefined,
         min = 11;
-      const inLab = liveMap(),
-        plane = projection(),
-        inPlane = props.plan.optics.inPlane;
-      const rot = inLab ? sampleRotationMatrix(props.pose, mount()) : undefined;
+      const rot = liveMap() ? sampleRotationMatrix(props.pose, mount()) : undefined;
       const list = points();
       if (rot) {
-        const checkZ = plane === "xy" || (plane === "radial" && inPlane);
         const m0 = rot[0],
           m1 = rot[1],
           m2 = rot[2];
@@ -401,11 +397,9 @@ export function Instrument(props: {
         for (let i = 0; i < list.length; i++) {
           const point = list[i];
           const [rx, ry, rz] = point.q;
-          const off = checkZ ? m02 * rx + m12 * ry + m22 * rz : m01 * rx + m11 * ry + m21 * rz;
-          if (Math.abs(off) > LIVE_SLICE_TOLERANCE) continue;
           const lx = m00 * rx + m10 * ry + m20 * rz;
-          const ly = checkZ ? m01 * rx + m11 * ry + m21 * rz : off;
-          const lz = checkZ ? off : m02 * rx + m12 * ry + m22 * rz;
+          const ly = m01 * rx + m11 * ry + m21 * rz;
+          const lz = m02 * rx + m12 * ry + m22 * rz;
           scratchVec.set(lx, lz, -ly).project(camera);
           if (Math.abs(scratchVec.z) > 1) continue;
           const x = bounds.left + ((1 + scratchVec.x) * bounds.width) / 2;
@@ -504,7 +498,6 @@ export function Instrument(props: {
     const previousArmMatrix = new THREE.Matrix4();
     let previousView: View | undefined,
       previousPoints: Reflection[] | undefined,
-      previousLive = false,
       latticeCapacity = 0,
       latticePositions = new Float32Array(0),
       latticeColors = new Float32Array(0),
@@ -647,40 +640,8 @@ export function Instrument(props: {
         }
         sampleGroup.matrixWorldNeedsUpdate = true;
         const list = points();
-        if (rot) {
-          // Reuse GPU buffers in Live mode and write only reflections on the active optical plane.
-          ensureLatticeBuffers(list.length);
-          const plane = projection(),
-            inPlane = props.plan.optics.inPlane;
-          const checkZ = plane === "xy" || (plane === "radial" && inPlane);
-          const m0 = rot[0],
-            m1 = rot[1],
-            m2 = rot[2];
-          let n = 0;
-          for (let i = 0; i < list.length; i++) {
-            const r = list[i];
-            const [qx, qy, qz] = r.q;
-            const off = checkZ
-              ? m0[2] * qx + m1[2] * qy + m2[2] * qz
-              : m0[1] * qx + m1[1] * qy + m2[1] * qz;
-            if (Math.abs(off) > LIVE_SLICE_TOLERANCE) continue;
-            const o = n * 3;
-            latticePositions[o] = qx;
-            latticePositions[o + 1] = qz;
-            latticePositions[o + 2] = -qy;
-            const rgb = rgbForPhase(props.sample, r.phase);
-            latticeColors[o] = rgb[0];
-            latticeColors[o + 1] = rgb[1];
-            latticeColors[o + 2] = rgb[2];
-            n++;
-          }
-          lattice.geometry.setDrawRange(0, n);
-          (lattice.geometry.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
-          (lattice.geometry.getAttribute("color") as THREE.BufferAttribute).needsUpdate = true;
-          previousLive = true;
-        } else if (list !== previousPoints || previousLive) {
+        if (list !== previousPoints) {
           previousPoints = list;
-          previousLive = false;
           ensureLatticeBuffers(list.length);
           for (let i = 0; i < list.length; i++) {
             const r = list[i];
@@ -708,12 +669,8 @@ export function Instrument(props: {
           lines[i].geometry = new THREE.BufferGeometry().setFromPoints(vertices);
         });
         const sel = selection();
-        const selVisible =
-          !!sel &&
-          (!rot ||
-            isOnOpticalPlane(applyRotation(rot, sel.q), projection(), props.plan.optics.inPlane));
-        marker.visible = selVisible;
-        if (selVisible && sel) marker.position.copy(toThree(sel.q));
+        marker.visible = !!sel;
+        if (sel) marker.position.copy(toThree(sel.q));
         const t = triangle();
         for (const [i, v] of [t.incident, t.outgoing, t.q].entries()) {
           const arrow = triangleArrows[i],
@@ -747,7 +704,7 @@ export function Instrument(props: {
     const observer = new ResizeObserver(resize);
     observer.observe(host);
     resize();
-    refresh();
+    untrack(refresh);
     async function loadModel() {
       const response = await fetch(modelUrl);
       if (!response.ok) throw Error("装置モデルを読み込めません。");
@@ -805,7 +762,7 @@ export function Instrument(props: {
       instrument = gltf.scene;
       scene.add(instrument);
       previousView = undefined;
-      refresh();
+      untrack(refresh);
       setMessage("");
     }
     void loadModel().catch((e) => {
@@ -849,8 +806,6 @@ export function Instrument(props: {
           selection(),
           ewald(),
           liveMap(),
-          projection(),
-          props.plan.optics.inPlane,
           showTriangle(),
           labels(),
         ];
@@ -866,7 +821,7 @@ export function Instrument(props: {
         opticFocus(),
       ];
     },
-    () => refresh(),
+    () => untrack(refresh),
   );
   return (
     <>
@@ -987,13 +942,12 @@ export function Instrument(props: {
               style={(() => {
                 const h = stageHover();
                 if (!h) return undefined;
+                const flipX = h.px > h.w * 0.62,
+                  flipY = h.py >= 74;
+                const tx = flipX ? h.px - 12 : h.px + 12,
+                  ty = flipY ? h.py - 12 : h.py + 12;
                 return {
-                  ...(h.px > h.w * 0.62
-                    ? { right: h.w - h.px + 12 + "px" }
-                    : { left: h.px + 12 + "px" }),
-                  ...(h.py < 74
-                    ? { top: h.py + 12 + "px" }
-                    : { bottom: h.h - h.py + 12 + "px" }),
+                  transform: `translate3d(${tx}px, ${ty}px, 0) translate(${flipX ? "-100%" : "0"}, ${flipY ? "-100%" : "0"})`,
                 };
               })()}
             >
