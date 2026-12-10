@@ -801,6 +801,8 @@ export function App() {
               55–57）、検出器アダプターと検出窓（pp. 70, 79–80）
             </li>
             <li>SmartLab Studio II インプレーン測定 操作手順（2020年2月）pp. 2–3, 8, 15–16</li>
+            <li>SmartLab XE 薄膜モデル「装置構成」p. 3、⑦–⑨の受光側配置</li>
+            <li>SmartLab + HyPix-3000/3000HE System, pp. 9–12、受光側の接続箱と配線</li>
             <li>リガクジャーナル 40(1)「薄膜X線測定法 第4回 In-plane測定」図9・11</li>
           </ul>
         </article>

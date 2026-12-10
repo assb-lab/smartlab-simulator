@@ -553,48 +553,62 @@ def make_inplane():
     )
 
 
-def aperture(name, x0, x1, outer, clear, group, finish, bevel=0.0006):
-    """Rectangular extrusion with four walls and a continuous X-directed bore."""
+def beam_housing(name, x0, x1, outer, clear, group, finish, bevel, smooth_bore=False):
+    """Extrude paired outer and inner YZ perimeters around a clear X-directed bore."""
+    n = len(outer)
+    profile = outer + clear
+    points = [(x, y, z) for x in (x0, x1) for y, z in profile]
+    faces = []
+    for i in range(n):
+        j = (i + 1) % n
+        faces.extend(
+            [
+                (i, i + n, j + n, j),
+                (i + 2 * n, j + 2 * n, j + 3 * n, i + 3 * n),
+                (i, j, j + 2 * n, i + 2 * n),
+                (i + n, i + 3 * n, j + 3 * n, j + n),
+            ]
+        )
+    return piece(name, points, faces, group, finish, bevel, range(3, 4 * n, 4) if smooth_bore else ())
 
+
+def aperture(name, x0, x1, outer, clear, group, finish, bevel=0.0006):
     def rim(bounds):
         a, b, c, d = bounds
         return [(a, c), (b, c), (b, d), (a, d)]
 
-    profile = rim(outer) + rim(clear)
-    points = [(x, y, z) for x in (x0, x1) for y, z in profile]
-    faces = []
-    for i in range(4):
-        j = (i + 1) % 4
-        faces.extend(
-            [
-                (i, i + 4, j + 4, j),
-                (i + 8, j + 8, j + 12, i + 12),
-                (i, j, j + 8, i + 8),
-                (i + 4, i + 12, j + 12, j + 4),
-            ]
-        )
-    return piece(name, points, faces, group, finish, bevel)
+    return beam_housing(name, x0, x1, rim(outer), rim(clear), group, finish, bevel)
 
 
-def side_print(name, caption, xyz, size, group, finish):
+def side_print(name, caption, xyz, size, group, finish, mesh_letters=False):
     font = bpy.data.curves.new(name, "FONT")
     font.body = caption
     font.size = size
     font.align_x, font.align_y = "CENTER", "CENTER"
     font.resolution_u = 3
+    font.materials.append(PAINT[finish])
     obj = bpy.data.objects.new(name, font)
     NEW_PARTS.objects.link(obj)
+    if mesh_letters:
+        font.space_line = 0.82
+        font.extrude = 0.000025
+        graph = bpy.context.evaluated_depsgraph_get()
+        mesh = bpy.data.meshes.new_from_object(obj.evaluated_get(graph), depsgraph=graph)
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.curves.remove(font)
+        obj = bpy.data.objects.new(name, mesh)
+        NEW_PARTS.objects.link(obj)
+        obj["Inscription"] = " ".join(caption.split())
     obj.parent = RIG[group]
     obj.location = xyz
     obj.rotation_euler.x = math.pi / 2
-    font.materials.append(PAINT[finish])
 
 
-def signal_harness(name, points, group):
+def signal_harness(name, points, group, finish="wire", radius=0.003):
     cable = bpy.data.curves.new(name, "CURVE")
     cable.dimensions = "3D"
     cable.resolution_u = 9
-    cable.bevel_depth = 0.003
+    cable.bevel_depth = radius
     cable.bevel_resolution = 2
     path = cable.splines.new("BEZIER")
     path.bezier_points.add(len(points) - 1)
@@ -604,18 +618,18 @@ def signal_harness(name, points, group):
     obj = bpy.data.objects.new(name, cable)
     NEW_PARTS.objects.link(obj)
     obj.parent = RIG[group]
-    cable.materials.append(PAINT["wire"])
+    cable.materials.append(PAINT[finish])
 
 
-def optical_rail(name, start, end, group):
+def optical_rail(name, start, end, group, height=-0.051):
     length = end - start
     center = (start + end) / 2
-    block(name + " | track", (center, 0, -0.051), (length, 0.093, 0.009), group, "silver", 0.001)
+    block(name + " | track", (center, 0, height), (length, 0.093, 0.009), group, "silver", 0.001)
     for y in (-0.031, 0.031):
         # Raised shoulders accept the matching feet of the removable modules.
         block(
             name + " | guide lip",
-            (center, y, -0.0445),
+            (center, y, height + 0.0065),
             (length - 0.005, 0.006, 0.006),
             group,
             "steel",
@@ -624,7 +638,7 @@ def optical_rail(name, start, end, group):
     for i in range(4):
         x = start + 0.011 + i * (length - 0.022) / 3
         for y in (-0.041, 0.041):
-            screw(name + " | rail fixing", (x, y, -0.0465), group, radius=0.0018)
+            screw(name + " | rail fixing", (x, y, height + 0.0045), group, radius=0.0018)
 
 
 def optical_connector_box(name, group, x, z, upper_sockets):
@@ -837,16 +851,412 @@ def make_incident_optics():
     bpy.data.objects.remove(cutter, do_unlink=True)
 
 
+def red_alignment_cross(name, x, y, z, radius, group, angle=0):
+    # Both photographed housings carry a small red cross next to the type.
+    narrow = radius * 0.40
+    outline = [
+        (-narrow, radius),
+        (narrow, radius),
+        (narrow, narrow),
+        (radius, narrow),
+        (radius, -narrow),
+        (narrow, -narrow),
+        (narrow, -radius),
+        (-narrow, -radius),
+        (-narrow, -narrow),
+        (-radius, -narrow),
+        (-radius, narrow),
+        (-narrow, narrow),
+    ]
+    c, s = math.cos(angle), math.sin(angle)
+    profile = [(z + u * s + v * c, x + u * c - v * s) for u, v in outline]
+    prism(name, profile, y - 0.00005, y + 0.00004, "ZX", group, "ink")
+
+
+def receiver_psa(group):
+    # The open PSA in the accessory photograph is a square billet with a bored
+    # cylinder. The corners are included exactly, independent of circle resolution.
+    corners = [(-0.026, -0.021), (0.026, -0.021), (0.026, 0.021), (-0.026, 0.021)]
+    outer, bore = [], []
+    for i, (y0, z0) in enumerate(corners):
+        y1, z1 = corners[(i + 1) % 4]
+        for j in range(16):
+            y, z = y0 + (y1 - y0) * j / 16, z0 + (z1 - z0) * j / 16
+            outer.append((y, z))
+            scale = 0.0142 / math.hypot(y, z)
+            bore.append((scale * y, scale * z))
+    beam_housing(
+        "PSA | square housing and circular bore",
+        -0.0215,
+        0.0215,
+        outer,
+        bore,
+        group,
+        "silver",
+        0.00045,
+        smooth_bore=True,
+    )
+    for sign in (-1, 1):
+        lathe(
+            "PSA | turned mouth",
+            (sign * 0.0215, 0, 0),
+            [
+                (0.0142, -0.0007),
+                (0.0149, -0.0007),
+                (0.0149, 0.00010),
+                (0.01465, 0.00010),
+                (0.0142, -0.00035),
+            ],
+            (sign, 0, 0),
+            group,
+            "steel",
+        )
+    prism(
+        "PSA | projecting registration ledge",
+        [(-0.033, -0.023), (0.023, -0.023), (0.024, -0.0205), (-0.026, -0.0205)],
+        -0.0202,
+        0.0202,
+        "YZ",
+        group,
+        "silver",
+        0.0003,
+    )
+    drum("PSA | registration dimple", (0, -0.030, -0.02183), 0.00085, 0.00012, group, "gun", segments=20)
+    side_print(
+        "PSA | PSA open",
+        "PSA open",
+        (0.0025, -0.02607, -0.0037),
+        0.0065,
+        group,
+        "ink",
+        mesh_letters=True,
+    )
+    red_alignment_cross("PSA | red alignment cross", -0.0128, -0.02607, -0.0037, 0.0018, group)
+
+
+def receiver_soller(group):
+    outer, opening = (-0.0235, 0.0255, -0.020, 0.019), (-0.0086, 0.0086, -0.0125, 0.0125)
+    aperture("Soller | machined body", -0.0203, 0.0203, outer, opening, group, "alloy")
+    for x0, x1 in ((-0.0215, -0.0203), (0.0203, 0.0215)):
+        aperture("Soller | rectangular end plate", x0, x1, outer, opening, group, "silver", 0.00025)
+    # At theta_d=0 the scan direction is vertical. Lamellae run along lab XZ
+    # and limit axial divergence in Y. An even number leaves the central channel open.
+    for i in range(10):
+        block(
+            "Soller | axial collimator foil",
+            (0, (i - 4.5) * 0.00170, 0),
+            (0.039, 0.00016, 0.0253),
+            group,
+            "steel",
+            0,
+        )
+    for x in (-0.0195, 0.0195):
+        block(
+            "Soller | lid edge runner",
+            (x, 0, 0.01995),
+            (0.0036, 0.0506, 0.0021),
+            group,
+            "silver",
+            0.00025,
+        )
+    # The photograph shows a recessed cover between two runners with a relieved rear edge.
+    top = [(-0.0173, -0.0246), (0.0173, -0.0246), (0.0173, 0.0252), (-0.0035, 0.0252)]
+    for i in range(13):
+        a = i * math.pi / 12
+        top.append((-0.007 + 0.0035 * math.cos(a), 0.0234 - 0.0035 * math.sin(a)))
+    top += [(-0.0105, 0.0252), (-0.0173, 0.0252)]
+    prism("Soller | removable top panel", top, 0.0187, 0.02095, "XY", group, "silver", 0.0002)
+
+    # Cut the four counterbores through the operator-facing end cover. Its
+    # arched notch at the bottom exposes the pilot hole in the locating ledge.
+    edge = [(-0.0214, 0.021), (0.0214, 0.021), (0.0214, -0.0215), (0.0065, -0.0215)]
+    for i in range(15):
+        a = i * math.pi / 14
+        edge.append((0.0060 * math.cos(a), -0.0215 + 0.0047 * math.sin(a)))
+    edge.append((-0.0214, -0.0215))
+    cover = prism(
+        "Soller | front plate with four counterbores",
+        [(z, x) for x, z in edge],
+        -0.0260,
+        -0.02335,
+        "ZX",
+        group,
+        "silver",
+        0.00025,
+    )
+    for x, z in ((-0.0127, 0.0154), (0.0127, 0.0154), (-0.0110, -0.0160), (0.0110, -0.0160)):
+        cutter = drum(
+            "Temporary Soller counterbore",
+            (x, -0.025, z),
+            0.00330,
+            0.008,
+            group,
+            "gun",
+            (0, 1, 0),
+            segments=32,
+        )
+        bpy.context.view_layer.update()
+        op = cover.modifiers.new("Recessed fastener bore", "BOOLEAN")
+        op.operation, op.solver, op.object = "DIFFERENCE", "EXACT", cutter
+        bpy.context.view_layer.objects.active = cover
+        bpy.ops.object.modifier_move_to_index(modifier=op.name, index=0)
+        bpy.ops.object.modifier_apply(modifier=op.name)
+        bpy.data.objects.remove(cutter, do_unlink=True)
+        lathe(
+            "Soller | counterbore chamfer",
+            (x, -0.026, z),
+            [(0.0022, -0.0018), (0.00331, -0.0018), (0.00331, -0.00001), (0.0022, -0.0011)],
+            (0, -1, 0),
+            group,
+            "silver",
+            32,
+        )
+        screw("Soller | recessed fastener", (x, -0.0243, z), group, (0, -1, 0), 0.00205)
+    block(
+        "Soller | lower locating ledge",
+        (0, -0.0241, -0.02145),
+        (0.032, 0.0060, 0.0013),
+        group,
+        "silver",
+        0.0002,
+    )
+    drum("Soller | pilot hole", (0, -0.0248, -0.02077), 0.00075, 0.00008, group, "gun", segments=16)
+    red_alignment_cross("Soller | red alignment cross", 0, -0.02607, 0.0089, 0.0020, group, math.pi / 4)
+    side_print(
+        "Soller | Soller slit 2.5 deg",
+        "Soller\nslit\n2.5 deg",
+        (0, -0.02607, -0.0028),
+        0.0068,
+        group,
+        "ink",
+        mesh_letters=True,
+    )
+
+
+def receiving_adapter(name, x, group):
+    # The two wired adapters stay on the theta_d rail when the upper cartridges
+    # are removed. Each has its own stepped leg, front socket and rail clamp.
+    block(
+        name + " | cassette saddle",
+        (x, -0.001, -0.0264),
+        (0.044, 0.063, 0.0095),
+        group,
+        "silver",
+        0.0009,
+    )
+    side = [
+        (-0.011, -0.031),
+        (0.014, -0.031),
+        (0.014, -0.048),
+        (0.008, -0.061),
+        (0.008, -0.078),
+        (-0.010, -0.078),
+        (-0.010, -0.065),
+        (-0.011, -0.057),
+    ]
+    prism(
+        name + " | stepped adapter leg",
+        [(z, x + u) for u, z in side],
+        -0.019,
+        0.020,
+        "ZX",
+        group,
+        "alloy",
+        0.0011,
+    )
+    block(name + " | rail shoe", (x, 0, -0.082), (0.034, 0.071, 0.010), group, "silver", 0.0008)
+    for u in (-0.0105, 0.0105):
+        screw(name + " | shoe fixing", (x + u, -0.029, -0.07645), group, radius=0.0018)
+    screw(name + " | cassette seat screw", (x, -0.03295, -0.0268), group, (0, -1, 0), 0.0017)
+
+
+def receiving_plug(name, group, position):
+    """A mated collar, black grip and strain relief pointing towards the operator."""
+    out = (0, -1, 0)
+    lathe(
+        name + " | coupling collar",
+        position,
+        [(0.0030, 0.0018), (0.0056, 0.0018), (0.0056, 0.0047), (0.0050, 0.0054), (0.0030, 0.0054)],
+        out,
+        group,
+        "steel",
+        32,
+    )
+    lathe(
+        name + " | moulded plug and strain relief",
+        position,
+        [
+            (0.0027, 0.0046),
+            (0.0052, 0.0046),
+            (0.0052, 0.0115),
+            (0.0045, 0.0128),
+            (0.0033, 0.015),
+            (0.0032, 0.0187),
+            (0.0027, 0.0187),
+        ],
+        out,
+        group,
+        "seal",
+        32,
+    )
+    for depth in (0.006, 0.008, 0.010):
+        drum(
+            name + " | grip rib",
+            Vector(position) + Vector(out) * depth,
+            0.00544,
+            0.00065,
+            group,
+            "seal",
+            out,
+            segments=32,
+        )
+
+
+def receiving_wiring(group):
+    panel = "SL_RECEIVING_PANEL"
+    origin = Vector((0.286, -0.050, -0.120))
+    axis(panel, group, origin)
+    # HyPix-3000 installation manual, p. 10: one common four-position plate
+    # and one separately mounted detector connector on the blue theta_d box.
+    block(
+        "Receiving panel | fascia", (0.042, 0.014, 0.001), (0.196, 0.026, 0.035), panel, "indigo", 0.0015
+    )
+    block(
+        "Receiving panel | four-gang plate",
+        (0, 0.0012, 0),
+        (0.098, 0.0026, 0.028),
+        panel,
+        "silver",
+        0.001,
+    )
+    block(
+        "Receiving panel | separate detector plate",
+        (0.115, 0.0012, 0),
+        (0.029, 0.0026, 0.028),
+        panel,
+        "silver",
+        0.001,
+    )
+    for x in (-0.046, 0.046, 0.103, 0.127):
+        for z in (-0.0105, 0.0105):
+            screw("Receiving panel | plate fixing", (x, 0.0002, z), panel, (0, -1, 0), 0.0012)
+    # Each device-side position is on its own case or adapter foot. The open
+    # ATT entry has just the socket, with its insert visible at the back.
+    connections = [
+        ("RS1", 0.250, (0.102, -0.0435, -0.069), -0.148, -0.115),
+        ("ROD", 0.274, (0.145, -0.019, -0.064), -0.161, -0.099),
+        ("RPS", 0.298, (0.192, -0.019, -0.064), -0.173, -0.083),
+        ("ATT", 0.322, None, None, None),
+        ("DETECTOR", 0.401, (0.425, -0.0485, -0.028), -0.154, -0.093),
+    ]
+    for key, x, destination, low, front in connections:
+        station = Vector((x, origin.y, origin.z))
+        port = "SL_PORT_" + key
+        axis(port, panel, station - origin)
+        side_print(key + " | engraved terminal name", key, (0, -0.00025, 0.0104), 0.0032, port, "gun")
+        out = (0, -1, 0)
+        drum(
+            key + " | hex socket mounting nut",
+            (0, -0.0006, 0),
+            0.0076,
+            0.0018,
+            port,
+            "steel",
+            out,
+            hole=0.0056,
+            segments=6,
+        )
+        lathe(
+            key + " | circular socket rim",
+            (0, 0, 0),
+            [
+                (0.0048, 0),
+                (0.0062, 0),
+                (0.0062, 0.0025),
+                (0.0057, 0.0034),
+                (0.0050, 0.0034),
+                (0.0048, 0.0028),
+            ],
+            out,
+            port,
+            "steel",
+            40,
+        )
+        if destination is None:
+            drum(
+                "ATT | recessed socket insert",
+                (0, -0.0005, 0),
+                0.00495,
+                0.0007,
+                port,
+                "seal",
+                out,
+                segments=40,
+            )
+            for i in range(5):
+                a = math.tau * i / 5
+                drum(
+                    "ATT | contact well",
+                    (0.00245 * math.cos(a), -0.00097, 0.00245 * math.sin(a)),
+                    0.00062,
+                    0.00024,
+                    port,
+                    "brass",
+                    out,
+                    hole=0.00041,
+                    segments=16,
+                )
+            continue
+        cable, device = "SL_CABLE_" + key, "SL_DEVICE_" + key
+        axis(cable, port)
+        delta = Vector(destination) - station
+        axis(device, cable, delta)
+        drum(
+            key + " | device-side inlet",
+            (0, 0.0002, 0),
+            0.0059,
+            0.0046,
+            device,
+            "steel",
+            out,
+            segments=6,
+        )
+        receiving_plug(key + " panel plug", cable, (0, 0, 0))
+        receiving_plug(key + " device plug", cable, delta)
+        sx, sy, sz = destination
+        # Each lead leaves both connectors axially. The separate sag and a
+        # slight outward loop at the detector let all four connections be traced.
+        midpoint = (sx + x) / 2
+        if key == "DETECTOR":
+            midpoint += 0.026
+        points = [
+            (sx, sy - 0.0185, sz),
+            (sx, sy - 0.026, sz - 0.0007),
+            (sx + 0.16 * (midpoint - sx), 0.75*front + 0.25*(sy-0.026), (sz + low) / 2),
+            (midpoint, front, low),
+            (x + 0.18 * (midpoint - x), front+0.004, low + 0.009),
+            (x, -0.0765, origin.z - 0.002),
+            (x, -0.0685, origin.z),
+        ]
+        signal_harness(
+            key + " | continuous flexible lead",
+            [Vector(p) - station for p in points],
+            cable,
+            "detector_wire" if key == "DETECTOR" else "wire",
+            0.0028,
+        )
+
+
 def make_receiving_optics():
     group = "SL_RECEIVING_OPTICS"
     axis(group, "SL_TWO_THETA_CHI")
-    optical_rail("Receiver | exchange rail", 0.096, 0.291, group)
+    optical_rail("Receiver | exchange rail", 0.083, 0.305, group, height=-0.094)
     # Fixed slit-box nose seen from the sample. Its pale front plate and metallic
     # aperture stand above the continuous lower indigo enclosure.
     block(
         "Receiving slit | fixed lower housing",
-        (0.143, 0, -0.030),
-        (0.089, 0.091, 0.034),
+        (0.101, 0, -0.0515),
+        (0.044, 0.087, 0.069),
         group,
         "indigo",
         0.0025,
@@ -855,7 +1265,7 @@ def make_receiving_optics():
         "Receiving slit | front wall",
         0.100,
         0.118,
-        (-0.047, 0.046, -0.015, 0.034),
+        (-0.047, 0.046, -0.019, 0.024),
         (-0.014, 0.014, -0.009, 0.009),
         group,
         "warm",
@@ -889,60 +1299,28 @@ def make_receiving_optics():
         "warm",
         0.001,
     )
-    aperture(
-        "Receiving slit | upper housing",
-        0.1185,
-        0.155,
-        (-0.036, 0.036, -0.014, 0.023),
-        (-0.014, 0.014, -0.007, 0.007),
+    block(
+        "Receiving slit | position indicator",
+        (0.109, -0.0471, 0.004),
+        (0.0030, 0.00035, 0.018),
+        group,
+        "gun",
+        0.00015,
+    )
+    block(
+        "Receiving slit | indicator pointer",
+        (0.109, -0.04735, 0.005),
+        (0.0025, 0.00016, 0.0012),
         group,
         "silver",
+        0,
     )
-
-    block("ROD | adapter foot", (0.180, 0, -0.038), (0.036, 0.079, 0.013), group, "alloy", 0.0015)
-    for y in (-0.030, 0.030):
-        block(
-            "ROD | adapter upright", (0.181, y, -0.017), (0.025, 0.009, 0.032), group, "silver", 0.0008
-        )
-    aperture(
-        "ROD | receiving optical cartridge",
-        0.1565,
-        0.202,
-        (-0.036, 0.036, -0.012, 0.024),
-        (-0.014, 0.014, -0.007, 0.007),
-        group,
-        "silver",
-    )
-    for x, z in ((0.164, 0.019), (0.195, -0.008)):
-        screw("ROD | captive clamp", (x, -0.0366, z), group, (0, -1, 0), 0.0019)
-    aperture(
-        "Receiver | second cartridge",
-        0.2035,
-        0.235,
-        (-0.035, 0.035, -0.012, 0.023),
-        (-0.014, 0.014, -0.007, 0.007),
-        group,
-        "alloy",
-    )
-    for x in (0.133, 0.176, 0.218):
-        block(
-            "Receiver | red index line",
-            (x, -0.0366, 0.009),
-            (0.015, 0.00035, 0.0013),
-            group,
-            "red",
-            0.00015,
-        )
-    for x in (0.154, 0.203):
-        block(
-            "Receiver | lower clamp shoe",
-            (x, -0.037, -0.033),
-            (0.018, 0.014, 0.016),
-            group,
-            "gun",
-            0.001,
-        )
-        screw("Receiver | clamp socket", (x, -0.0444, -0.033), group, (0, -1, 0), 0.0023)
+    psa, soller = "SL_RECEIVER_PSA", "SL_RECEIVER_SOLLER"
+    for name, x, adapter in ((psa, 0.145, "ROD"), (soller, 0.192, "RPS")):
+        axis(name, group, (x, 0, 0))
+        receiving_adapter(adapter, x, group)
+    receiver_psa(psa)
+    receiver_soller(soller)
 
     # The fixed adapter and its two open side guides remain in place when the
     # protective detector cover is removed. The original active window is at R300.
@@ -983,9 +1361,15 @@ def make_receiving_optics():
         )
         for z in (-0.022, 0.025):
             screw("Detector holder | portal fixing", (0.2745, y, z), group, (-1, 0, 0), 0.002)
-    optical_connector_box(
-        "Receiving I/O", group, 0.258, -0.087, [(0.130, -0.045, -0.028), (0.204, -0.044, -0.033)]
-    )
+        block(
+            "Detector holder | foot support",
+            (0.284, y * 0.78, -0.061),
+            (0.014, 0.024, 0.053),
+            group,
+            "alloy",
+            0.001,
+        )
+    receiving_wiring(group)
 
 
 def assigned_axis(section, name):
@@ -1141,6 +1525,8 @@ def prepare_materials():
     PAINT["silicon"] = material("Sample | substrate edge", (0.20, 0.24, 0.30), 0.55, 0.28)
     PAINT["film"] = material("Sample | thin-film face", (0.065, 0.29, 0.37), 0.48, 0.22)
     PAINT["wire"] = material("Optics | violet control cable", (0.13, 0.14, 0.34), 0.08, 0.44)
+    PAINT["ink"] = material("Optics | red inscription", (0.39, 0.005, 0.010), 0.025, 0.48)
+    PAINT["detector_wire"] = material("HyPix | dark detector lead", (0.039, 0.036, 0.070), 0.08, 0.42)
 
 
 def route_source_services():
@@ -1193,7 +1579,9 @@ def setup_native():
         "SmartLab Instruction Manual, printed pp. 12, 16, 83 and 101; stage front photo."
     )
     scene["Optics basis"] = (
-        "Supplied incident/receiver photos and SmartLab Instruction Manual, pp. 13, 15, 40–42, 50–51, 55–57, 70, 79–81."
+        "Supplied optics photos; SmartLab XE thin-film configuration, p. 3, items 7–9; "
+        "SmartLab Instruction Manual, pp. 13, 15, 40–42, 50–51, 55–57, 62–64, 70, 79–81. "
+        "SmartLab + HyPix-3000/3000HE System, pp. 9–12, shows the two adapter leads, RS1 and detector."
     )
     scene["Dimensional scope"] = (
         "Attachment envelopes, surface finishes and service routing are schematic."
@@ -1232,6 +1620,20 @@ def setup_native():
             (-0.070, -0.320, 0.190),
             (0.217, -0.006, -0.010),
             31,
+        ),
+        (
+            "Receiving units | PSA and Soller inscriptions",
+            "SL_RECEIVING_OPTICS",
+            (0.146, -0.165, 0.043),
+            (0.168, -0.020, -0.008),
+            28,
+        ),
+        (
+            "Receiving panel | three optics leads and detector",
+            "SL_RECEIVING_OPTICS",
+            (0.288, -0.540, 0.041),
+            (0.259, -0.038, -0.085),
+            29,
         ),
     ):
         camera_data = bpy.data.cameras.new(title)

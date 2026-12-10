@@ -18,6 +18,24 @@ const views: Record<View, string> = {
   reciprocal: "逆格子",
 };
 const toThree = ([x, y, z]: Vec) => new THREE.Vector3(x, z, -y);
+const opticsCameras = {
+  incident: [
+    [-0.053, 0.152, 0.245],
+    [-0.175, 0, 0.012],
+  ],
+  receiving: [
+    [0.045, 0.135, 0.247],
+    [0.245, -0.005, 0.01],
+  ],
+  units: [
+    [0.151, 0.036, 0.157],
+    [0.169, 0, 0.032],
+  ],
+  cables: [
+    [0.282, 0.009, 0.429],
+    [0.265, -0.088, 0.045],
+  ],
+} satisfies Record<string, [number[], number[]]>;
 export function Instrument(props: {
   pose: Pose;
   sample: Sample;
@@ -29,7 +47,8 @@ export function Instrument(props: {
   const [message, setMessage] = createSignal("3Dモデルを読み込み中…");
   const [labels, setLabels] = createSignal(true);
   const [stageFocus, setStageFocus] = createSignal<"head" | "lift">("head");
-  const [opticFocus, setOpticFocus] = createSignal<"incident" | "receiving">("incident");
+  const [opticFocus, setOpticFocus] = createSignal<keyof typeof opticsCameras>("incident");
+  const opticsSide = () => (opticFocus() === "incident" ? "incident" : "receiving");
   const [beam, setBeam] = createSignal(true);
   const [ewald, setEwald] = createSignal(false);
   let refresh = () => {},
@@ -50,10 +69,7 @@ export function Instrument(props: {
     }
     renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     renderer.toneMapping = THREE.NeutralToneMapping;
-    renderer.domElement.setAttribute(
-      "aria-label",
-      "SmartLab 3Dモデル。ドラッグで回転、ホイールで拡大",
-    );
+    renderer.domElement.setAttribute("role", "img");
     host.prepend(renderer.domElement);
     const scene = new THREE.Scene(),
       camera = new THREE.PerspectiveCamera(31, 1, 0.001, 100);
@@ -185,16 +201,7 @@ export function Instrument(props: {
                 [0.01, 0.08, 0.38],
                 [0, -0.065, 0],
               ],
-        optics:
-          opticFocus() === "incident"
-            ? [
-                [-0.053, 0.152, 0.245],
-                [-0.175, 0, 0.012],
-              ]
-            : [
-                [0.045, 0.135, 0.247],
-                [0.245, -0.005, 0.01],
-              ],
+        optics: opticsCameras[opticFocus()],
         reciprocal: [
           [7.8, 7, 12],
           [0, 0, 0],
@@ -220,6 +227,14 @@ export function Instrument(props: {
       const p = props.pose,
         v = props.view,
         g = geometry(p);
+      renderer.domElement.setAttribute(
+        "aria-label",
+        v === "optics" && opticsSide() === "receiving"
+          ? opticFocus() === "cables"
+            ? "受光側の配線。⑦・⑧・⑨は接続、⑩は空き。離れた端子に検出器を接続"
+            : "受光光学系。試料側から PSA open、Soller slit 2.5 deg の順に装着"
+          : "SmartLab 3Dモデル。ドラッグで回転、ホイールで拡大",
+      );
       if (instrument) instrument.visible = v !== "reciprocal";
       if (rig) {
         rig.enclosure.visible = v === "instrument";
@@ -436,8 +451,8 @@ export function Instrument(props: {
             <div class="segmented stage-presets" role="group" aria-label="光学系の表示部位">
               {(["incident", "receiving"] as const).map((side) => (
                 <button
-                  class={opticFocus() === side ? "active" : ""}
-                  aria-pressed={opticFocus() === side ? "true" : "false"}
+                  class={opticsSide() === side ? "active" : ""}
+                  aria-pressed={opticsSide() === side ? "true" : "false"}
                   onClick={() => setOpticFocus(side)}
                 >
                   {side === "incident" ? "入射光学系" : "受光光学系"}
@@ -452,6 +467,17 @@ export function Instrument(props: {
           )}
         </div>
         <div class="view-tools">
+          {props.view === "optics" &&
+            opticFocus() !== "incident" &&
+            (["units", "cables"] as const).map((detail) => (
+              <button
+                class="label-toggle"
+                aria-pressed={opticFocus() === detail ? "true" : "false"}
+                onClick={() => setOpticFocus(opticFocus() === detail ? "receiving" : detail)}
+              >
+                {detail === "units" ? "刻印を拡大" : "配線を拡大"}
+              </button>
+            ))}
           {(props.view === "goniometer" || props.view === "sample") && (
             <button
               class="label-toggle"

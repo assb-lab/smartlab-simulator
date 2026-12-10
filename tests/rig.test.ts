@@ -44,6 +44,44 @@ test("shipped GLB focal points and sample surface follow diffraction geometry in
   }
 });
 
+test("the receiving connector box has three adjacent leads, an empty ATT port and a separate detector lead", async () => {
+  const bytes = gunzipSync(readFileSync(new URL("../models/smartlab.glb.gz", import.meta.url)));
+  const { scene } = await new GLTFLoader().parseAsync(new Uint8Array(bytes).buffer, "");
+  const panel = scene.getObjectByName("SL_RECEIVING_PANEL")!;
+  const ports = panel.children
+    .filter((part) => part.name.startsWith("SL_PORT_"))
+    .sort((a, b) => a.position.x - b.position.x);
+  assert.deepEqual(
+    ports.map((p) => p.name),
+    ["SL_PORT_RS1", "SL_PORT_ROD", "SL_PORT_RPS", "SL_PORT_ATT", "SL_PORT_DETECTOR"],
+  );
+  const locations = ports.map((p) => p.getWorldPosition(new Vector3()));
+  const pitch = (locations[3].x - locations[0].x) / 3;
+  assert.ok(pitch > 0 && locations[4].x - locations[3].x > 2 * pitch);
+  for (const id of ["RS1", "ROD", "RPS", "DETECTOR"]) {
+    const cable = scene.getObjectByName("SL_CABLE_" + id)!;
+    const device = scene.getObjectByName("SL_DEVICE_" + id)!;
+    const socket = scene.getObjectByName("SL_PORT_" + id)!;
+    assert.ok(cable && device && socket);
+    assert.equal(cable.parent, socket);
+    const jacketVertices: Vector3[] = [];
+    cable.traverse((part) => {
+      if (!(part instanceof Mesh) || !/control cable|detector lead/.test(part.material.name))
+        return;
+      const positions = part.geometry.getAttribute("position");
+      for (let i = 0; i < positions.count; i++) {
+        jacketVertices.push(part.localToWorld(new Vector3().fromBufferAttribute(positions, i)));
+      }
+    });
+    // The flexible jacket meets the outward end of each 18.7 mm strain relief.
+    for (const end of [device, socket]) {
+      const tip = end.localToWorld(new Vector3(0, 0, 0.0187));
+      assert.ok(jacketVertices.some((v) => v.distanceTo(tip) < 0.0035));
+    }
+  }
+  assert.equal(scene.getObjectByName("SL_CABLE_ATT"), undefined);
+});
+
 test("the Rx and Ry motor housings are separate visible solids attached to their driving stage", async () => {
   const bytes = gunzipSync(readFileSync(new URL("../models/smartlab.glb.gz", import.meta.url)));
   const { scene } = await new GLTFLoader().parseAsync(new Uint8Array(bytes).buffer, "");
@@ -126,5 +164,46 @@ test("the modeled slits surround the open beam path, which ends at the HyPix ent
     const ray = new Raycaster(new Vector3(), new Vector3(x, z, -y), 0, 0.301);
     const [entrance] = ray.intersectObject(rig.inplane);
     assert.ok(entrance && Math.abs(entrance.distance - 0.3) < 0.0015);
+  }
+});
+
+test("the receiving rail carries two exchange units, PSA open followed by the 2.5-degree Soller slit", async () => {
+  const bytes = gunzipSync(readFileSync(new URL("../models/smartlab.glb.gz", import.meta.url)));
+  const { scene } = await new GLTFLoader().parseAsync(new Uint8Array(bytes).buffer, "");
+  const optics = scene.getObjectByName("SL_RECEIVING_OPTICS")!;
+  const units = optics.children
+    .filter((part) => part.name.startsWith("SL_RECEIVER_") && !(part instanceof Mesh))
+    .sort((a, b) => a.position.x - b.position.x);
+  assert.deepEqual(
+    units.map((part) => part.name),
+    ["SL_RECEIVER_PSA", "SL_RECEIVER_SOLLER"],
+  );
+  const [psa, soller] = units.map((part) => new Box3().setFromObject(part));
+  assert.ok(!psa.isEmpty() && !soller.isEmpty() && psa.max.x <= soller.min.x);
+  // At the height of the engravings only those two cartridges occupy the rail
+  // between the fixed aperture wall and the detector mount.
+  const frontRay = (x: number) =>
+    new Raycaster(new Vector3(x, 0.01, 0.08), new Vector3(0, 0, -1), 0, 0.16);
+  assert.equal(frontRay((0.118 + psa.min.x) / 2).intersectObject(optics).length, 0);
+  assert.equal(frontRay((soller.max.x + 0.275) / 2).intersectObject(optics).length, 0);
+  for (const part of units) {
+    assert.ok(frontRay(part.position.x).intersectObject(part).length > 0);
+  }
+  // Probe unprinted silver just inside and outside each engraved area. The
+  // underlying surface must be continuous in both depth and finish.
+  for (const [unit, innerX, outerX, height] of [
+    [units[0], 0.0155, 0.019, -0.0079],
+    [units[1], -0.0108, -0.0185, 0.0095],
+  ] as const) {
+    const hits = [innerX, outerX].map(
+      (x) =>
+        new Raycaster(
+          new Vector3(unit.position.x + x, height, 0.08),
+          new Vector3(0, 0, -1),
+        ).intersectObject(unit)[0],
+    );
+    assert.ok(hits[0] && hits[1]);
+    assert.ok(Math.abs(hits[0].distance - hits[1].distance) < 0.00005);
+    assert.equal((hits[0].object as Mesh).material, (hits[1].object as Mesh).material);
   }
 });

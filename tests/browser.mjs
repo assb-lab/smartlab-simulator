@@ -65,6 +65,14 @@ try {
   await receivingPreset.click();
   await expect(receivingPreset).toHaveAttribute("aria-pressed", "true");
   assert.notDeepEqual(incident, await stage.screenshot());
+  const engravings = page.getByRole("button", { name: "刻印を拡大" });
+  await engravings.click();
+  await expect(engravings).toHaveAttribute("aria-pressed", "true");
+  await expect(stage).toHaveAccessibleName(/PSA open、Soller slit 2\.5 deg の順/);
+  const cabling = page.getByRole("button", { name: "配線を拡大" });
+  await cabling.click();
+  await expect(cabling).toHaveAttribute("aria-pressed", "true");
+  await expect(stage).toHaveAccessibleName(/⑦・⑧・⑨は接続、⑩は空き/);
   await page.locator("#axis-twoThetaChi").fill("32");
   await page.locator("#axis-twoThetaChi").press("Enter");
   await expect(receivingPreset).toHaveAttribute("aria-pressed", "true");
@@ -127,6 +135,7 @@ try {
   await page.getByLabel("行数").fill("7");
   await page.getByRole("button", { name: "スキャン実行" }).click();
   await expect(page.locator(".profile h2")).toHaveText("逆格子マップ");
+  await expect(page.getByRole("button", { name: "スキャン実行" })).toBeVisible({ timeout: 30000 });
   await expect(page.locator(".plot-note")).toContainText("91 点");
   await page.getByRole("button", { name: "モデルと資料" }).click();
   await expect(page.getByRole("dialog")).toContainText("Parratt");
@@ -135,6 +144,10 @@ try {
   await page.getByRole("button", { name: "光学系", exact: true }).click();
   await receivingPreset.click();
   await expect(receivingPreset).toBeInViewport();
+  await engravings.click();
+  await expect(engravings).toBeInViewport();
+  await cabling.click();
+  await expect(cabling).toBeInViewport();
   await page.getByRole("button", { name: "試料台", exact: true }).click();
   await page.getByRole("button", { name: "Z 昇降部" }).click();
   await expect(page.getByText("Z モーター", { exact: true })).toBeInViewport();
