@@ -4,7 +4,7 @@ import { gunzipSync } from "node:zlib";
 import test from "node:test";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { Box3, Mesh, Raycaster, Vector3, type Object3D } from "three";
-import { flat, geometry, Z_HALF_CUT, type Vec } from "../src/geometry.ts";
+import { axes, flat, geometry, Z_HALF_CUT, type Vec } from "../src/geometry.ts";
 import { bindRig } from "../src/rig.ts";
 
 function visibleMeshes(root: Object3D) {
@@ -88,6 +88,18 @@ test("the receiving connector box has three adjacent leads, an empty ATT port an
     }
   }
   assert.equal(scene.getObjectByName("SL_CABLE_ATT"), undefined);
+  // Device sockets stay on the exposed face of the slit box and in the
+  // recessed pockets of the two exchange-unit feet when the stations move.
+  for (const [id, stationName, local] of [
+    ["RS1", "SL_RECEIVING_SLIT", [0.007, -0.078, 0.0435]],
+    ["ROD", "SL_RECEIVER_PSA", [0, -0.064, -0.001]],
+    ["RPS", "SL_RECEIVER_SOLLER", [0, -0.064, -0.001]],
+  ] as const) {
+    const station = scene.getObjectByName(stationName)!;
+    const device = scene.getObjectByName("SL_DEVICE_" + id)!;
+    const socket = station.worldToLocal(device.getWorldPosition(new Vector3()));
+    assert.ok(socket.distanceTo(new Vector3(...local)) < 1e-7);
+  }
 });
 
 test("the Rx and Ry motor housings are separate visible solids attached to their driving stage", async () => {
@@ -114,6 +126,72 @@ test("the Rx and Ry motor housings are separate visible solids attached to their
       .getWorldPosition(new Vector3())
       .distanceTo(rig.ryMotor.getWorldPosition(new Vector3())) > 0.06,
   );
+});
+
+test("the receiving arm clears both tip/tilt motors throughout rotation and Z travel", async () => {
+  const bytes = gunzipSync(readFileSync(new URL("../models/smartlab.glb.gz", import.meta.url)));
+  const { scene } = await new GLTFLoader().parseAsync(new Uint8Array(bytes).buffer, "");
+  const rig = bindRig(scene);
+  const origin = new Vector3();
+  const lift = scene.getObjectByName("SL_Z")!;
+  let travel = 0;
+  for (const z of [axes.z.min, axes.z.max]) {
+    rig.apply({ ...flat, z });
+    travel = Math.max(travel, lift.getWorldPosition(new Vector3()).length());
+  }
+  rig.apply(flat);
+  scene.updateMatrixWorld(true);
+  // All rotations in these two branches have the same pivot. Only the lift
+  // translates it, so one pair of radial bounds covers even simultaneous tilts.
+  for (const pivot of [
+    lift,
+    rig.chi,
+    rig.phi,
+    rig.rxMotor.parent!,
+    rig.rx,
+    rig.receiver,
+    rig.inplane,
+  ]) {
+    assert.ok(pivot.getWorldPosition(new Vector3()).length() < 1e-7, pivot.name);
+  }
+  const point = new Vector3();
+  let reach = 0;
+  for (const motor of [rig.rxMotor, rig.ryMotor]) {
+    for (const mesh of visibleMeshes(motor)) {
+      const positions = mesh.geometry.getAttribute("position");
+      for (let i = 0; i < positions.count; i++) {
+        point.fromBufferAttribute(positions, i).applyMatrix4(mesh.matrixWorld);
+        reach = Math.max(reach, point.length());
+      }
+    }
+  }
+  const slit = scene.getObjectByName("SL_RECEIVING_SLIT")!;
+  const nose = new Box3().setFromObject(slit).min.x;
+  const tip = new Box3().setFromObject(rig.ryMotor).max.x;
+  assert.ok(Math.abs(nose - tip - 0.034) < 1e-6);
+
+  for (const train of ["outOfPlane", "inPlane"] as const) {
+    rig.setOptics(train);
+    let innerRadius = Infinity;
+    const bounds = new Box3();
+    // A box enclosing one triangle gives a conservative distance even for
+    // degenerate triangles. Include the original arm, guides, leads and HyPix.
+    for (const mesh of visibleMeshes(rig.receiver)) {
+      const positions = mesh.geometry.getAttribute("position");
+      const index = mesh.geometry.index;
+      const count = index ? index.count : positions.count;
+      for (let i = 0; i < count; i += 3) {
+        bounds.makeEmpty();
+        for (let j = i; j < i + 3; j++) {
+          point.fromBufferAttribute(positions, index?.getX(j) ?? j).applyMatrix4(mesh.matrixWorld);
+          bounds.expandByPoint(point);
+        }
+        innerRadius = Math.min(innerRadius, bounds.distanceToPoint(origin));
+      }
+    }
+    assert.ok(Number.isFinite(innerRadius) && reach > 0);
+    assert.ok(innerRadius - reach - travel > 0.01, `${train} motor clearance`);
+  }
 });
 
 test("the Z housing sits at the lower right of the holder when viewed from the front", async () => {
@@ -149,7 +227,7 @@ test("the modeled slits surround the open beam path, which ends at the HyPix ent
   // Parallel rays 3 mm above the centreline strike the modeled slit blades.
   for (const [optics, start, end] of [
     [incident, -0.12, -0.1],
-    [receiving, 0.1, 0.12],
+    [receiving, 0.125, 0.145],
   ] as const) {
     const offsetRay = new Raycaster(
       new Vector3(start, 0.003, 0),
@@ -198,7 +276,7 @@ test("the receiving rail carries two exchange units, PSA open followed by the 2.
   const frontRay = (x: number) =>
     new Raycaster(new Vector3(x, 0.01, 0.08), new Vector3(0, 0, -1), 0, 0.16);
   assert.equal(
-    frontRay((0.118 + psa.min.x) / 2).intersectObjects(visibleMeshes(optics), false).length,
+    frontRay((0.143 + psa.min.x) / 2).intersectObjects(visibleMeshes(optics), false).length,
     0,
   );
   assert.equal(
@@ -249,8 +327,8 @@ test("PSA open stays in slot 1 while slot 2 swaps the Soller for the rotated in-
       [true, !inPlane, inPlane, !inPlane, inPlane],
     );
     const right = inPlane ? psa : receivingSoller;
-    assert.ok(open.getWorldPosition(new Vector3()).distanceTo(new Vector3(0.145, 0, 0)) < 1e-7);
-    assert.ok(right.getWorldPosition(new Vector3()).distanceTo(new Vector3(0.192, 0, 0)) < 1e-7);
+    assert.ok(open.getWorldPosition(new Vector3()).distanceTo(new Vector3(0.17, 0, 0)) < 1e-7);
+    assert.ok(right.getWorldPosition(new Vector3()).distanceTo(new Vector3(0.217, 0, 0)) < 1e-7);
     assert.ok(new Box3().setFromObject(open).max.x < new Box3().setFromObject(right).min.x);
     if (inPlane) {
       const normal = new Vector3(0, 1, 0).transformDirection(psa.matrixWorld);
