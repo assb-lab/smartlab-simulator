@@ -95,6 +95,20 @@ export function Instrument(props: {
     },
   );
   const [zoom, setZoom] = createSignal<MapZoom>("full");
+  // Native clicks cover mouse and keyboard. A touch release also activates the
+  // same destination when the browser suppresses the click following a plot drag.
+  function touchZoom(event: PointerEvent, destination: "full" | "plan") {
+    if (event.pointerType !== "touch" || !event.isPrimary) return;
+    const box = (event.currentTarget as HTMLButtonElement).getBoundingClientRect();
+    if (
+      event.clientX >= box.left &&
+      event.clientX <= box.right &&
+      event.clientY >= box.top &&
+      event.clientY <= box.bottom
+    )
+      setZoom(destination);
+  }
+
   const [showTriangle, setShowTriangle] = createSignal(true);
   createEffect(
     () => projection(),
@@ -863,11 +877,19 @@ export function Instrument(props: {
             <div class="recip-paths">
               <button
                 class="recip-zoom"
-                aria-pressed={zoom() === "full" ? "false" : "true"}
-                disabled={zoom() === "full" && !scanPath().rows.length}
-                onClick={() => setZoom(zoom() === "full" ? "plan" : "full")}
+                disabled={!scanPath().rows.length || zoom() === "plan"}
+                onPointerUp={(e) => touchZoom(e, "plan")}
+                onClick={() => setZoom("plan")}
               >
-                {zoom() === "full" ? "予定範囲を拡大" : "全範囲に戻す"}
+                予定範囲を拡大
+              </button>
+              <button
+                class="recip-zoom"
+                disabled={zoom() === "full"}
+                onPointerUp={(e) => touchZoom(e, "full")}
+                onClick={() => setZoom("full")}
+              >
+                全範囲に戻す
               </button>
               <span class="map-gesture">図内をドラッグして範囲拡大</span>
               <label>

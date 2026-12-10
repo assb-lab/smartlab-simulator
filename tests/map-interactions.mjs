@@ -214,12 +214,48 @@ export async function checkMapInteractions(page) {
     await expect(reset).toBeInViewport({ ratio: 1 });
     // Keep the drag and subsequent finger tap on the same emulated input device.
     const box = await reset.boundingBox();
+    const tap = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    const hit = await phone.evaluate(
+      ({ x, y }) => document.elementFromPoint(x, y)?.closest("button")?.textContent.trim(),
+      tap,
+    );
+    assert.equal(hit, "全範囲に戻す");
+    await phone.evaluate(() => {
+      window.zoomInputLog = [];
+      for (const type of ["pointerdown", "pointerup", "pointercancel", "click"]) {
+        document.addEventListener(
+          type,
+          (e) =>
+            window.zoomInputLog.push([
+              type,
+              e.target.tagName,
+              e.target.textContent?.slice(0, 22),
+              e.clientX,
+              e.clientY,
+            ]),
+          { capture: true, once: true },
+        );
+      }
+    });
     await session.send("Input.dispatchTouchEvent", {
       type: "touchStart",
-      touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }],
+      touchPoints: [tap],
     });
     await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-    await expect(reset).toHaveCount(0, { timeout: 15000 });
+    try {
+      await expect(reset).toBeDisabled({ timeout: 15000 });
+    } catch (error) {
+      console.error(
+        "Mobile map reset",
+        tap,
+        await phone.evaluate(() => ({
+          events: window.zoomInputLog,
+          scale: visualViewport.scale,
+          offset: visualViewport.offsetTop,
+        })),
+      );
+      throw error;
+    }
     await expect.poll(() => viewWidth(mobileCanvas)).toBe(before);
     assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   } finally {
