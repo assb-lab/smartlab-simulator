@@ -214,7 +214,9 @@ export function Instrument(props: {
       view: View;
       detail?: "head" | "lift";
     }[] = [];
-    const render = () => {
+    let renderFrame = 0;
+    const draw = () => {
+      renderFrame = 0;
       // The compact workspace keeps this scene mounted while another panel is visible.
       if (!host.clientWidth || !host.clientHeight) return;
       renderer.render(scene, camera);
@@ -232,6 +234,10 @@ export function Instrument(props: {
           c.element.style.top = (1 - v.y) * 50 + "%";
         }
       }
+    };
+    // OrbitControls, pose changes and layout can all request the same frame.
+    const render = () => {
+      if (!renderFrame) renderFrame = requestAnimationFrame(draw);
     };
     controls.addEventListener("change", render);
     scene.add(new THREE.HemisphereLight(0xfffcf1, 0xbccfdb, 2.4));
@@ -491,7 +497,7 @@ export function Instrument(props: {
     const resize = () => {
       const { width, height } = host.getBoundingClientRect();
       if (width > 0 && height > 0) {
-        renderer.setSize(width, height);
+        renderer.setSize(width, height, false);
         const aspect = width / height;
         if (previousView && aspect !== camera.aspect) {
           const ratio = cameraFit(previousView, aspect) / cameraFit(previousView, camera.aspect);
@@ -572,6 +578,7 @@ export function Instrument(props: {
     });
     dispose = () => {
       alive = false;
+      cancelAnimationFrame(renderFrame);
       observer.disconnect();
       controls.dispose();
       for (const part of motorFinishes) {

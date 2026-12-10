@@ -1,3 +1,4 @@
+import { canvasFrame } from "./canvas-frame.mjs";
 // Exercise the shipped HTML in Chromium, including local file access without a server.
 import { checkMapInteractions } from "./map-interactions.mjs";
 import { checkStackEditor } from "./stack-browser.mjs";
@@ -95,9 +96,9 @@ try {
   );
   await page.getByLabel("アームの操作座標").selectOption("scan");
   await expect(page.locator("#axis-omega")).toHaveValue("15");
-  const before = await stage.screenshot();
+  const before = await canvasFrame(stage);
   await page.getByRole("button", { name: "装置全体", exact: true }).click();
-  const after = await stage.screenshot();
+  const after = await canvasFrame(stage);
   assert.notDeepEqual(before, after);
   await page.getByRole("button", { name: "試料台", exact: true }).click();
   const rxLabel = page.getByText("Rx モーター", { exact: true });
@@ -127,10 +128,10 @@ try {
   const incidentPreset = page.getByRole("button", { name: "入射光学系" });
   const receivingPreset = page.getByRole("button", { name: "受光光学系" });
   await expect(incidentPreset).toHaveAttribute("aria-pressed", "true");
-  const incident = await stage.screenshot();
+  const incident = await canvasFrame(stage);
   await receivingPreset.click();
   await expect(receivingPreset).toHaveAttribute("aria-pressed", "true");
-  assert.notDeepEqual(incident, await stage.screenshot());
+  assert.notDeepEqual(incident, await canvasFrame(stage));
   const engravings = page.getByRole("button", { name: "刻印を拡大" });
   await engravings.click();
   await expect(engravings).toHaveAttribute("aria-pressed", "true");
@@ -303,14 +304,14 @@ try {
   await expect(page.locator(".plot-note")).toContainText("91 点");
   const measuredMap = page.locator(".profile");
   const measuredCanvas = measuredMap.locator("canvas");
-  const fullMeasured = await measuredCanvas.screenshot();
+  const fullMeasured = await canvasFrame(measuredCanvas);
   const area = await measuredCanvas.boundingBox();
   await page.mouse.move(area.x + area.width * 0.32, area.y + area.height * 0.3);
   await page.mouse.down();
   await page.mouse.move(area.x + area.width * 0.71, area.y + area.height * 0.65, { steps: 4 });
   await page.mouse.up();
   await expect(measuredMap.getByRole("button", { name: "全範囲に戻す" })).toBeVisible();
-  assert.notDeepEqual(await measuredCanvas.screenshot(), fullMeasured);
+  assert.notDeepEqual(await canvasFrame(measuredCanvas), fullMeasured);
   await measuredMap.getByRole("button", { name: "全範囲に戻す" }).click();
   await expect(measuredMap.getByRole("button", { name: "全範囲に戻す" })).toHaveCount(0);
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("inplane");

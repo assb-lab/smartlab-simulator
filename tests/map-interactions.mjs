@@ -1,3 +1,4 @@
+import { canvasFrame } from "./canvas-frame.mjs";
 import assert from "node:assert/strict";
 import { expect } from "@playwright/test";
 
@@ -113,9 +114,9 @@ export async function checkMapInteractions(page) {
   const point = await coordinates(canvas, reflection[0], reflection[2]);
   await page.mouse.click(point.x, point.y);
   await expect.poll(() => select.inputValue()).not.toBe(selectedBefore);
-  const toggled = await canvas.screenshot();
+  const toggled = await canvasFrame(canvas);
   await triangle.uncheck();
-  assert.notDeepEqual(toggled, await canvas.screenshot());
+  assert.notDeepEqual(toggled, await canvasFrame(canvas));
   await triangle.check();
   await projection.selectOption("radial");
   const inset = map.locator(".scattering-inset");
@@ -151,9 +152,9 @@ export async function checkMapInteractions(page) {
   await page.getByRole("button", { name: "逆格子", exact: true }).click();
   const stage = page.locator(".stage canvas");
   await expect(page.getByText(/ホイール／ピンチで拡大/)).toBeVisible();
-  const overview = await stage.screenshot();
+  const overview = await canvasFrame(stage);
   await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
-  assert.notDeepEqual(overview, await stage.screenshot());
+  assert.notDeepEqual(overview, await canvasFrame(stage));
   await page.getByRole("button", { name: "逆格子3Dを縮小" }).click();
   await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
   await page.setViewportSize({ width: 390, height: 844 });
@@ -163,9 +164,11 @@ export async function checkMapInteractions(page) {
     .click();
   const xTag = page.locator(".stage").getByText("Qx", { exact: true });
   await expect(xTag).toBeVisible();
+  await canvasFrame(stage);
   const resized = await xTag.boundingBox();
   await page.getByRole("button", { name: "視点リセット" }).click();
   await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
+  await canvasFrame(stage);
   const nativeAspect = await xTag.boundingBox();
   assert.ok(
     Math.hypot(resized.x - nativeAspect.x, resized.y - nativeAspect.y) < 1,
