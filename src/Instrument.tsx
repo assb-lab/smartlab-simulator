@@ -16,7 +16,6 @@ import {
   sampleRotationMatrix,
   scale,
   scatteringTriangle,
-  toReciprocalFrame,
   type Pose,
   type ReciprocalFrame,
   type SampleMount,
@@ -189,10 +188,12 @@ export function Instrument(props: {
   const triangle = createMemo(() =>
     scatteringTriangle(props.pose, wavelength(), mapFrame(), mount()),
   );
-  const showCoplanarBlind = () =>
-    !props.plan.optics.inPlane &&
-    projection() !== "xy" &&
-    (!liveMap() || isSampleHorizontal(props.pose, mount()));
+  const showCoplanarBlind = createMemo(
+    () =>
+      !props.plan.optics.inPlane &&
+      projection() !== "xy" &&
+      (!liveMap() || isSampleHorizontal(props.pose, mount())),
+  );
   const axisLabel = () =>
     props.plan.mode === "single" ? axes[props.plan.axis].symbol : modes[props.plan.mode].label;
   const target = createMemo(() => {
@@ -370,13 +371,19 @@ export function Instrument(props: {
     const lattice = new THREE.Points(new THREE.BufferGeometry(), pointMaterial);
     sampleGroup.add(lattice);
     let pointerStart: [number, number] | undefined;
+    let hoverFrame = 0,
+      hoverClient: [number, number] | undefined;
     const pick3D = (clientX: number, clientY: number) => {
       const bounds = renderer.domElement.getBoundingClientRect();
       let nearest: { r: Reflection; q: Vec } | undefined,
         min = 11;
+      const inLab = liveMap(),
+        plane = projection(),
+        inPlane = props.plan.optics.inPlane;
+      const rot = inLab ? sampleRotationMatrix(props.pose, mount()) : undefined;
       for (const point of points()) {
-        const q = toReciprocalFrame(point.q, props.pose, mapFrame(), mount());
-        if (liveMap() && !isOnOpticalPlane(q, projection(), props.plan.optics.inPlane)) continue;
+        const q = rot ? applyRotation(rot, point.q) : point.q;
+        if (rot && !isOnOpticalPlane(q, plane, inPlane)) continue;
         const screen = toThree(q).project(camera);
         if (Math.abs(screen.z) > 1) continue;
         const x = bounds.left + ((1 + screen.x) * bounds.width) / 2;
@@ -391,6 +398,8 @@ export function Instrument(props: {
     };
     renderer.domElement.addEventListener("pointerdown", (event) => {
       pointerStart = [event.clientX, event.clientY];
+      cancelAnimationFrame(hoverFrame);
+      hoverFrame = 0;
       setStageHover(undefined);
     });
     renderer.domElement.addEventListener("pointermove", (event) => {
@@ -398,21 +407,32 @@ export function Instrument(props: {
         if (stageHover()) setStageHover(undefined);
         return;
       }
-      const { nearest, bounds } = pick3D(event.clientX, event.clientY);
-      if (nearest) {
-        setStageHover({
-          px: event.clientX - bounds.left,
-          py: event.clientY - bounds.top,
-          w: bounds.width,
-          h: bounds.height,
-          r: nearest.r,
-          q: nearest.q,
-        });
-      } else if (stageHover()) {
-        setStageHover(undefined);
-      }
+      hoverClient = [event.clientX, event.clientY];
+      if (hoverFrame) return;
+      hoverFrame = requestAnimationFrame(() => {
+        hoverFrame = 0;
+        if (!hoverClient || props.view !== "reciprocal" || pointerStart) return;
+        const { nearest, bounds } = pick3D(hoverClient[0], hoverClient[1]);
+        if (nearest) {
+          setStageHover({
+            px: hoverClient[0] - bounds.left,
+            py: hoverClient[1] - bounds.top,
+            w: bounds.width,
+            h: bounds.height,
+            r: nearest.r,
+            q: nearest.q,
+          });
+        } else if (stageHover()) {
+          setStageHover(undefined);
+        }
+      });
     });
-    renderer.domElement.addEventListener("pointerleave", () => setStageHover(undefined));
+    renderer.domElement.addEventListener("pointerleave", () => {
+      cancelAnimationFrame(hoverFrame);
+      hoverFrame = 0;
+      hoverClient = undefined;
+      setStageHover(undefined);
+    });
     renderer.domElement.addEventListener("pointerup", (event) => {
       const start = pointerStart;
       pointerStart = undefined;
@@ -447,7 +467,36 @@ export function Instrument(props: {
     const previousArmMatrix = new THREE.Matrix4();
     let previousView: View | undefined,
       previousPoints: Reflection[] | undefined,
+      previousLive = false,
+      latticeCapacity = 0,
+      latticePositions = new Float32Array(0),
+      latticeColors = new Float32Array(0),
+      phaseRgbCache: Map<string, [number, number, number]> = new Map(),
+      phaseRgbSample: Sample | undefined,
       alive = true;
+    const rgbForPhase = (sample: Sample, id: string): [number, number, number] => {
+      if (sample !== phaseRgbSample) {
+        phaseRgbSample = sample;
+        phaseRgbCache = new Map();
+      }
+      let rgb = phaseRgbCache.get(id);
+      if (!rgb) {
+        const c = new THREE.Color(phaseColor(sample, id));
+        rgb = [c.r, c.g, c.b];
+        phaseRgbCache.set(id, rgb);
+      }
+      return rgb;
+    };
+    const ensureLatticeBuffers = (count: number) => {
+      if (count <= latticeCapacity) return;
+      latticeCapacity = Math.max(count, 64);
+      latticePositions = new Float32Array(latticeCapacity * 3);
+      latticeColors = new Float32Array(latticeCapacity * 3);
+      lattice.geometry.dispose();
+      lattice.geometry = new THREE.BufferGeometry();
+      lattice.geometry.setAttribute("position", new THREE.BufferAttribute(latticePositions, 3));
+      lattice.geometry.setAttribute("color", new THREE.BufferAttribute(latticeColors, 3));
+    };
     const cameraFit = (view: View, aspect: number) =>
       Math.max(1, (view === "optics" ? 1.85 : 1.45) / aspect);
     home = () => {
@@ -560,35 +609,56 @@ export function Instrument(props: {
           sampleGroup.matrix.identity();
         }
         sampleGroup.matrixWorldNeedsUpdate = true;
+        const list = points();
         if (rot) {
-          // In Live mode, plot only reciprocal lattice points lying on the active optical plane.
-          previousPoints = undefined;
-          const positions: number[] = [],
-            colors: number[] = [];
+          // Reuse GPU buffers in Live mode and write only reflections on the active optical plane.
+          ensureLatticeBuffers(list.length);
           const plane = projection(),
             inPlane = props.plan.optics.inPlane;
-          for (const r of points()) {
-            const qLab = applyRotation(rot, r.q);
-            if (!isOnOpticalPlane(qLab, plane, inPlane)) continue;
-            positions.push(...toThree(r.q).toArray());
-            colors.push(...new THREE.Color(phaseColor(props.sample, r.phase)).toArray());
+          const checkZ = plane === "xy" || (plane === "radial" && inPlane);
+          const m0 = rot[0],
+            m1 = rot[1],
+            m2 = rot[2];
+          let n = 0;
+          for (let i = 0; i < list.length; i++) {
+            const r = list[i];
+            const [qx, qy, qz] = r.q;
+            const off = checkZ
+              ? m0[2] * qx + m1[2] * qy + m2[2] * qz
+              : m0[1] * qx + m1[1] * qy + m2[1] * qz;
+            if (Math.abs(off) > LIVE_SLICE_TOLERANCE) continue;
+            const o = n * 3;
+            latticePositions[o] = qx;
+            latticePositions[o + 1] = qz;
+            latticePositions[o + 2] = -qy;
+            const rgb = rgbForPhase(props.sample, r.phase);
+            latticeColors[o] = rgb[0];
+            latticeColors[o + 1] = rgb[1];
+            latticeColors[o + 2] = rgb[2];
+            n++;
           }
-          lattice.geometry.dispose();
-          lattice.geometry = new THREE.BufferGeometry();
-          lattice.geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-          lattice.geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
-        } else if (points() !== previousPoints) {
-          previousPoints = points();
-          const positions: number[] = [],
-            colors: number[] = [];
-          for (const r of points()) {
-            positions.push(...toThree(r.q).toArray());
-            colors.push(...new THREE.Color(phaseColor(props.sample, r.phase)).toArray());
+          lattice.geometry.setDrawRange(0, n);
+          (lattice.geometry.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
+          (lattice.geometry.getAttribute("color") as THREE.BufferAttribute).needsUpdate = true;
+          previousLive = true;
+        } else if (list !== previousPoints || previousLive) {
+          previousPoints = list;
+          previousLive = false;
+          ensureLatticeBuffers(list.length);
+          for (let i = 0; i < list.length; i++) {
+            const r = list[i];
+            const o = i * 3;
+            latticePositions[o] = r.q[0];
+            latticePositions[o + 1] = r.q[2];
+            latticePositions[o + 2] = -r.q[1];
+            const rgb = rgbForPhase(props.sample, r.phase);
+            latticeColors[o] = rgb[0];
+            latticeColors[o + 1] = rgb[1];
+            latticeColors[o + 2] = rgb[2];
           }
-          lattice.geometry.dispose();
-          lattice.geometry = new THREE.BufferGeometry();
-          lattice.geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-          lattice.geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+          lattice.geometry.setDrawRange(0, list.length);
+          (lattice.geometry.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
+          (lattice.geometry.getAttribute("color") as THREE.BufferAttribute).needsUpdate = true;
         }
         [axisPath(), dataPath(), scanPath().rows].forEach((rows, i) => {
           if (rows === previousLines[i]) return;
@@ -707,6 +777,7 @@ export function Instrument(props: {
     dispose = () => {
       alive = false;
       cancelAnimationFrame(renderFrame);
+      cancelAnimationFrame(hoverFrame);
       observer.disconnect();
       controls.dispose();
       for (const part of motorFinishes) {

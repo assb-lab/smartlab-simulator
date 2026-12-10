@@ -14,7 +14,6 @@ import {
   formatStructureFactor,
   isOnOpticalPlane,
   LIVE_SLICE_TOLERANCE,
-  opticalPlaneDistance,
   phaseColor,
   projectQ,
   projectionAxes,
@@ -168,6 +167,10 @@ export function ReciprocalProjection(props: {
     { id: number; start: Pixel; end: Pixel } | undefined
   >();
   const [hover, setHover] = createSignal<MapHover>();
+  const hoveredReflection = createMemo(() => {
+    const h = hover();
+    return h?.kind === "reflection" ? h.r : undefined;
+  });
   const rotation = createMemo(() =>
     props.frame === "lab" ? sampleRotationMatrix(props.pose, props.mount) : undefined,
   );
@@ -227,10 +230,19 @@ export function ReciprocalProjection(props: {
     };
   });
   const k = createMemo(() => props.triangle.k);
+  const latticeEntries = createMemo(() =>
+    props.lattice.map((r) => ({
+      r,
+      color: phaseColor(props.sample, r.phase),
+      radius: Math.min(3.7, Math.max(1.5, 1.25 + 0.42 * Math.log10(1 + r.amplitude))),
+    })),
+  );
   const projected = createMemo(() =>
-    props.lattice.map((r) => ({ r, xy: projectQ(r.q, props.plane) })),
+    latticeEntries().map((entry) => ({ ...entry, xy: projectQ(entry.r.q, props.plane) })),
   );
   let observer: ResizeObserver | undefined;
+  let hoverFrame = 0,
+    pendingHover: Pixel | undefined;
   // Cache the grid, limit boundary, blind region and axis labels separately from
   // the specimen lattice so Live mode can rotate 3D reflections at 60 fps.
   const backdrop = createMemo(() => {
@@ -335,17 +347,11 @@ export function ReciprocalProjection(props: {
     ctx.beginPath();
     ctx.rect(v.X(v.xmin), v.Y(v.ymax), (v.xmax - v.xmin) * v.s, (v.ymax - v.ymin) * v.s);
     ctx.clip();
-    for (const { r, xy } of projected()) {
-      ctx.fillStyle = phaseColor(props.sample, r.phase);
+    for (const { color, radius, xy } of projected()) {
+      ctx.fillStyle = color;
       ctx.globalAlpha = 0.72;
       ctx.beginPath();
-      ctx.arc(
-        v.X(xy[0]),
-        v.Y(xy[1]),
-        Math.min(3.7, Math.max(1.5, 1.25 + 0.42 * Math.log10(1 + r.amplitude))),
-        0,
-        Math.PI * 2,
-      );
+      ctx.arc(v.X(xy[0]), v.Y(xy[1]), radius, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
@@ -399,31 +405,41 @@ export function ReciprocalProjection(props: {
       ctx.stroke();
       ctx.restore();
       const pad = 6 / v.s;
-      const inPlane = Boolean(props.inPlaneOptics);
+      const plane = props.plane;
+      const checkZ = plane === "xy" || (plane === "radial" && Boolean(props.inPlaneOptics));
+      const m0 = rot[0],
+        m1 = rot[1],
+        m2 = rot[2];
+      const m00 = m0[0],
+        m01 = m0[1],
+        m02 = m0[2],
+        m10 = m1[0],
+        m11 = m1[1],
+        m12 = m1[2],
+        m20 = m2[0],
+        m21 = m2[1],
+        m22 = m2[2];
+      const entries = latticeEntries();
       let visibleCount = 0;
-      for (const r of props.lattice) {
-        const q3 = applyRotation(rot, r.q);
-        const offPlane = opticalPlaneDistance(q3, props.plane, inPlane);
+      for (let i = 0; i < entries.length; i++) {
+        const { r, color, radius } = entries[i];
+        const [rx, ry, rz] = r.q;
+        // Compute only the out-of-plane component first to reject off-plane points early.
+        const off = checkZ ? m02 * rx + m12 * ry + m22 * rz : m01 * rx + m11 * ry + m21 * rz;
+        const offPlane = Math.abs(off);
         if (offPlane > LIVE_SLICE_TOLERANCE) continue;
         visibleCount++;
-        const xy = projectQ(q3, props.plane);
-        if (
-          xy[0] < v.xmin - pad ||
-          xy[0] > v.xmax + pad ||
-          xy[1] < v.ymin - pad ||
-          xy[1] > v.ymax + pad
-        )
+        const lx = m00 * rx + m10 * ry + m20 * rz;
+        const ly = checkZ ? m01 * rx + m11 * ry + m21 * rz : off;
+        const lz = checkZ ? off : m02 * rx + m12 * ry + m22 * rz;
+        const px = plane === "radial" ? Math.hypot(lx, ly) : lx;
+        const py = plane === "xy" ? ly : lz;
+        if (px < v.xmin - pad || px > v.xmax + pad || py < v.ymin - pad || py > v.ymax + pad)
           continue;
-        ctx.fillStyle = phaseColor(props.sample, r.phase);
+        ctx.fillStyle = color;
         ctx.globalAlpha = 0.25 + 0.65 * (1 - offPlane / LIVE_SLICE_TOLERANCE);
         ctx.beginPath();
-        ctx.arc(
-          v.X(xy[0]),
-          v.Y(xy[1]),
-          Math.min(3.7, Math.max(1.5, 1.25 + 0.42 * Math.log10(1 + r.amplitude))),
-          0,
-          Math.PI * 2,
-        );
+        ctx.arc(v.X(px), v.Y(py), radius, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.globalAlpha = 1;
@@ -476,9 +492,9 @@ export function ReciprocalProjection(props: {
         }
       }
     }
-    const hovered = hover();
-    if (hovered?.kind === "reflection" && hovered.r !== props.selected) {
-      const p = framePixel(hovered.q);
+    const hovered = hoveredReflection();
+    if (hovered && hovered !== props.selected) {
+      const p = pixel(hovered.q);
       ctx.strokeStyle = "#435ea5";
       ctx.lineWidth = 1.5;
       ctx.beginPath();
@@ -546,7 +562,10 @@ export function ReciprocalProjection(props: {
     observer.observe(canvas);
     draw();
   });
-  onCleanup(() => observer?.disconnect());
+  onCleanup(() => {
+    observer?.disconnect();
+    cancelAnimationFrame(hoverFrame);
+  });
   createEffect(
     () => [
       background(),
@@ -560,7 +579,7 @@ export function ReciprocalProjection(props: {
       props.triangle,
       props.showTriangle,
       gesture(),
-      hover(),
+      hoveredReflection(),
       props.selected,
     ],
     () => draw(),
@@ -673,6 +692,9 @@ export function ReciprocalProjection(props: {
           const start = pointerPosition(e),
             inside = clampPoint(start);
           if (Math.hypot(inside[0] - start[0], inside[1] - start[1]) > 1) return;
+          cancelAnimationFrame(hoverFrame);
+          hoverFrame = 0;
+          pendingHover = undefined;
           setHover(undefined);
           canvas.setPointerCapture(e.pointerId);
           setGesture({ id: e.pointerId, start, end: start });
@@ -684,11 +706,27 @@ export function ReciprocalProjection(props: {
             setGesture({ ...g, end: clampPoint(pos) });
             return;
           }
-          if (e.pointerType !== "touch") updateHover(pos);
+          if (e.pointerType !== "touch") {
+            pendingHover = pos;
+            if (!hoverFrame) {
+              hoverFrame = requestAnimationFrame(() => {
+                hoverFrame = 0;
+                if (pendingHover && !gesture()) updateHover(pendingHover);
+              });
+            }
+          }
         }}
         onPointerUp={finish}
-        onPointerLeave={() => setHover(undefined)}
+        onPointerLeave={() => {
+          cancelAnimationFrame(hoverFrame);
+          hoverFrame = 0;
+          pendingHover = undefined;
+          setHover(undefined);
+        }}
         onPointerCancel={() => {
+          cancelAnimationFrame(hoverFrame);
+          hoverFrame = 0;
+          pendingHover = undefined;
           setGesture(undefined);
           setHover(undefined);
         }}

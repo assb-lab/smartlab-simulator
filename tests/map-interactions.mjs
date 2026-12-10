@@ -220,8 +220,9 @@ export async function checkMapInteractions(page) {
     (el) => Number(el.dataset.viewXmax) - Number(el.dataset.viewXmin),
   );
   const pBox = await profileCanvas.boundingBox();
+  const profileClean = await canvasFrame(profileCanvas);
   // Hovering the STO (200) peak (~46.47° in 10..100°) shows material, HKL and |F(hkl)|^2;
-  // hovering background (~35°) shows angle and intensity only.
+  // hovering background (~35°) shows angle and intensity only, with no stale trail left behind.
   const plotLeft = pBox.x + 51,
     plotWidth = pBox.width - 71;
   await page.mouse.move(plotLeft + ((46.47 - 10) / 90) * plotWidth, pBox.y + pBox.height * 0.45);
@@ -234,6 +235,13 @@ export async function checkMapInteractions(page) {
   await expect(profileTip).toContainText("2θ =");
   await expect(profileTip).toContainText("cps");
   await expect(profileTip).not.toContainText("|F(hkl)|²");
+  await page.mouse.move(pBox.x - 10, pBox.y - 10);
+  await expect(profileTip).toHaveCount(0);
+  assert.deepEqual(
+    await canvasFrame(profileCanvas),
+    profileClean,
+    "hovering the XRD profile must not leave residual vertical lines or markers",
+  );
   await page.mouse.move(pBox.x + pBox.width * 0.35, pBox.y + pBox.height * 0.5);
   await page.mouse.down();
   await page.mouse.move(pBox.x + pBox.width * 0.55, pBox.y + pBox.height * 0.5, { steps: 5 });
