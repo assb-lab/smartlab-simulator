@@ -81,13 +81,11 @@ try {
   const saved = JSON.parse(session);
   assert.equal(saved.scans.at(-1).data.length, 41);
   await page.getByLabel("測定モード").selectOption("height");
-  await page
-    .locator("input[type=file]")
-    .setInputFiles({
-      name: "session.json",
-      mimeType: "application/json",
-      buffer: Buffer.from(session),
-    });
+  await page.locator("input[type=file]").setInputFiles({
+    name: "session.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(session),
+  });
   await expect(page.locator(".readouts")).toContainText("34.564");
   await page.getByLabel("測定モード").selectOption("rsm");
   await page.getByLabel("点数", { exact: true }).fill("13");
@@ -102,6 +100,20 @@ try {
   await page.getByRole("button", { name: "ゴニオ", exact: true }).click();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.deepEqual(errors, []);
+  if (!process.env.SMARTLAB_TEST_URL) {
+    const { createServer } = await import("vite");
+    const dev = await createServer({ server: { host: "127.0.0.1", port: 0 }, logLevel: "error" });
+    try {
+      await dev.listen();
+      const { port } = dev.httpServer.address();
+      await page.goto("http://127.0.0.1:" + port);
+      await expect(page.locator(".stage canvas")).toBeVisible();
+      await expect(page.locator(".stage-msg")).toHaveCount(0, { timeout: 35000 });
+      assert.deepEqual(errors, []);
+    } finally {
+      await dev.close();
+    }
+  }
   console.log(
     "Chromium verified 3D model, camera views, axes, Si scan, HKL, RSM, CSV, session and mobile layout.",
   );

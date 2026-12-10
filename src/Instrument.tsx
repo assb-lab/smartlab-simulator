@@ -239,10 +239,16 @@ export function Instrument(props: {
     refresh();
     async function loadModel() {
       const response = await fetch(modelUrl);
-      if (!response.ok || !response.body) throw Error("装置モデルを読み込めません。");
-      const bytes = await new Response(
-        response.body.pipeThrough(new DecompressionStream("gzip")),
-      ).arrayBuffer();
+      if (!response.ok) throw Error("装置モデルを読み込めません。");
+      // Vite serves .gz with Content-Encoding in dev; embedded data URLs retain the gzip bytes.
+      const payload = await response.blob();
+      const magic = new Uint8Array(await payload.slice(0, 2).arrayBuffer());
+      const bytes =
+        magic[0] === 0x1f && magic[1] === 0x8b
+          ? await new Response(
+              payload.stream().pipeThrough(new DecompressionStream("gzip")),
+            ).arrayBuffer()
+          : await payload.arrayBuffer();
       const gltf = await new GLTFLoader().parseAsync(bytes, "");
       if (!alive) return;
       rig = bindRig(gltf.scene);
