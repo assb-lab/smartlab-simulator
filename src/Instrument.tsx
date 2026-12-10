@@ -480,7 +480,7 @@ export function Instrument(props: {
             len = direction.length();
           arrow.visible = showTriangle() && len > 1e-7;
           if (!arrow.visible) continue;
-          if (i === 0) arrow.position.copy(toThree(t.q));
+          if (i === 0) arrow.position.copy(toThree(t.centre));
           else arrow.position.set(0, 0, 0);
           arrow.setDirection(direction.normalize());
           arrow.setLength(len, Math.min(0.3, len * 0.25), Math.min(0.17, len * 0.13));
@@ -869,7 +869,7 @@ export function Instrument(props: {
                   checked={showTriangle()}
                   onChange={(e) => setShowTriangle(e.currentTarget.checked)}
                 />
-                散乱三角形
+                入射・出射・Q
               </label>
               <label>
                 <input

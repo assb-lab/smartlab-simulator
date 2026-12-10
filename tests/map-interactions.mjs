@@ -44,7 +44,7 @@ export async function checkMapInteractions(page) {
     legend = map.getByText("面外共面のブラインド領域");
   const projection = page.getByLabel("逆格子の投影"),
     wavelength = page.getByLabel("逆格子の波長");
-  const triangle = map.getByRole("checkbox", { name: "散乱三角形" });
+  const triangle = map.getByRole("checkbox", { name: "入射・出射・Q" });
   const select = page.getByLabel("逆格子の反射");
   await expect(legend).toBeVisible();
   await expect(projection).toHaveValue("xz");
@@ -109,9 +109,12 @@ export async function checkMapInteractions(page) {
       );
   await expect(inset.locator("line")).toHaveCount(3);
   const [ki, kf, q] = await vectors();
-  assert.deepEqual(ki.slice(2), kf.slice(2));
+  assert.deepEqual(ki.slice(2), kf.slice(0, 2));
   assert.deepEqual(q.slice(0, 2), kf.slice(0, 2));
-  assert.deepEqual(q.slice(2), ki.slice(0, 2));
+  for (const axis of [0, 1]) {
+    const delta = (v) => v[2 + axis] - v[axis];
+    assert.ok(Math.abs(delta(q) - (delta(kf) - delta(ki))) < 1e-8);
+  }
   await wavelength.selectOption("ka2");
   await expect.poll(async () => (await vectors())[1][2]).toBeLessThan(kf[2]);
   await triangle.uncheck();

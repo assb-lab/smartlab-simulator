@@ -81,7 +81,7 @@ test("relative scan trajectory, full coupled axis and RSM rows agree with motor 
   assert.deepEqual(projectQ([3, 4, 5], "xz"), [3, 5]);
 });
 
-test("exit wavevector starts at O, incident translates from Q, and Q lies on the Ewald sphere", () => {
+test("incident wavevector ends at O, exit wavevector starts at O, and Q lies on the Ewald sphere", () => {
   for (const wave of [K_ALPHA1, K_ALPHA2])
     for (const pose of [
       flat,

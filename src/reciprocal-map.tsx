@@ -63,14 +63,15 @@ function drawArrow(
 // in their actual scattering plane for the separate, angle-preserving diagram.
 function ScatteringPlane(props: { triangle: ScatteringTriangle }) {
   const scale = 11,
-    origin = [15, 61] as const;
+    origin = [50, 61] as const;
   const f = () => [origin[0] + props.triangle.k * scale, origin[1]];
-  const q = () => [
-    f()[0] - props.triangle.k * scale * Math.cos((props.triangle.angle * Math.PI) / 180),
-    f()[1] - props.triangle.k * scale * Math.sin((props.triangle.angle * Math.PI) / 180),
+  const source = () => [
+    origin[0] - props.triangle.k * scale * Math.cos((props.triangle.angle * Math.PI) / 180),
+    origin[1] - props.triangle.k * scale * Math.sin((props.triangle.angle * Math.PI) / 180),
   ];
+  const q = () => [f()[0] + source()[0] - origin[0], f()[1] + source()[1] - origin[1]];
   return (
-    <div class="scattering-inset" aria-label="実際の散乱面の散乱三角形">
+    <div class="scattering-inset" aria-label="散乱面の入射・出射・Qベクトル">
       <svg viewBox="0 0 141 77" role="img" aria-label="散乱面内の入射・出射・Qベクトル">
         <defs>
           {Object.entries(vectorColors).map(([key, color]) => (
@@ -87,10 +88,10 @@ function ScatteringPlane(props: { triangle: ScatteringTriangle }) {
           ))}
         </defs>
         <line
-          x1={q()[0]}
-          y1={q()[1]}
-          x2={f()[0]}
-          y2={f()[1]}
+          x1={source()[0]}
+          y1={source()[1]}
+          x2={origin[0]}
+          y2={origin[1]}
           stroke={vectorColors.incident}
           stroke-width="2"
           marker-end="url(#scat-head-incident)"
@@ -118,7 +119,7 @@ function ScatteringPlane(props: { triangle: ScatteringTriangle }) {
       </svg>
       <span>
         散乱面 · 散乱角 {props.triangle.angle.toFixed(2)}°
-        <small>Q∥ は面内成分の大きさ。三角形は散乱面に表示。</small>
+        <small>入射の終点と出射の始点が原点です。</small>
       </span>
     </div>
   );
@@ -399,7 +400,7 @@ export function ReciprocalProjection(props: {
         tip = pixel(t.q);
       if (props.plane !== "radial") {
         const f = pixel(t.outgoing);
-        drawArrow(ctx, tip, f, vectorColors.incident, "kᵢ", -1);
+        drawArrow(ctx, pixel(t.centre), o, vectorColors.incident, "kᵢ", -1);
         drawArrow(ctx, o, f, vectorColors.outgoing, "kf", 1);
       }
       drawArrow(ctx, o, tip, vectorColors.q, "Q", -1);
@@ -427,7 +428,8 @@ export function ReciprocalProjection(props: {
   onSettled(() => {
     observer = new ResizeObserver(() => {
       const rect = canvas.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) setSize([rect.width, rect.height]);
+      // During a panel switch, both chart margins can briefly exceed its layout box.
+      if (rect.width > 62 && rect.height > 55) setSize([rect.width, rect.height]);
     });
     observer.observe(canvas);
     draw();

@@ -18,7 +18,11 @@ try {
     acceptDownloads: true,
   });
   const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("pageerror", (error) => {
+    console.error("Browser error", error.stack);
+    errors.push(error.message);
+  });
+  page.on("crash", () => console.error("Chromium renderer crashed"));
   await page.goto(url);
   await expect(page.getByRole("heading", { name: "測定ワークスペース" })).toBeVisible();
   await expect(page.locator(".stage canvas")).toBeVisible();
