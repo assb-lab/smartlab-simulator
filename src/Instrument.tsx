@@ -22,9 +22,11 @@ import type { Spectrum } from "./intensity.ts";
 import {
   accessibleReflections,
   axisTrace,
+  coplanarBlind,
   measuredTrace,
   phaseColor,
   plannedTrace,
+  projectQ,
   qLimit,
   reflectionPose,
   type Projection,
@@ -132,6 +134,14 @@ export function Instrument(props: {
       }
     }
     return closest;
+  });
+  const selectionHint = createMemo(() => {
+    const r = selection();
+    if (!r || props.plan.optics.inPlane || projection() === "xy") return undefined;
+    const [x, z] = projectQ(r.q, projection());
+    if (coplanarBlind(x, z, wavelength()))
+      return "選択した反射の投影点は面外共面のブラインド領域内です。";
+    return undefined;
   });
   const axisPath = createMemo(() => (axisVisible() ? axisTrace(props.plan, wavelength()) : []));
   const scanPath = createMemo(() =>
@@ -395,7 +405,7 @@ export function Instrument(props: {
           : v === "optics"
             ? "入射光学系。" + opticalTrains[props.train].incident
             : v === "reciprocal"
-              ? "試料座標系の三次元逆格子マップ。ドラッグで回転"
+              ? "試料座標系の三次元逆格子マップ。ドラッグで回転、ホイールまたはピンチで拡大"
               : "SmartLab 3Dモデル。ドラッグで回転、ホイールで拡大",
       );
       if (instrument) instrument.visible = v !== "reciprocal";
@@ -895,6 +905,8 @@ export function Instrument(props: {
                 反射
                 <select
                   aria-label="逆格子の反射"
+                  aria-description={selectionHint()}
+                  title={selectionHint()}
                   value={points().indexOf(selection()!)}
                   onChange={(e) => setClicked(points()[Number(e.currentTarget.value)])}
                 >

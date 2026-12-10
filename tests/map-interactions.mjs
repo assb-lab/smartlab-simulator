@@ -132,6 +132,23 @@ export async function checkMapInteractions(page) {
   await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
   assert.notDeepEqual(overview, await stage.screenshot());
   await page.getByRole("button", { name: "逆格子3Dを縮小" }).click();
+  await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page
+    .getByRole("navigation", { name: "ワークスペース表示" })
+    .getByRole("button", { name: "装置", exact: true })
+    .click();
+  const xTag = page.locator(".stage").getByText("Qx", { exact: true });
+  await expect(xTag).toBeVisible();
+  const resized = await xTag.boundingBox();
+  await page.getByRole("button", { name: "視点リセット" }).click();
+  await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
+  const nativeAspect = await xTag.boundingBox();
+  assert.ok(
+    Math.hypot(resized.x - nativeAspect.x, resized.y - nativeAspect.y) < 1,
+    "responsive camera fit preserves manual magnification when switching to portrait",
+  );
+  await page.setViewportSize({ width: 1320, height: 960 });
 
   const touchContext = await page
     .context()
