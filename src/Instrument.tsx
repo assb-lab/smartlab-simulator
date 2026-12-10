@@ -85,6 +85,7 @@ export function Instrument(props: {
   movingDisabled?: boolean;
   view: View;
   onView: (v: View) => void;
+  onPlanError?: (msg: string) => void;
 }) {
   let host!: HTMLDivElement;
   const mount = () => props.mount ?? alignedMount;
@@ -178,6 +179,21 @@ export function Instrument(props: {
   );
   const scanPath = createMemo(() =>
     planVisible() ? plannedTrace(props.plan, wavelength(), mount()) : { rows: [], error: "" },
+  );
+  let lastPlanError = "";
+  createEffect(
+    () => (expanded() ? scanPath().error : ""),
+    (err) => {
+      if (err) {
+        if (err !== lastPlanError) {
+          lastPlanError = err;
+          untrack(() => props.onPlanError?.(`予定範囲を表示できません。${err}`));
+        }
+      } else if (lastPlanError) {
+        lastPlanError = "";
+        untrack(() => props.onPlanError?.(""));
+      }
+    },
   );
   const dataPath = createMemo(() =>
     dataVisible() && (wavelength() === K_ALPHA1 || props.pathSpectrum === "doublet")
@@ -963,7 +979,7 @@ export function Instrument(props: {
                 <strong>
                   {(() => {
                     const h = stageHover();
-                    return h ? `${phaseName(props.sample, h.r.phase)} (${h.r.hkl.join(" ")})` : "";
+                    return h ? `${phaseName(props.sample, h.r.phase)} ${h.r.hkl.join(" ")}` : "";
                   })()}
                 </strong>
               </div>
@@ -1105,7 +1121,11 @@ export function Instrument(props: {
                         ? "|Qz|"
                         : "|Qy|"
                     } ≤ ${LIVE_SLICE_TOLERANCE}） · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`
-                  : `上面反射 · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`}
+                  : projection() === "xz"
+                    ? `Qx–Qz 断面（|Qy| ≤ ${LIVE_SLICE_TOLERANCE}） · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`
+                    : projection() === "xy"
+                      ? `Qx–Qy 断面（|Qz| ≤ ${LIVE_SLICE_TOLERANCE}） · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`
+                      : `全方位投影 · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`}
               </span>
             </div>
             <div class="recip-plot">
@@ -1210,9 +1230,6 @@ export function Instrument(props: {
                 測定済み
               </label>
             </div>
-            {scanPath().error && (
-              <p class="recip-error">予定範囲を表示できません。{scanPath().error}</p>
-            )}
             <div class="recip-selection">
               <label>
                 反射
@@ -1225,7 +1242,7 @@ export function Instrument(props: {
                 >
                   {points().map((r, i) => (
                     <option value={i}>
-                      {phaseName(props.sample, r.phase)} ({r.hkl.join(" ")}) · Q (
+                      {phaseName(props.sample, r.phase)} {r.hkl.join(" ")} · Q (
                       {r.q.map((x) => (Math.abs(x) < 0.0005 ? 0 : x).toFixed(2)).join(", ")})
                     </option>
                   ))}

@@ -180,6 +180,20 @@ export function isOnOpticalPlane(
   return opticalPlaneDistance(qLab, plane, inPlaneOptics) <= tolerance;
 }
 
+/**
+ * Whether a specimen-frame reciprocal vector lies on the displayed 2D section:
+ * |Qy| <= tolerance for Qx–Qz, |Qz| <= tolerance for Qx–Qy, and all azimuths for Q∥–Qz.
+ */
+export function isOnSampleSection(
+  q: Vec,
+  plane: Projection,
+  tolerance = LIVE_SLICE_TOLERANCE,
+): boolean {
+  if (plane === "xz") return Math.abs(q[1]) <= tolerance;
+  if (plane === "xy") return Math.abs(q[2]) <= tolerance;
+  return true;
+}
+
 // In the upper coplanar section Qy = 0, an incident or exit direction runs
 // through the specimen when Q lies inside either circle of radius k centred at ±k.
 export function coplanarBlind(qx: number, qz: number, wavelength: number) {

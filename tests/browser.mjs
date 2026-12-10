@@ -220,7 +220,7 @@ try {
   await expect(page.locator(".stage-head")).toContainText("試料座標系");
   await page
     .getByLabel("逆格子の反射")
-    .selectOption({ label: "Si (4 0 0) · Q (0.00, 0.00, 4.63)" });
+    .selectOption({ label: "Si 4 0 0 · Q (0.00, 0.00, 4.63)" });
   await page.getByRole("button", { name: "反射位置へ移動" }).click();
   await expect(page.locator(".readouts")).toContainText("34.564", { timeout: 20000 });
   await page.getByRole("button", { name: "HKL", exact: true }).click();

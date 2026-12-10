@@ -24,6 +24,7 @@ import {
   coplanarBlind,
   identifyPeak,
   isOnOpticalPlane,
+  isOnSampleSection,
   isSampleHorizontal,
   measuredTrace,
   plannedTrace,
@@ -220,6 +221,16 @@ test("Live lab-frame mode rotates 3D reciprocal lattice points with sample axes 
     isOnOpticalPlane(toReciprocalFrame(si022.q, { ...flat, chi: 10 }, "lab"), "xy", true),
     false,
   );
+
+  // Sample-frame planar sections: Qx-Qz shows only |Qy| <= tol; Qx-Qy shows only |Qz| <= tol; radial keeps all.
+  assert.equal(isOnSampleSection(si400.q, "xz"), true);
+  assert.equal(isOnSampleSection(si02m2.q, "xz"), true);
+  assert.equal(isOnSampleSection(si022.q, "xz"), false); // Qy != 0 (out of Qx-Qz plane)
+  assert.equal(isOnSampleSection(si220.q, "xz"), false); // Qy != 0 (out of Qx-Qz plane)
+  assert.equal(isOnSampleSection(si022.q, "xy"), true);
+  assert.equal(isOnSampleSection(si400.q, "xy"), false); // Qz != 0 (out of Qx-Qy plane)
+  assert.equal(isOnSampleSection(si022.q, "radial"), true);
+  assert.equal(isOnSampleSection(si400.q, "radial"), true);
 });
 
 test("reflections carry |F(hkl)|^2 and identifyPeak resolves Bragg peaks vs background", () => {

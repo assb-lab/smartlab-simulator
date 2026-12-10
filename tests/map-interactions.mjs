@@ -97,27 +97,47 @@ export async function checkMapInteractions(page) {
   await page.getByRole("button", { name: /停止/ }).click();
   await map.getByRole("button", { name: "全範囲に戻す" }).click();
   await expect.poll(() => viewWidth(canvas)).toBe(full);
-  // Click a reflection far from the default projection. Overlapping domain
-  // indices can differ, so assert its displayed Qx/Qz instead of a fixed index.
-  const reflection = await select.evaluate((el) => {
+  // Click an in-plane Qx-Qz reflection far from the default projection (|Qy| <= 0.06).
+  // Off-plane reflections (|Qy| > 0.06) must NOT appear on the sample-frame Qx-Qz section.
+  const xzSampleCount = Number(await canvas.getAttribute("data-visible-count"));
+  const { onPlane: reflection, offPlane } = await select.evaluate((el) => {
     const parse = (choice) =>
       choice.textContent
         .match(/· Q \(([^)]+)\)/)[1]
         .split(", ")
         .map(Number);
     const initial = parse(el.selectedOptions[0]);
-    return Array.from(el.options, parse).find(
-      ([x, , z]) => Math.abs(x - initial[0]) > 2 && z > 1 && z < 5,
+    const list = Array.from(el.options, parse);
+    const onPlane = list.find(
+      ([x, y, z]) => Math.abs(y) <= 0.06 && Math.abs(x - initial[0]) > 2 && z > 1 && z < 5,
     );
+    const offPlane = list.find(
+      ([x, y, z]) =>
+        Math.abs(y) > 1 &&
+        z > 1 &&
+        z < 5 &&
+        !list.some(
+          ([ox, oy, oz]) => Math.abs(oy) <= 0.06 && Math.hypot(ox - x, oz - z) < 0.5,
+        ),
+    );
+    return { onPlane, offPlane };
   });
   assert.ok(reflection);
+  assert.ok(offPlane);
   const point = await coordinates(canvas, reflection[0], reflection[2]);
-  // Hovering a lattice point shows phase, HKL and |F(hkl)|^2; hovering empty space shows coordinates.
+  // Hovering a lattice point shows phase, reflection indices without parentheses, and |F(hkl)|^2;
+  // hovering an off-plane Q position or empty space shows coordinates only.
   await page.mouse.move(point.x, point.y);
   const mapTip = map.locator(".hover-tip");
   await expect(mapTip).toBeVisible();
-  await expect(mapTip).toContainText("Si (");
+  await expect(mapTip).toContainText(/Si -?\d+ -?\d+ -?\d+/);
+  await expect(mapTip).not.toContainText("Si (");
   await expect(mapTip).toContainText("|F(hkl)|²");
+  const offPlaneSpot = await coordinates(canvas, offPlane[0], offPlane[2]);
+  await page.mouse.move(offPlaneSpot.x, offPlaneSpot.y);
+  await expect(mapTip).toBeVisible();
+  await expect(mapTip).toContainText("Qx =");
+  await expect(mapTip).not.toContainText("|F(hkl)|²");
   const emptySpot = await coordinates(canvas, -5.5, 5.5);
   await page.mouse.move(emptySpot.x, emptySpot.y);
   await expect(mapTip).toBeVisible();
@@ -171,8 +191,12 @@ export async function checkMapInteractions(page) {
 
   // Verify Live mode (lab-frame 3D rotation & optical-plane slicing) in both 2D and 3D views.
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
-  await projection.selectOption("xy");
+  await projection.selectOption("radial");
   const allCount = Number(await canvas.getAttribute("data-visible-count"));
+  assert.ok(xzSampleCount > 0 && xzSampleCount < allCount, "sample-frame xz shows only Qy=0 peaks");
+  await projection.selectOption("xy");
+  const xySampleCount = Number(await canvas.getAttribute("data-visible-count"));
+  assert.ok(xySampleCount > 0 && xySampleCount < allCount, "sample-frame xy shows only Qz=0 peaks");
   await map.getByRole("button", { name: "Live", exact: true }).click();
   await expect(canvas).toHaveAttribute("data-frame", "lab");
   await expect(page.locator(".stage-head")).toContainText("実験室座標系（Live）");
@@ -228,7 +252,8 @@ export async function checkMapInteractions(page) {
   await page.mouse.move(plotLeft + ((46.47 - 10) / 90) * plotWidth, pBox.y + pBox.height * 0.45);
   const profileTip = profile.locator(".hover-tip");
   await expect(profileTip).toBeVisible();
-  await expect(profileTip).toContainText("STO (2 0 0)");
+  await expect(profileTip).toContainText("STO 2 0 0");
+  await expect(profileTip).not.toContainText("STO (2 0 0)");
   await expect(profileTip).toContainText("|F(hkl)|²");
   await page.mouse.move(plotLeft + ((35 - 10) / 90) * plotWidth, pBox.y + pBox.height * 0.55);
   await expect(profileTip).toBeVisible();
@@ -306,6 +331,48 @@ export async function checkMapInteractions(page) {
   );
   await toast.getByRole("button", { name: "エラーを閉じる" }).click();
   await expect(toast).toHaveCount(0);
+
+  // Verify coupled axis controls (2θ/θ, 2θ/ω, 2θχ/φ) and planned-trace error toast.
+  await page.getByLabel("アームの操作座標").selectOption("coupled");
+  await page.locator("#coupled-2theta-theta").fill("40");
+  await page.locator("#coupled-2theta-theta").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(page.locator("#axis-omega")).toHaveValue("20");
+  await page.locator("#axis-omega").fill("22");
+  await page.locator("#axis-omega").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.locator("#coupled-2theta-omega").fill("44");
+  await page.locator("#coupled-2theta-omega").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(page.locator("#axis-omega")).toHaveValue("24");
+  await page.locator("#coupled-2thetachi-phi").fill("20");
+  await page.locator("#coupled-2thetachi-phi").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(page.locator("#axis-phi")).toHaveValue("10");
+  await page.locator("#coupled-2thetachi-phi").fill("0");
+  await page.locator("#coupled-2thetachi-phi").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  // Trigger planned-trace θd limit error via a valid ω offset (twoTheta=40, omega=35 → θd=-10° at 2θ=10°)
+  // and verify it surfaces as a toast (no inline .recip-error).
+  await page.getByLabel("アームの操作座標").selectOption("scan");
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
+  await page.locator("#axis-twoTheta").fill("40");
+  await page.locator("#axis-twoTheta").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.locator("#axis-omega").fill("35");
+  await page.locator("#axis-omega").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(page.locator(".recip-error")).toHaveCount(0);
+  await expect(toast).toBeVisible();
+  await expect(toast).toContainText("予定範囲を表示できません。");
+  await expect(toast).toContainText("受光アーム θd = 2θ − ω がモデル範囲");
+  await page.getByLabel("アームの操作座標").selectOption("coupled");
+  await page.locator("#coupled-2theta-theta").fill("46.472");
+  await page.locator("#coupled-2theta-theta").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(toast).toHaveCount(0);
+  await page.getByLabel("アームの操作座標").selectOption("scan");
+
   await page.getByRole("button", { name: "逆格子", exact: true }).click();
   await page.getByRole("button", { name: "視点リセット" }).click();
   await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();

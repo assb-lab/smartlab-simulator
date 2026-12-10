@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   geometry,
+  coupledPose,
   flat,
   rad,
   sampleToLab,
@@ -186,4 +187,20 @@ test("Parratt reflectivity and knife-edge illumination respond to angle and heig
     const halfBeam = intensity({ ...flat, z: Z_HALF_CUT }, s, "ka1");
     close(halfBeam / fullBeam, 0.5, 0.01);
   }
+});
+
+test("coupledPose implements 2θ/θ symmetric, 2θ/ω offset-preserving, and 2θχ/φ in-plane moves", () => {
+  const base = { ...flat, twoTheta: 40, omega: 25, twoThetaChi: 30, phi: 18 };
+  const sym = coupledPose("twoThetaTheta", 50, base);
+  close(sym.twoTheta, 50);
+  close(sym.omega, 25);
+  close(sym.twoThetaChi, 30);
+
+  const om = coupledPose("twoThetaOmega", 50, base);
+  close(om.twoTheta, 50);
+  close(om.omega, 30); // preserves +5° offset (25 - 40/2)
+
+  const ip = coupledPose("twoThetaChiPhi", 44, base);
+  close(ip.twoThetaChi, 44);
+  close(ip.phi, 25); // 18 + (44 - 30) / 2
 });

@@ -13,6 +13,7 @@ import {
 import {
   formatStructureFactor,
   isOnOpticalPlane,
+  isOnSampleSection,
   LIVE_SLICE_TOLERANCE,
   phaseColor,
   projectQ,
@@ -238,9 +239,12 @@ export function ReciprocalProjection(props: {
       radius: Math.min(3.7, Math.max(1.5, 1.25 + 0.42 * Math.log10(1 + r.amplitude))),
     })),
   );
-  const projected = createMemo(() =>
-    latticeEntries().map((entry) => ({ ...entry, xy: projectQ(entry.r.q, props.plane) })),
-  );
+  const projected = createMemo(() => {
+    const plane = props.plane;
+    return latticeEntries()
+      .filter((entry) => isOnSampleSection(entry.r.q, plane))
+      .map((entry) => ({ ...entry, xy: projectQ(entry.r.q, plane) }));
+  });
   let observer: ResizeObserver | undefined;
   let hoverFrame = 0,
     pendingHover: Pixel | undefined,
@@ -459,7 +463,7 @@ export function ReciprocalProjection(props: {
         canvas.dataset.visibleCount = countText;
       }
     } else {
-      const countText = String(props.lattice.length);
+      const countText = String(projected().length);
       if (countText !== lastVisibleCount) {
         lastVisibleCount = countText;
         canvas.dataset.visibleCount = countText;
@@ -521,7 +525,10 @@ export function ReciprocalProjection(props: {
     }
     if (props.selected) {
       const selectedQ = rot ? applyRotation(rot, props.selected.q) : props.selected.q;
-      if (!rot || isOnOpticalPlane(selectedQ, plane, Boolean(props.inPlaneOptics))) {
+      const visible = rot
+        ? isOnOpticalPlane(selectedQ, plane, Boolean(props.inPlaneOptics))
+        : isOnSampleSection(selectedQ, plane);
+      if (visible) {
         const p = framePixel(selectedQ);
         ctx.strokeStyle = "#173c56";
         ctx.lineWidth = 1.6;
@@ -529,7 +536,7 @@ export function ReciprocalProjection(props: {
         ctx.arc(...p, 7, 0, 2 * Math.PI);
         ctx.stroke();
         const label =
-          phaseName(props.sample, props.selected.phase) + " (" + props.selected.hkl.join(" ") + ")";
+          phaseName(props.sample, props.selected.phase) + " " + props.selected.hkl.join(" ");
         ctx.font = "600 11px system-ui, sans-serif";
         const width = ctx.measureText(label).width;
         const tx = p[0] + width + 13 > v.X(v.xmax) ? p[0] - width - 10 : p[0] + 10;
@@ -813,7 +820,7 @@ export function ReciprocalProjection(props: {
             />
             <strong>
               {hover()?.kind === "reflection"
-                ? `${phaseName(props.sample, (hover() as Extract<MapHover, { kind: "reflection" }>).r.phase)} (${(hover() as Extract<MapHover, { kind: "reflection" }>).r.hkl.join(" ")})`
+                ? `${phaseName(props.sample, (hover() as Extract<MapHover, { kind: "reflection" }>).r.phase)} ${(hover() as Extract<MapHover, { kind: "reflection" }>).r.hkl.join(" ")}`
                 : ""}
             </strong>
           </div>

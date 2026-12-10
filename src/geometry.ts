@@ -35,6 +35,22 @@ export const axes = {
 } as const;
 export type Axis = keyof typeof axes;
 export type Pose = Record<Axis, number>;
+export type CoupledAxis = "twoThetaTheta" | "twoThetaOmega" | "twoThetaChiPhi";
+export function coupledPose(kind: CoupledAxis, value: number, base: Pose): Pose {
+  if (kind === "twoThetaTheta")
+    return { ...base, twoTheta: value, omega: Number((value / 2).toFixed(6)) };
+  if (kind === "twoThetaOmega")
+    return {
+      ...base,
+      twoTheta: value,
+      omega: Number((base.omega + (value - base.twoTheta) / 2).toFixed(6)),
+    };
+  return {
+    ...base,
+    twoThetaChi: value,
+    phi: Number((base.phi + (value - base.twoThetaChi) / 2).toFixed(6)),
+  };
+}
 /** Nominal Z position (mm) where the specimen surface bisects the direct beam. */
 export const Z_HALF_CUT = 1;
 export interface SampleMount {

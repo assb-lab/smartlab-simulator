@@ -689,7 +689,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
                   const sc = props.scan;
                   const suffix =
                     sc.spectrum === "doublet" ? (p.line === "ka1" ? " · Kα₁" : " · Kα₂") : "";
-                  return `${phaseName(sc.sample, p.reflection.phase)} (${p.reflection.hkl.join(" ")})${suffix}`;
+                  return `${phaseName(sc.sample, p.reflection.phase)} ${p.reflection.hkl.join(" ")}${suffix}`;
                 })()}
               </strong>
             </div>

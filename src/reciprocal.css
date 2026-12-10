@@ -111,11 +111,6 @@
 .recip-selection button {
   padding: 4px 10px;
 }
-.recip-error {
-  color: #853d20;
-  font-size: 12px;
-  padding: 5px 15px;
-}
 @media (max-width: 600px) {
   .recip-tools,
   .recip-paths,

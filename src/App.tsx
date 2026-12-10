@@ -2,10 +2,12 @@ import { createMemo, createSignal, onCleanup } from "solid-js";
 import {
   alignedMount,
   axes,
+  coupledPose,
   flat,
   geometry,
   K_ALPHA1,
   type Axis,
+  type CoupledAxis,
   type Pose,
   type SampleMount,
   type Vec,
@@ -127,13 +129,14 @@ export function App() {
   const [message, setMessage] = createSignal("wa で現在位置を確認できます。");
   const [command, setCommand] = createSignal("");
   const [jog, setJog] = createSignal(0.1);
-  const [physical, setPhysical] = createSignal(false);
+  const [axisMode, setAxisMode] = createSignal<"scan" | "physical" | "coupled">("scan");
   const [speed, setSpeed] = createSignal(120);
   const controlPose = () => (busy() ? pose() : destination());
   const draftPlan = createMemo(() => (busy() ? plan() : { ...plan(), base: destination() }));
   let dialog!: HTMLDialogElement, importFile!: HTMLInputElement;
   let frame = 0;
   let errorTimer: number | undefined;
+  let lastPlanToast = "";
   const [toastSeq, setToastSeq] = createSignal(0);
   function showError(msg: string) {
     window.clearTimeout(errorTimer);
@@ -146,6 +149,17 @@ export function App() {
   function clearError() {
     window.clearTimeout(errorTimer);
     setError("");
+  }
+  function handlePlanError(msg: string) {
+    if (msg) {
+      lastPlanToast = msg;
+      showError(msg);
+    } else if (lastPlanToast && error() === lastPlanToast) {
+      lastPlanToast = "";
+      clearError();
+    } else {
+      lastPlanToast = "";
+    }
   }
   onCleanup(() => {
     cancelAnimationFrame(frame);
@@ -389,6 +403,20 @@ export function App() {
       if (!key) throw Error("未知の軸です。");
       return key;
     };
+    const coupledAliases: Record<string, CoupledAxis> = {
+      "2θ/θ": "twoThetaTheta",
+      "2theta/theta": "twoThetaTheta",
+      "tth/th": "twoThetaTheta",
+      "2θ/ω": "twoThetaOmega",
+      "2theta/omega": "twoThetaOmega",
+      "tth/om": "twoThetaOmega",
+      "2θχ/φ": "twoThetaChiPhi",
+      "2θχ/Φ": "twoThetaChiPhi",
+      "2thetachi/phi": "twoThetaChiPhi",
+      "tthchi/phi": "twoThetaChiPhi",
+    };
+    const coupledAxis = (name: string): CoupledAxis | undefined =>
+      coupledAliases[name] ?? coupledAliases[name?.toLowerCase()];
     if (op === "wa") {
       setMessage(axisKeys.map((k) => axes[k].symbol + " " + format(pose()[k])).join("  "));
       return;
@@ -399,10 +427,17 @@ export function App() {
     }
     if (op === "mv" || op === "mvr") {
       if (args.length < 2 || args.length % 2) throw Error("mv 軸名 位置 [軸名 位置 …]");
-      const p = { ...destination() };
+      let p = { ...destination() };
       for (let i = 0; i < args.length; i += 2) {
-        const k = axis(args[i]);
-        p[k] = (op === "mvr" ? p[k] : 0) + n(i + 1);
+        const coupled = coupledAxis(args[i]);
+        if (coupled) {
+          const primary: Axis = coupled === "twoThetaChiPhi" ? "twoThetaChi" : "twoTheta";
+          const target = (op === "mvr" ? p[primary] : 0) + n(i + 1);
+          p = coupledPose(coupled, target, p);
+        } else {
+          const k = axis(args[i]);
+          p[k] = (op === "mvr" ? p[k] : 0) + n(i + 1);
+        }
       }
       move(p);
       setMessage("目標位置 · " + command());
@@ -571,6 +606,50 @@ export function App() {
           }}
         />
         <button class="jog" aria-label={symbol + " 増加"} onClick={() => moveArm(angle() + jog())}>
+          +
+        </button>
+      </div>
+    );
+  }
+  function coupledField(kind: CoupledAxis, id: string, symbol: string, label: string) {
+    const primary: Axis = kind === "twoThetaChiPhi" ? "twoThetaChi" : "twoTheta";
+    const angle = () => controlPose()[primary];
+    const moveCoupled = (value: number) =>
+      attempt(() => {
+        move(coupledPose(kind, value, destination()));
+      });
+    return (
+      <div class="motor-row coupled-row">
+        <label for={id}>
+          <strong>{symbol}</strong>
+          <span>{label}</span>
+        </label>
+        <button
+          class="jog"
+          aria-label={symbol + " 減少"}
+          onClick={() => moveCoupled(Number((destination()[primary] - jog()).toFixed(6)))}
+        >
+          −
+        </button>
+        <input
+          id={id}
+          aria-label={symbol + " " + label}
+          type="number"
+          step="any"
+          value={Number(angle().toFixed(5))}
+          onChange={(e) => {
+            const el = e.currentTarget;
+            moveCoupled(el.valueAsNumber);
+            queueMicrotask(() => {
+              el.value = String(Number(angle().toFixed(5)));
+            });
+          }}
+        />
+        <button
+          class="jog"
+          aria-label={symbol + " 増加"}
+          onClick={() => moveCoupled(Number((destination()[primary] + jog()).toFixed(6)))}
+        >
           +
         </button>
       </div>
@@ -765,11 +844,14 @@ export function App() {
                       <label>
                         <select
                           aria-label="アームの操作座標"
-                          value={physical() ? "physical" : "scan"}
-                          onChange={(e) => setPhysical(e.currentTarget.value === "physical")}
+                          value={axisMode()}
+                          onChange={(e) =>
+                            setAxisMode(e.currentTarget.value as "scan" | "physical" | "coupled")
+                          }
                         >
                           <option value="scan">測定軸 ω / 2θ</option>
                           <option value="physical">実アーム θs / θd</option>
+                          <option value="coupled">連動 2θ/θ・2θ/ω・2θχ/φ</option>
                         </select>
                       </label>
                       <label>
@@ -781,18 +863,31 @@ export function App() {
                         </select>
                       </label>
                     </div>
-                    {physical() ? (
+                    {axisMode() === "physical" ? (
                       <>
                         {armField(true)}
                         {armField(false)}
+                        {axisKeys.slice(2).map(motorField)}
+                      </>
+                    ) : axisMode() === "coupled" ? (
+                      <>
+                        {coupledField("twoThetaTheta", "coupled-2theta-theta", "2θ/θ", "面外対称")}
+                        {coupledField("twoThetaOmega", "coupled-2theta-omega", "2θ/ω", "面外連動")}
+                        {coupledField(
+                          "twoThetaChiPhi",
+                          "coupled-2thetachi-phi",
+                          "2θχ/φ",
+                          "面内連動",
+                        )}
+                        {(["omega", "phi", "chi", "z", "rx", "ry"] as const).map(motorField)}
                       </>
                     ) : (
                       <>
                         {motorField("omega")}
                         {motorField("twoTheta")}
+                        {axisKeys.slice(2).map(motorField)}
                       </>
                     )}
-                    {axisKeys.slice(2).map(motorField)}
                     <p class="hint">角度は °、Z は mm</p>
                   </>
                 )}
@@ -949,8 +1044,8 @@ export function App() {
                       </li>
                       <li>
                         <strong>
-                          3. 基板の軸立て（{workflowSubstrate().phaseLabel} (
-                          {workflowSubstrate().hkl.join(" ")})）
+                          3. 基板の軸立て（{workflowSubstrate().phaseLabel}{" "}
+                          {workflowSubstrate().hkl.join(" ")}）
                         </strong>
                         <p>2θ={workflowSubstrate().twoTheta.toFixed(2)}° で ω・Rx を合わせます。</p>
                         <div class="workflow-actions">
@@ -1030,7 +1125,7 @@ export function App() {
                         <p>
                           {workflowSelectedFilmAngle() !== undefined
                             ? `選択点 2θ=${workflowSelectedFilmAngle()!.toFixed(3)}° で ω 走査`
-                            : `${workflowFilm().phaseLabel} (${workflowFilm().hkl.join(" ")}) · 2θ=${workflowFilm().twoTheta.toFixed(2)}°`}
+                            : `${workflowFilm().phaseLabel} ${workflowFilm().hkl.join(" ")} · 2θ=${workflowFilm().twoTheta.toFixed(2)}°`}
                         </p>
                         <div class="workflow-actions">
                           <button
@@ -1125,6 +1220,7 @@ export function App() {
               path={current().sample === sample() ? current().data : []}
               view={view()}
               onView={setView}
+              onPlanError={handlePlanError}
             />
             <div class="readouts card">
               {(
@@ -1242,7 +1338,8 @@ export function App() {
             水平試料を基準に、線源は θs = ω、受光アームは θd = 2θ − ω で動きます。面内軸 2θχ
             は受光アームに載ります。2θ = ω にすると受光軌道が水平になります。面内連動では Δφ = Δ2θχ
             / 2 です。試料高さ Z の既定半割り位置は 1.000 mm です。逆格子マップの Live
-            モードでは、3D 逆格子点を保持したまま試料の回転（φ・χ・Rx・Ry）に連動して回転させ、光学面に乗っているピークのみを表示します。
+            モードでは、3D 逆格子点を保持したまま試料の回転（φ・χ・Rx・Ry）に連動して回転させ、光学面に乗っているピークのみを表示します。試料基準の
+            Qx–Qz / Qx–Qy マップでも各断面に乗っている反射のみを表示します。
           </p>
           <h3>薄膜用ステージ</h3>
           <p>
