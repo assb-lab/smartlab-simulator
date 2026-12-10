@@ -42,6 +42,7 @@ export interface Reflection {
   hkl: Vec;
   q: Vec;
   amplitude: number;
+  fSquared: number;
   thickness: number;
 }
 const presetCatalogs = new Map<string, Reflection[]>();
@@ -72,6 +73,7 @@ export function reflections(sample: Sample) {
               hkl,
               q: rotZ(q, 90 * d),
               amplitude,
+              fSquared: f2,
               thickness: cr.thickness,
             });
         }

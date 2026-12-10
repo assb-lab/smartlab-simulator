@@ -97,21 +97,52 @@ export async function checkMapInteractions(page) {
   await page.getByRole("button", { name: /停止/ }).click();
   await map.getByRole("button", { name: "全範囲に戻す" }).click();
   await expect.poll(() => viewWidth(canvas)).toBe(full);
-  // Click a reflection far from the default projection. Overlapping domain
-  // indices can differ, so assert its displayed Qx/Qz instead of a fixed index.
-  const reflection = await select.evaluate((el) => {
+  // Click an in-plane Qx-Qz reflection far from the default projection (|Qy| <= 0.06).
+  // Off-plane reflections (|Qy| > 0.06) must NOT appear on the sample-frame Qx-Qz section.
+  const xzSampleCount = Number(await canvas.getAttribute("data-visible-count"));
+  const { onPlane: reflection, offPlane } = await select.evaluate((el) => {
     const parse = (choice) =>
       choice.textContent
         .match(/· Q \(([^)]+)\)/)[1]
         .split(", ")
         .map(Number);
     const initial = parse(el.selectedOptions[0]);
-    return Array.from(el.options, parse).find(
-      ([x, , z]) => Math.abs(x - initial[0]) > 2 && z > 1 && z < 5,
+    const list = Array.from(el.options, parse);
+    const onPlane = list.find(
+      ([x, y, z]) => Math.abs(y) <= 0.06 && Math.abs(x - initial[0]) > 2 && z > 1 && z < 5,
     );
+    const offPlane = list.find(
+      ([x, y, z]) =>
+        Math.abs(y) > 1 &&
+        z > 1 &&
+        z < 5 &&
+        !list.some(
+          ([ox, oy, oz]) => Math.abs(oy) <= 0.06 && Math.hypot(ox - x, oz - z) < 0.5,
+        ),
+    );
+    return { onPlane, offPlane };
   });
   assert.ok(reflection);
+  assert.ok(offPlane);
   const point = await coordinates(canvas, reflection[0], reflection[2]);
+  // Hovering a lattice point shows phase, reflection indices without parentheses, and |F(hkl)|^2;
+  // hovering an off-plane Q position or empty space shows coordinates only.
+  await page.mouse.move(point.x, point.y);
+  const mapTip = map.locator(".hover-tip");
+  await expect(mapTip).toBeVisible();
+  await expect(mapTip).toContainText(/Si -?\d+ -?\d+ -?\d+/);
+  await expect(mapTip).not.toContainText("Si (");
+  await expect(mapTip).toContainText("|F(hkl)|²");
+  const offPlaneSpot = await coordinates(canvas, offPlane[0], offPlane[2]);
+  await page.mouse.move(offPlaneSpot.x, offPlaneSpot.y);
+  await expect(mapTip).toBeVisible();
+  await expect(mapTip).toContainText("Qx =");
+  await expect(mapTip).not.toContainText("|F(hkl)|²");
+  const emptySpot = await coordinates(canvas, -5.5, 5.5);
+  await page.mouse.move(emptySpot.x, emptySpot.y);
+  await expect(mapTip).toBeVisible();
+  await expect(mapTip).toContainText("Qx =");
+  await expect(mapTip).not.toContainText("|F(hkl)|²");
   await page.mouse.click(point.x, point.y);
   await expect.poll(() => select.inputValue()).not.toBe(selectedBefore);
   const toggled = await canvasFrame(canvas);
@@ -157,6 +188,195 @@ export async function checkMapInteractions(page) {
   assert.notDeepEqual(overview, await canvasFrame(stage));
   await page.getByRole("button", { name: "逆格子3Dを縮小" }).click();
   await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
+
+  // Verify Live mode (lab-frame 3D rotation & optical-plane slicing) in both 2D and 3D views.
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
+  await projection.selectOption("radial");
+  const allCount = Number(await canvas.getAttribute("data-visible-count"));
+  assert.ok(xzSampleCount > 0 && xzSampleCount < allCount, "sample-frame xz shows only Qy=0 peaks");
+  await projection.selectOption("xy");
+  const xySampleCount = Number(await canvas.getAttribute("data-visible-count"));
+  assert.ok(xySampleCount > 0 && xySampleCount < allCount, "sample-frame xy shows only Qz=0 peaks");
+  await map.getByRole("button", { name: "Live", exact: true }).click();
+  await expect(canvas).toHaveAttribute("data-frame", "lab");
+  await expect(page.locator(".stage-head")).toContainText("実験室座標系（Live）");
+  const liveXyCount = Number(await canvas.getAttribute("data-visible-count"));
+  assert.ok(liveXyCount > 0 && liveXyCount < allCount, "Live xy shows only in-plane peaks");
+  const live2dBefore = await canvasFrame(canvas);
+  const live3dBefore = await canvasFrame(stage);
+  await page.getByLabel("φ 試料面内回転", { exact: true }).fill("35");
+  await page.getByLabel("φ 試料面内回転", { exact: true }).press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  assert.notDeepEqual(live2dBefore, await canvasFrame(canvas));
+  assert.notDeepEqual(live3dBefore, await canvasFrame(stage));
+  await projection.selectOption("xz");
+  await expect(legend).toBeVisible();
+  await expect(map).toContainText("光学面上（|Qy|");
+  // At phi=35°, most off-axis peaks are off the Qy=0 optical plane; rotating to phi=45° brings {220}/{111} onto it.
+  const liveXzPhi35 = Number(await canvas.getAttribute("data-visible-count"));
+  await page.getByLabel("φ 試料面内回転", { exact: true }).fill("45");
+  await page.getByLabel("φ 試料面内回転", { exact: true }).press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  const liveXzPhi45 = Number(await canvas.getAttribute("data-visible-count"));
+  assert.ok(liveXzPhi45 > liveXzPhi35 && liveXzPhi45 < allCount, "phi=45 brings peaks onto Qy=0");
+  await page.getByLabel("χ 試料傾斜", { exact: true }).fill("20");
+  await page.getByLabel("χ 試料傾斜", { exact: true }).press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(legend).toBeHidden();
+  await map.getByRole("button", { name: "試料基準", exact: true }).click();
+  await expect(canvas).toHaveAttribute("data-frame", "sample");
+  await page.getByLabel("χ 試料傾斜", { exact: true }).fill("0");
+  await page.getByLabel("χ 試料傾斜", { exact: true }).press("Enter");
+  await page.getByLabel("φ 試料面内回転", { exact: true }).fill("0");
+  await page.getByLabel("φ 試料面内回転", { exact: true }).press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+
+  // Verify 1D diffraction profile drag-to-zoom on default 10–100° 2θ/ω profile.
+  await page.getByLabel("試料", { exact: true }).selectOption("film");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  const profile = page.locator(".profile"),
+    profileCanvas = profile.locator("canvas");
+  await expect(page.getByLabel("開始 (°)", { exact: true })).toHaveValue("10");
+  await expect(page.getByLabel("終了 (°)", { exact: true })).toHaveValue("100");
+  await expect(page.getByLabel("ステップ (°)", { exact: true })).toHaveValue("0.02");
+  await expect(page.getByLabel("スピード (°/min)", { exact: true })).toHaveValue("3");
+  const full1dSpan = await profileCanvas.evaluate(
+    (el) => Number(el.dataset.viewXmax) - Number(el.dataset.viewXmin),
+  );
+  const pBox = await profileCanvas.boundingBox();
+  const profileClean = await canvasFrame(profileCanvas);
+  // Hovering the STO (200) peak (~46.47° in 10..100°) shows material, HKL and |F(hkl)|^2;
+  // hovering background (~35°) shows angle and intensity only, with no stale trail left behind.
+  const plotLeft = pBox.x + 51,
+    plotWidth = pBox.width - 71;
+  await page.mouse.move(plotLeft + ((46.47 - 10) / 90) * plotWidth, pBox.y + pBox.height * 0.45);
+  const profileTip = profile.locator(".hover-tip");
+  await expect(profileTip).toBeVisible();
+  await expect(profileTip).toContainText("STO 2 0 0");
+  await expect(profileTip).not.toContainText("STO (2 0 0)");
+  await expect(profileTip).toContainText("|F(hkl)|²");
+  await page.mouse.move(plotLeft + ((35 - 10) / 90) * plotWidth, pBox.y + pBox.height * 0.55);
+  await expect(profileTip).toBeVisible();
+  await expect(profileTip).toContainText("2θ =");
+  await expect(profileTip).toContainText("cps");
+  await expect(profileTip).not.toContainText("|F(hkl)|²");
+  await page.mouse.move(pBox.x - 10, pBox.y - 10);
+  await expect(profileTip).toHaveCount(0);
+  assert.deepEqual(
+    await canvasFrame(profileCanvas),
+    profileClean,
+    "hovering the XRD profile must not leave residual vertical lines or markers",
+  );
+  await page.mouse.move(pBox.x + pBox.width * 0.35, pBox.y + pBox.height * 0.5);
+  await page.mouse.down();
+  await page.mouse.move(pBox.x + pBox.width * 0.55, pBox.y + pBox.height * 0.5, { steps: 5 });
+  await page.mouse.up();
+  await expect(profile.getByRole("button", { name: "全範囲に戻す" })).toBeVisible();
+  const zoomed1dSpan = await profileCanvas.evaluate(
+    (el) => Number(el.dataset.viewXmax) - Number(el.dataset.viewXmin),
+  );
+  assert.ok(zoomed1dSpan < full1dSpan * 0.5);
+  await profile.getByRole("button", { name: "全範囲に戻す" }).click();
+  await expect(profile.getByRole("button", { name: "全範囲に戻す" })).toHaveCount(0);
+
+  // Verify the alignment & measurement workflow tab end-to-end.
+  await page.getByLabel("再生速度").selectOption("600");
+  await page.getByRole("button", { name: "手順", exact: true }).click();
+  await page.getByRole("button", { name: "未調整試料をセット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  const runScan = async () => {
+    await page.getByRole("button", { name: /スキャン実行/ }).click();
+    await expect(page.getByRole("button", { name: /スキャン実行/ })).toBeVisible({ timeout: 30000 });
+  };
+  await page.getByRole("button", { name: "Z走査セット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await runScan();
+  await page.getByRole("button", { name: /半割り Z=/ }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.getByRole("button", { name: "ω走査セット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await runScan();
+  await page.getByRole("button", { name: /→ Ry補正/ }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.getByRole("button", { name: "基板ωセット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await runScan();
+  await page.getByRole("button", { name: /Δω=.*→ Ry補正/ }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.getByRole("button", { name: "基板Rxセット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await runScan();
+  await page.getByRole("button", { name: /Rx=.*へ/ }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.getByRole("button", { name: "2θ/ω セット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await runScan();
+  await expect(page.locator(".plot-note")).toContainText("4501 点");
+  await page.getByRole("button", { name: "膜位置へ移動 & ωセット" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await runScan();
+  await expect(page.locator(".peak-readout")).toContainText("FWHM");
+  await page.getByRole("button", { name: "整列済みに戻す" }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.getByRole("button", { name: "軸位置", exact: true }).click();
+  // Out-of-range axis input displays a fixed warning toast without shifting layout.
+  await page.locator("#axis-omega").fill("-10");
+  await page.locator("#axis-omega").press("Enter");
+  const toast = page.locator(".toast.error");
+  await expect(toast).toBeVisible();
+  await expect(toast).toContainText("ω の入力範囲は -5 ～ 90 ° です。");
+  assert.equal(
+    await toast.evaluate((el) => getComputedStyle(el).position),
+    "fixed",
+  );
+  await toast.getByRole("button", { name: "エラーを閉じる" }).click();
+  await expect(toast).toHaveCount(0);
+
+  // Verify coupled axis controls (2θ/θ, 2θ/ω, 2θχ/φ) and planned-trace error toast.
+  await page.getByLabel("アームの操作座標").selectOption("coupled");
+  await page.locator("#coupled-2theta-theta").fill("40");
+  await page.locator("#coupled-2theta-theta").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(page.locator("#axis-omega")).toHaveValue("20");
+  await page.locator("#axis-omega").fill("22");
+  await page.locator("#axis-omega").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.locator("#coupled-2theta-omega").fill("44");
+  await page.locator("#coupled-2theta-omega").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(page.locator("#axis-omega")).toHaveValue("24");
+  await page.locator("#coupled-2thetachi-phi").fill("20");
+  await page.locator("#coupled-2thetachi-phi").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(page.locator("#axis-phi")).toHaveValue("10");
+  await page.locator("#coupled-2thetachi-phi").fill("0");
+  await page.locator("#coupled-2thetachi-phi").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  // Trigger planned-trace θd limit error via a valid ω offset (twoTheta=40, omega=35 → θd=-10° at 2θ=10°)
+  // and verify it surfaces as a toast (no inline .recip-error).
+  await page.getByLabel("アームの操作座標").selectOption("scan");
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
+  await page.locator("#axis-twoTheta").fill("40");
+  await page.locator("#axis-twoTheta").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.locator("#axis-omega").fill("35");
+  await page.locator("#axis-omega").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(page.locator(".recip-error")).toHaveCount(0);
+  await expect(toast).toBeVisible();
+  await expect(toast).toContainText("予定範囲を表示できません。");
+  await expect(toast).toContainText("受光アーム θd = 2θ − ω がモデル範囲");
+  await page.getByLabel("アームの操作座標").selectOption("coupled");
+  await page.locator("#coupled-2theta-theta").fill("46.472");
+  await page.locator("#coupled-2theta-theta").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(toast).toHaveCount(0);
+  await page.getByLabel("アームの操作座標").selectOption("scan");
+
+  await page.getByRole("button", { name: "逆格子", exact: true }).click();
+  await page.getByRole("button", { name: "視点リセット" }).click();
+  await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
+
   await page.setViewportSize({ width: 390, height: 844 });
   await page
     .getByRole("navigation", { name: "ワークスペース表示" })

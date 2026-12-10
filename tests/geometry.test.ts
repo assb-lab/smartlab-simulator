@@ -2,12 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   geometry,
+  coupledPose,
   flat,
   rad,
   sampleToLab,
   labToSample,
   K_ALPHA1,
   K_ALPHA2,
+  Z_HALF_CUT,
   validatePose,
   type Vec,
 } from "../src/geometry.ts";
@@ -146,7 +148,7 @@ test("all presets preflight and scans reject invalid bounds without mutating mot
     assert.ok(measure(pts[0], "film", "doublet").rate >= 2);
   }
   const q = preset("symmetric", "film", flat);
-  for (const override of [{ start: NaN }, { points: 1.5 }, { end: 300 }])
+  for (const override of [{ start: NaN }, { step: undefined, points: 1.5 }, { end: 300 }])
     assert.throws(() => planPoints({ ...q, ...override }));
   assert.throws(() => validatePose({ ...flat, omega: 30, twoTheta: 0 }));
 });
@@ -178,7 +180,27 @@ test("Parratt reflectivity and knife-edge illumination respond to angle and heig
       r2 = reflectivity(2, K_ALPHA1, s);
     assert.ok(1 >= r1 && r1 > r2 && r2 >= 0);
     assert.ok(
-      intensity({ ...flat, z: -0.2 }, s, "ka1") > 100 * intensity({ ...flat, z: 0.2 }, s, "ka1"),
+      intensity({ ...flat, z: Z_HALF_CUT - 0.2 }, s, "ka1") >
+        100 * intensity({ ...flat, z: Z_HALF_CUT + 0.2 }, s, "ka1"),
     );
+    const fullBeam = intensity({ ...flat, z: Z_HALF_CUT - 0.5 }, s, "ka1");
+    const halfBeam = intensity({ ...flat, z: Z_HALF_CUT }, s, "ka1");
+    close(halfBeam / fullBeam, 0.5, 0.01);
   }
+});
+
+test("coupledPose implements 2θ/θ symmetric, 2θ/ω offset-preserving, and 2θχ/φ in-plane moves", () => {
+  const base = { ...flat, twoTheta: 40, omega: 25, twoThetaChi: 30, phi: 18 };
+  const sym = coupledPose("twoThetaTheta", 50, base);
+  close(sym.twoTheta, 50);
+  close(sym.omega, 25);
+  close(sym.twoThetaChi, 30);
+
+  const om = coupledPose("twoThetaOmega", 50, base);
+  close(om.twoTheta, 50);
+  close(om.omega, 30); // preserves +5° offset (25 - 40/2)
+
+  const ip = coupledPose("twoThetaChiPhi", 44, base);
+  close(ip.twoThetaChi, 44);
+  close(ip.phi, 25); // 18 + (44 - 30) / 2
 });

@@ -12,6 +12,22 @@ import {
   csv,
 } from "../src/scans.ts";
 
+test("the default 2θ/ω preset scans 10 to 100 degrees in 0.02-degree steps at 3 deg/min", () => {
+  const plan = preset("symmetric", "film", flat);
+  const summary = planSummary(plan);
+  assert.equal(summary.start, 10);
+  assert.equal(summary.end, 100);
+  assert.equal(summary.step, 0.02);
+  assert.equal(summary.points, 4501);
+  assert.equal(plan.speed, 3);
+  assert.equal(summary.seconds, 1800);
+  const height = preset("height", "film", flat);
+  const heightSummary = planSummary(height);
+  assert.equal(heightSummary.start, 0.5);
+  assert.equal(heightSummary.end, 1.5);
+  assert.equal(heightSummary.step, 0.01);
+});
+
 test("the SmartLab in-plane example samples 5626 positions in 30 minutes", () => {
   const plan = preset("inplane", "silicon", flat);
   const summary = planSummary(plan);

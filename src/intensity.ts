@@ -1,4 +1,15 @@
-import { add, dot, geometry, K_ALPHA1, K_ALPHA2, rad, scale, type Pose } from "./geometry.ts";
+import {
+  add,
+  alignedMount,
+  dot,
+  geometry,
+  K_ALPHA1,
+  K_ALPHA2,
+  rad,
+  scale,
+  type Pose,
+  type SampleMount,
+} from "./geometry.ts";
 import { compiledLayers } from "./stack.ts";
 import { nearby, type Sample } from "./crystal.ts";
 export type Spectrum = "doublet" | "ka1";
@@ -50,16 +61,23 @@ export function reflectivity(alpha: number, lambda: number, sample: Sample) {
   return Math.min(1, reflection[0] ** 2 + reflection[1] ** 2);
 }
 const gaussian = (x: number, sigma: number) => Math.exp(-0.5 * (x / sigma) ** 2);
-function rate(p: Pose, sample: Sample, wavelength: number, slit: number) {
-  const g = geometry(p, wavelength);
+function rate(
+  p: Pose,
+  sample: Sample,
+  wavelength: number,
+  slit: number,
+  mount: SampleMount = alignedMount,
+) {
+  const g = geometry(p, wavelength, mount);
+  const zOffset = p.z - mount.z;
   // Parallel-beam approximation: the incident aperture sets beam height at the 5 mm specimen.
   const halfProjection = 2.5 * Math.abs(Math.sin(g.alpha * rad));
-  const offCenter = Math.max(0, Math.abs(p.z * Math.cos(g.thetaS * rad)) - halfProjection);
+  const offCenter = Math.max(0, Math.abs(zOffset * Math.cos(g.thetaS * rad)) - halfProjection);
   const illumination = Math.min(1, (2 * halfProjection) / slit) * gaussian(offCenter, slit / 2.355);
   // Approximate the transmission edge of the opaque substrate near the direct beam.
   const direct =
     (2e5 * gaussian(g.scatteringAngle, 0.025)) /
-    (1 + Math.exp(Math.min(700, (p.z + halfProjection) / (0.24 * slit))));
+    (1 + Math.exp(Math.min(700, (zOffset + halfProjection) / (0.24 * slit))));
   if (g.alpha <= 0 || g.beta < -0.05 || illumination < 1e-10) return direct;
   const reflected = add(g.ki, scale(g.normal, -2 * dot(g.ki, g.normal)));
   const mismatch = Math.hypot(...add(g.kf, scale(reflected, -1)));
@@ -89,9 +107,16 @@ function rate(p: Pose, sample: Sample, wavelength: number, slit: number) {
   }
   return direct + illumination * (specular + diffracted);
 }
-export function intensity(p: Pose, sample: Sample, spectrum: Spectrum, slit = 0.1) {
-  const first = rate(p, sample, K_ALPHA1, slit);
-  const beam = spectrum === "ka1" ? first : (2 * first + rate(p, sample, K_ALPHA2, slit)) / 3;
+export function intensity(
+  p: Pose,
+  sample: Sample,
+  spectrum: Spectrum,
+  slit = 0.1,
+  mount: SampleMount = alignedMount,
+) {
+  const first = rate(p, sample, K_ALPHA1, slit, mount);
+  const beam =
+    spectrum === "ka1" ? first : (2 * first + rate(p, sample, K_ALPHA2, slit, mount)) / 3;
   // Constant incident flux density; rate is normalized at the 0.10 mm reference aperture.
   return 2 + (slit / 0.1) * beam;
 }

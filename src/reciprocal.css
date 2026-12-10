@@ -30,6 +30,16 @@
   font: 11px var(--mono);
   color: var(--muted);
 }
+.recip-title-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.stage-foot-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .recip-collapse {
   padding: 3px 8px;
   font-size: 11px;
@@ -100,11 +110,6 @@
 }
 .recip-selection button {
   padding: 4px 10px;
-}
-.recip-error {
-  color: #853d20;
-  font-size: 12px;
-  padding: 5px 15px;
 }
 @media (max-width: 600px) {
   .recip-tools,
@@ -195,4 +200,34 @@
   width: auto;
   height: auto;
   border-radius: 0;
+}
+.hover-tip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 6;
+  pointer-events: none;
+  will-change: transform;
+  contain: layout style;
+  padding: 5px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--edge);
+  background: #fffffff2;
+  box-shadow: 0 3px 10px #11215b1f;
+  color: var(--text);
+  font: 11px/1.45 var(--mono);
+  white-space: nowrap;
+}
+.hover-tip-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--science-blue);
+  font-family: var(--font-ja);
+}
+.hover-tip-title i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
 }

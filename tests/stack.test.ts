@@ -88,7 +88,7 @@ test("stack CSV stores one recoverable snapshot including original CIF and quote
     name: 'sample, "A"',
     layers: [a, defaultStack().layers[2]],
   });
-  const plan = { ...preset("symmetric", stack, flat), points: 4 };
+  const plan = { ...preset("symmetric", stack, flat), step: undefined, points: 4 };
   const data = planPoints(plan).map((p) => measure(p, stack, "ka1"));
   const lines = csv({ sample: stack, spectrum: "ka1", plan, data, complete: true }).split("\n");
   assert.equal(lines.length, 5);

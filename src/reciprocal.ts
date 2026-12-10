@@ -1,15 +1,20 @@
-import { reflections, type Reflection, type Sample } from "./crystal.ts";
+import { nearby, reflections, type Reflection, type Sample } from "./crystal.ts";
 import {
+  alignedMount,
   axes,
+  crystalPose,
   flat,
   geometry,
   K_ALPHA1,
+  K_ALPHA2,
   rad,
   scale,
   validatePose,
   type Pose,
+  type SampleMount,
   type Vec,
 } from "./geometry.ts";
+import type { Spectrum } from "./intensity.ts";
 import { bisectVector, planSummary, scanPoseAt, type Plan, type ScanPoint } from "./scans.ts";
 
 // ki · kf = cos(2θ) cos(2θχ). The smallest product allowed by these two axes
@@ -71,7 +76,7 @@ export function reflectionPose(r: Reflection, wavelength: number): Pose {
 export type QRows = Vec[][];
 const maxColumns = 250,
   maxRows = 100;
-export function plannedTrace(plan: Plan, wavelength: number) {
+export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount = alignedMount) {
   const rows: QRows = [];
   try {
     const summary = planSummary(plan);
@@ -87,7 +92,7 @@ export function plannedTrace(plan: Plan, wavelength: number) {
             ? summary.end
             : summary.start + Math.sign(summary.end - summary.start) * summary.step * index;
         const p = scanPoseAt(plan, x, row);
-        line.push(geometry(p, wavelength).q);
+        line.push(geometry(p, wavelength, mount).q);
       }
       rows.push(line);
     }
@@ -97,7 +102,7 @@ export function plannedTrace(plan: Plan, wavelength: number) {
   }
 }
 
-export function axisTrace(plan: Plan, wavelength: number): QRows {
+export function axisTrace(plan: Plan, wavelength: number, mount: SampleMount = alignedMount): QRows {
   const { min, max } = axes[plan.axis];
   const rows: QRows = [];
   const values = Array.from({ length: 181 }, (_, i) => min + ((max - min) * i) / 180);
@@ -107,7 +112,7 @@ export function axisTrace(plan: Plan, wavelength: number): QRows {
     try {
       const row = plan.mode === "rsm" ? (plan.rows - 1) / 2 : 0;
       const p = scanPoseAt(plan, x, row);
-      line.push(geometry(p, wavelength).q);
+      line.push(geometry(p, wavelength, mount).q);
     } catch {
       if (line.length) rows.push(line);
       line = [];
@@ -148,6 +153,47 @@ export type MapBounds = { xmin: number; xmax: number; ymin: number; ymax: number
 export type MapZoom = "full" | "plan" | MapBounds;
 export const vectorColors = { incident: "#ba5400", outgoing: "#007384", q: "#751d83" } as const;
 
+export function isSampleHorizontal(p: Pose, mount: SampleMount = alignedMount) {
+  const cp = crystalPose(p, mount);
+  return Math.abs(cp.chi) < 1e-6 && Math.abs(cp.rx) < 1e-6 && Math.abs(cp.ry) < 1e-6;
+}
+
+/** Half-thickness (Å⁻¹) of the optical scattering-plane slice shown in Live mode. */
+export const LIVE_SLICE_TOLERANCE = 0.06;
+
+/**
+ * Orthogonal distance (Å⁻¹) from the active optical scattering plane in laboratory
+ * coordinates: Qy = 0 for out-of-plane sections (xz, out-of-plane radial) and
+ * Qz = 0 for in-plane sections (xy, in-plane radial).
+ */
+export function opticalPlaneDistance(qLab: Vec, plane: Projection, inPlaneOptics = false): number {
+  if (plane === "xy" || (plane === "radial" && inPlaneOptics)) return Math.abs(qLab[2]);
+  return Math.abs(qLab[1]);
+}
+
+export function isOnOpticalPlane(
+  qLab: Vec,
+  plane: Projection,
+  inPlaneOptics = false,
+  tolerance = LIVE_SLICE_TOLERANCE,
+): boolean {
+  return opticalPlaneDistance(qLab, plane, inPlaneOptics) <= tolerance;
+}
+
+/**
+ * Whether a specimen-frame reciprocal vector lies on the displayed 2D section:
+ * |Qy| <= tolerance for Qx–Qz, |Qz| <= tolerance for Qx–Qy, and all azimuths for Q∥–Qz.
+ */
+export function isOnSampleSection(
+  q: Vec,
+  plane: Projection,
+  tolerance = LIVE_SLICE_TOLERANCE,
+): boolean {
+  if (plane === "xz") return Math.abs(q[1]) <= tolerance;
+  if (plane === "xy") return Math.abs(q[2]) <= tolerance;
+  return true;
+}
+
 // In the upper coplanar section Qy = 0, an incident or exit direction runs
 // through the specimen when Q lies inside either circle of radius k centred at ±k.
 export function coplanarBlind(qx: number, qz: number, wavelength: number) {
@@ -155,4 +201,69 @@ export function coplanarBlind(qx: number, qz: number, wavelength: number) {
   return (
     qz >= 0 && Math.hypot(qx, qz) <= qLimit(wavelength) && qx * qx + qz * qz < 2 * k * Math.abs(qx)
   );
+}
+
+export interface IdentifiedPeak {
+  reflection: Reflection;
+  line: "ka1" | "ka2";
+  d: number;
+  contribution: number;
+}
+
+const peakGaussian = (x: number, sigma: number) => Math.exp(-0.5 * (x / sigma) ** 2);
+
+/** Identify the dominant Bragg reflection contributing to a measured scan point, if any. */
+export function identifyPeak(
+  point: ScanPoint,
+  sample: Sample,
+  spectrum: Spectrum,
+): IdentifiedPeak | undefined {
+  if (point.alpha <= 0 || point.beta < -0.05 || point.rate < 15) return undefined;
+  const grazing = Math.abs(point.pose.twoThetaChi) > 1 && Math.abs(point.beta) < 1;
+  const sigmaZ = grazing ? 0.035 : 0.0025;
+  const lines: readonly (readonly ["ka1" | "ka2", number, number])[] =
+    spectrum === "doublet"
+      ? [
+          ["ka1", 2 / 3, 1],
+          ["ka2", 1 / 3, K_ALPHA1 / K_ALPHA2],
+        ]
+      : [["ka1", 1, 1]];
+  let best: IdentifiedPeak | undefined;
+  for (const [line, weight, ratio] of lines) {
+    const q = ratio === 1 ? point.q : scale(point.q, ratio);
+    for (const r of nearby(sample, q)) {
+      const dx = q[0] - r.q[0],
+        dy = q[1] - r.q[1],
+        dz = q[2] - r.q[2];
+      const transverse = peakGaussian(Math.hypot(dx, dy), 0.006);
+      if (transverse < 1e-6) continue;
+      let axial = peakGaussian(dz, sigmaZ);
+      if (r.thickness) {
+        if (Math.abs(dz) > Math.max(0.08, (2 * Math.PI) / (r.thickness * 10))) continue;
+        const t = r.thickness * 10;
+        const sinc2 = (v: number) => (Math.abs(v) < 1e-8 ? 1 : (Math.sin(v) / v) ** 2);
+        axial =
+          (sinc2(((dz - sigmaZ) * t) / 2) +
+            2 * sinc2((dz * t) / 2) +
+            sinc2(((dz + sigmaZ) * t) / 2)) /
+          4;
+      }
+      const contribution = weight * r.amplitude * axial * transverse;
+      if (contribution >= 15 && (!best || contribution > best.contribution)) {
+        best = {
+          reflection: r,
+          line,
+          d: (2 * Math.PI) / Math.hypot(...r.q),
+          contribution,
+        };
+      }
+    }
+  }
+  return best;
+}
+
+export function formatStructureFactor(value: number) {
+  if (!Number.isFinite(value)) return "—";
+  if (value >= 1e5 || (value > 0 && value < 0.01)) return value.toExponential(2);
+  return String(Number(value.toPrecision(4)));
 }

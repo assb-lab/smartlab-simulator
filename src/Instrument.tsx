@@ -1,18 +1,23 @@
 import { phaseName, samplePhases } from "./stack.ts";
 import { bindRig } from "./rig.ts";
 import modelUrl from "../models/smartlab.glb.gz?url";
-import { createEffect, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from "solid-js";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import {
+  alignedMount,
   axes,
   geometry,
   K_ALPHA1,
   K_ALPHA2,
+  sampleRotationMatrix,
+  scale,
   scatteringTriangle,
   type Pose,
+  type ReciprocalFrame,
+  type SampleMount,
   type Vec,
 } from "./geometry.ts";
 import { type Phase, type Reflection, type Sample } from "./crystal.ts";
@@ -23,6 +28,9 @@ import {
   accessibleReflections,
   axisTrace,
   coplanarBlind,
+  formatStructureFactor,
+  isSampleHorizontal,
+  LIVE_SLICE_TOLERANCE,
   measuredTrace,
   phaseColor,
   plannedTrace,
@@ -66,6 +74,7 @@ const opticsCameras = {
 } satisfies Record<string, [number[], number[]]>;
 export function Instrument(props: {
   pose: Pose;
+  mount?: SampleMount;
   train: OpticalTrain;
   sample: Sample;
   path: ScanPoint[];
@@ -76,8 +85,10 @@ export function Instrument(props: {
   movingDisabled?: boolean;
   view: View;
   onView: (v: View) => void;
+  onPlanError?: (msg: string) => void;
 }) {
   let host!: HTMLDivElement;
+  const mount = () => props.mount ?? alignedMount;
   const [message, setMessage] = createSignal("3Dモデルを読み込み中…");
   const [labels, setLabels] = createSignal(true);
   const [stageFocus, setStageFocus] = createSignal<"head" | "lift">("head");
@@ -85,8 +96,14 @@ export function Instrument(props: {
   const opticsSide = () => (opticFocus() === "incident" ? "incident" : "receiving");
   const [beam, setBeam] = createSignal(true);
   const [ewald, setEwald] = createSignal(false);
+  const [liveMap, setLiveMap] = createSignal(false);
+  const mapFrame = (): ReciprocalFrame => (liveMap() ? "lab" : "sample");
+  const [stageHover, setStageHover] = createSignal<
+    { px: number; py: number; w: number; h: number; r: Reflection; q: Vec } | undefined
+  >();
+  const hasStageHover = createMemo(() => props.view === "reciprocal" && Boolean(stageHover()));
   const [projection, setProjection] = createSignal<Projection>(
-    props.train === "inPlane" ? "xy" : "xz",
+    untrack(() => props.train) === "inPlane" ? "xy" : "xz",
   );
   createEffect(
     () => props.train,
@@ -137,7 +154,7 @@ export function Instrument(props: {
     const list = points(),
       last = clicked();
     if (last && list.includes(last)) return last;
-    const q = geometry(props.plan.base, wavelength()).q;
+    const q = geometry(props.plan.base, wavelength(), mount()).q;
     let closest = list[0],
       min = Infinity;
     for (const r of list) {
@@ -157,16 +174,41 @@ export function Instrument(props: {
       return "選択した反射の投影点は面外共面のブラインド領域内です。";
     return undefined;
   });
-  const axisPath = createMemo(() => (axisVisible() ? axisTrace(props.plan, wavelength()) : []));
+  const axisPath = createMemo(() =>
+    axisVisible() ? axisTrace(props.plan, wavelength(), mount()) : [],
+  );
   const scanPath = createMemo(() =>
-    planVisible() ? plannedTrace(props.plan, wavelength()) : { rows: [], error: "" },
+    planVisible() ? plannedTrace(props.plan, wavelength(), mount()) : { rows: [], error: "" },
+  );
+  let lastPlanError = "";
+  createEffect(
+    () => (expanded() ? scanPath().error : ""),
+    (err) => {
+      if (err) {
+        if (err !== lastPlanError) {
+          lastPlanError = err;
+          untrack(() => props.onPlanError?.(`予定範囲を表示できません。${err}`));
+        }
+      } else if (lastPlanError) {
+        lastPlanError = "";
+        untrack(() => props.onPlanError?.(""));
+      }
+    },
   );
   const dataPath = createMemo(() =>
     dataVisible() && (wavelength() === K_ALPHA1 || props.pathSpectrum === "doublet")
       ? measuredTrace(props.path, wavelength())
       : [],
   );
-  const triangle = createMemo(() => scatteringTriangle(props.pose, wavelength()));
+  const triangle = createMemo(() =>
+    scatteringTriangle(props.pose, wavelength(), mapFrame(), mount()),
+  );
+  const showCoplanarBlind = createMemo(
+    () =>
+      !props.plan.optics.inPlane &&
+      projection() !== "xy" &&
+      (!liveMap() || isSampleHorizontal(props.pose, mount())),
+  );
   const axisLabel = () =>
     props.plan.mode === "single" ? axes[props.plan.axis].symbol : modes[props.plan.mode].label;
   const target = createMemo(() => {
@@ -234,20 +276,22 @@ export function Instrument(props: {
       // The compact workspace keeps this scene mounted while another panel is visible.
       if (!host.clientWidth || !host.clientHeight) return;
       renderer.render(scene, camera);
-      for (const c of callouts) {
-        const v = c.anchor.localToWorld(c.local.clone()).project(camera);
-        c.element.hidden =
-          (!labels() && c.view !== "reciprocal") ||
-          props.view !== c.view ||
-          (c.detail !== undefined && stageFocus() !== c.detail) ||
-          Math.abs(v.x) > 0.95 ||
-          Math.abs(v.y) > 0.82 ||
-          Math.abs(v.z) > 1;
-        if (!c.element.hidden) {
-          c.element.style.left = (v.x + 1) * 50 + "%";
-          c.element.style.top = (1 - v.y) * 50 + "%";
+      untrack(() => {
+        for (const c of callouts) {
+          const v = c.anchor.localToWorld(c.local.clone()).project(camera);
+          c.element.hidden =
+            (!labels() && c.view !== "reciprocal") ||
+            props.view !== c.view ||
+            (c.detail !== undefined && stageFocus() !== c.detail) ||
+            Math.abs(v.x) > 0.95 ||
+            Math.abs(v.y) > 0.82 ||
+            Math.abs(v.z) > 1;
+          if (!c.element.hidden) {
+            c.element.style.left = (v.x + 1) * 50 + "%";
+            c.element.style.top = (1 - v.y) * 50 + "%";
+          }
         }
-      }
+      });
     };
     // OrbitControls, pose changes and layout can all request the same frame.
     const render = () => {
@@ -315,45 +359,149 @@ export function Instrument(props: {
       toneMapped: false,
       vertexColors: true,
     });
+    const sampleGroup = new THREE.Group();
+    sampleGroup.matrixAutoUpdate = false;
+    qscene.add(sampleGroup);
+    const guideRadius = qLimit(K_ALPHA1) * 0.65;
+    const guidePoints: THREE.Vector3[] = [];
+    for (let i = 0; i < 64; i++) {
+      const a = (i / 64) * Math.PI * 2,
+        b = ((i + 1) / 64) * Math.PI * 2;
+      guidePoints.push(
+        toThree([Math.cos(a) * guideRadius, Math.sin(a) * guideRadius, 0]),
+        toThree([Math.cos(b) * guideRadius, Math.sin(b) * guideRadius, 0]),
+      );
+    }
+    guidePoints.push(
+      toThree([-guideRadius, 0, 0]),
+      toThree([guideRadius, 0, 0]),
+      toThree([0, -guideRadius, 0]),
+      toThree([0, guideRadius, 0]),
+      toThree([0, 0, 0]),
+      toThree([0, 0, guideRadius]),
+    );
+    const sampleGuide = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(guidePoints),
+      new THREE.LineBasicMaterial({ color: 0x435ea5, transparent: true, opacity: 0.35 }),
+    );
+    sampleGroup.add(sampleGuide);
     const lattice = new THREE.Points(new THREE.BufferGeometry(), pointMaterial);
-    qscene.add(lattice);
+    sampleGroup.add(lattice);
     let pointerStart: [number, number] | undefined;
-    renderer.domElement.addEventListener("pointerdown", (event) => {
-      pointerStart = [event.clientX, event.clientY];
-    });
-    renderer.domElement.addEventListener("pointerup", (event) => {
-      if (
-        props.view !== "reciprocal" ||
-        !pointerStart ||
-        Math.hypot(event.clientX - pointerStart[0], event.clientY - pointerStart[1]) > 4
-      )
-        return;
+    let hoverFrame = 0,
+      hoverClient: [number, number] | undefined;
+    const scratchVec = new THREE.Vector3();
+    const pick3D = (clientX: number, clientY: number) => {
       const bounds = renderer.domElement.getBoundingClientRect();
-      let nearest: Reflection | undefined,
+      let nearest: { r: Reflection; q: Vec } | undefined,
         min = 11;
-      for (const point of points()) {
-        const screen = toThree(point.q).project(camera);
-        if (Math.abs(screen.z) > 1) continue;
-        const x = bounds.left + ((1 + screen.x) * bounds.width) / 2;
-        const y = bounds.top + ((1 - screen.y) * bounds.height) / 2;
-        const distance = Math.hypot(event.clientX - x, event.clientY - y);
-        if (distance < min) {
-          nearest = point;
-          min = distance;
+      const rot = liveMap() ? sampleRotationMatrix(props.pose, mount()) : undefined;
+      const list = points();
+      if (rot) {
+        const m0 = rot[0],
+          m1 = rot[1],
+          m2 = rot[2];
+        const m00 = m0[0],
+          m01 = m0[1],
+          m02 = m0[2],
+          m10 = m1[0],
+          m11 = m1[1],
+          m12 = m1[2],
+          m20 = m2[0],
+          m21 = m2[1],
+          m22 = m2[2];
+        for (let i = 0; i < list.length; i++) {
+          const point = list[i];
+          const [rx, ry, rz] = point.q;
+          const lx = m00 * rx + m10 * ry + m20 * rz;
+          const ly = m01 * rx + m11 * ry + m21 * rz;
+          const lz = m02 * rx + m12 * ry + m22 * rz;
+          scratchVec.set(lx, lz, -ly).project(camera);
+          if (Math.abs(scratchVec.z) > 1) continue;
+          const x = bounds.left + ((1 + scratchVec.x) * bounds.width) / 2;
+          const y = bounds.top + ((1 - scratchVec.y) * bounds.height) / 2;
+          const distance = Math.hypot(clientX - x, clientY - y);
+          if (distance < min) {
+            nearest = { r: point, q: [lx, ly, lz] };
+            min = distance;
+          }
+        }
+      } else {
+        for (let i = 0; i < list.length; i++) {
+          const point = list[i];
+          const q = point.q;
+          scratchVec.set(q[0], q[2], -q[1]).project(camera);
+          if (Math.abs(scratchVec.z) > 1) continue;
+          const x = bounds.left + ((1 + scratchVec.x) * bounds.width) / 2;
+          const y = bounds.top + ((1 - scratchVec.y) * bounds.height) / 2;
+          const distance = Math.hypot(clientX - x, clientY - y);
+          if (distance < min) {
+            nearest = { r: point, q };
+            min = distance;
+          }
         }
       }
-      if (nearest) setClicked(nearest);
+      return { nearest, bounds };
+    };
+    renderer.domElement.addEventListener("pointerdown", (event) => {
+      pointerStart = [event.clientX, event.clientY];
+      cancelAnimationFrame(hoverFrame);
+      hoverFrame = 0;
+      setStageHover(undefined);
+    });
+    renderer.domElement.addEventListener("pointermove", (event) => {
+      if (props.view !== "reciprocal" || pointerStart || event.pointerType === "touch") {
+        if (stageHover()) setStageHover(undefined);
+        return;
+      }
+      hoverClient = [event.clientX, event.clientY];
+      if (hoverFrame) return;
+      hoverFrame = requestAnimationFrame(() => {
+        hoverFrame = 0;
+        if (!hoverClient || props.view !== "reciprocal" || pointerStart) return;
+        const { nearest, bounds } = pick3D(hoverClient[0], hoverClient[1]);
+        if (nearest) {
+          setStageHover({
+            px: hoverClient[0] - bounds.left,
+            py: hoverClient[1] - bounds.top,
+            w: bounds.width,
+            h: bounds.height,
+            r: nearest.r,
+            q: nearest.q,
+          });
+        } else if (stageHover()) {
+          setStageHover(undefined);
+        }
+      });
+    });
+    renderer.domElement.addEventListener("pointerleave", () => {
+      cancelAnimationFrame(hoverFrame);
+      hoverFrame = 0;
+      hoverClient = undefined;
+      setStageHover(undefined);
+    });
+    renderer.domElement.addEventListener("pointerup", (event) => {
+      const start = pointerStart;
+      pointerStart = undefined;
+      if (
+        props.view !== "reciprocal" ||
+        !start ||
+        Math.hypot(event.clientX - start[0], event.clientY - start[1]) > 4
+      )
+        return;
+      const { nearest } = pick3D(event.clientX, event.clientY);
+      if (nearest) setClicked(nearest.r);
     });
     const lines = [0x595959, 0xb8480d, 0x1c3177].map(
       (color) =>
         new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color })),
     );
-    qscene.add(...lines);
+    sampleGroup.add(...lines);
     const marker = new THREE.Mesh(
       new THREE.SphereGeometry(0.095, 12, 8),
       new THREE.MeshBasicMaterial({ color: 0x182e38 }),
     );
-    qscene.add(marker);
+    sampleGroup.add(marker);
     const previousLines: (QRows | undefined)[] = [];
     let rig: ReturnType<typeof bindRig> | undefined;
     const motorFinishes: {
@@ -366,7 +514,35 @@ export function Instrument(props: {
     const previousArmMatrix = new THREE.Matrix4();
     let previousView: View | undefined,
       previousPoints: Reflection[] | undefined,
+      latticeCapacity = 0,
+      latticePositions = new Float32Array(0),
+      latticeColors = new Float32Array(0),
+      phaseRgbCache: Map<string, [number, number, number]> = new Map(),
+      phaseRgbSample: Sample | undefined,
       alive = true;
+    const rgbForPhase = (sample: Sample, id: string): [number, number, number] => {
+      if (sample !== phaseRgbSample) {
+        phaseRgbSample = sample;
+        phaseRgbCache = new Map();
+      }
+      let rgb = phaseRgbCache.get(id);
+      if (!rgb) {
+        const c = new THREE.Color(phaseColor(sample, id));
+        rgb = [c.r, c.g, c.b];
+        phaseRgbCache.set(id, rgb);
+      }
+      return rgb;
+    };
+    const ensureLatticeBuffers = (count: number) => {
+      if (count <= latticeCapacity) return;
+      latticeCapacity = Math.max(count, 64);
+      latticePositions = new Float32Array(latticeCapacity * 3);
+      latticeColors = new Float32Array(latticeCapacity * 3);
+      lattice.geometry.dispose();
+      lattice.geometry = new THREE.BufferGeometry();
+      lattice.geometry.setAttribute("position", new THREE.BufferAttribute(latticePositions, 3));
+      lattice.geometry.setAttribute("color", new THREE.BufferAttribute(latticeColors, 3));
+    };
     const cameraFit = (view: View, aspect: number) =>
       Math.max(1, (view === "optics" ? 1.85 : 1.45) / aspect);
     home = () => {
@@ -414,8 +590,9 @@ export function Instrument(props: {
     };
     refresh = () => {
       const p = props.pose,
+        m = mount(),
         v = props.view,
-        g = geometry(p);
+        g = geometry(p, K_ALPHA1, m);
       renderer.domElement.setAttribute(
         "aria-label",
         v === "optics" && opticsSide() === "receiving"
@@ -427,7 +604,9 @@ export function Instrument(props: {
           : v === "optics"
             ? "入射光学系。" + opticalTrains[props.train].incident
             : v === "reciprocal"
-              ? "試料座標系の三次元逆格子マップ。ドラッグで回転、ホイールまたはピンチで拡大"
+              ? liveMap()
+                ? "実験室座標系の三次元逆格子マップ（試料回転連動）。ドラッグで回転、ホイールまたはピンチで拡大"
+                : "試料座標系の三次元逆格子マップ。ドラッグで回転、ホイールまたはピンチで拡大"
               : "SmartLab 3Dモデル。ドラッグで回転、ホイールで拡大",
       );
       if (instrument) instrument.visible = v !== "reciprocal";
@@ -438,7 +617,7 @@ export function Instrument(props: {
         rig.fixedBase.visible = rig.source.visible = rig.receiver.visible = !isolated;
         for (const part of motorFinishes)
           part.mesh.material = isolated && labels() ? part.tint : part.original;
-        rig.apply(p);
+        rig.apply(p, m);
         rig.setOptics(props.train);
       }
       const focus = v === "sample" ? stageFocus() : v === "optics" ? opticFocus() : undefined;
@@ -468,18 +647,32 @@ export function Instrument(props: {
         const k = (2 * Math.PI) / wavelength();
         sphere.scale.setScalar(k / radius);
         sphere.position.copy(toThree(triangle().centre));
-        if (points() !== previousPoints) {
-          previousPoints = points();
-          const positions: number[] = [],
-            colors: number[] = [];
-          for (const r of points()) {
-            positions.push(...toThree(r.q).toArray());
-            colors.push(...new THREE.Color(phaseColor(props.sample, r.phase)).toArray());
+        sampleGuide.visible = liveMap();
+        const rot = liveMap() ? sampleRotationMatrix(p, m) : undefined;
+        if (rot) {
+          sampleGroup.matrix.makeBasis(toThree(rot[0]), toThree(rot[2]), toThree(scale(rot[1], -1)));
+        } else {
+          sampleGroup.matrix.identity();
+        }
+        sampleGroup.matrixWorldNeedsUpdate = true;
+        const list = points();
+        if (list !== previousPoints) {
+          previousPoints = list;
+          ensureLatticeBuffers(list.length);
+          for (let i = 0; i < list.length; i++) {
+            const r = list[i];
+            const o = i * 3;
+            latticePositions[o] = r.q[0];
+            latticePositions[o + 1] = r.q[2];
+            latticePositions[o + 2] = -r.q[1];
+            const rgb = rgbForPhase(props.sample, r.phase);
+            latticeColors[o] = rgb[0];
+            latticeColors[o + 1] = rgb[1];
+            latticeColors[o + 2] = rgb[2];
           }
-          lattice.geometry.dispose();
-          lattice.geometry = new THREE.BufferGeometry();
-          lattice.geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-          lattice.geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+          lattice.geometry.setDrawRange(0, list.length);
+          (lattice.geometry.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
+          (lattice.geometry.getAttribute("color") as THREE.BufferAttribute).needsUpdate = true;
         }
         [axisPath(), dataPath(), scanPath().rows].forEach((rows, i) => {
           if (rows === previousLines[i]) return;
@@ -491,8 +684,9 @@ export function Instrument(props: {
           lines[i].geometry.dispose();
           lines[i].geometry = new THREE.BufferGeometry().setFromPoints(vertices);
         });
-        marker.visible = !!selection();
-        if (selection()) marker.position.copy(toThree(selection()!.q));
+        const sel = selection();
+        marker.visible = !!sel;
+        if (sel) marker.position.copy(toThree(sel.q));
         const t = triangle();
         for (const [i, v] of [t.incident, t.outgoing, t.q].entries()) {
           const arrow = triangleArrows[i],
@@ -526,7 +720,7 @@ export function Instrument(props: {
     const observer = new ResizeObserver(resize);
     observer.observe(host);
     resize();
-    refresh();
+    untrack(refresh);
     async function loadModel() {
       const response = await fetch(modelUrl);
       if (!response.ok) throw Error("装置モデルを読み込めません。");
@@ -584,7 +778,7 @@ export function Instrument(props: {
       instrument = gltf.scene;
       scene.add(instrument);
       previousView = undefined;
-      refresh();
+      untrack(refresh);
       setMessage("");
     }
     void loadModel().catch((e) => {
@@ -593,6 +787,7 @@ export function Instrument(props: {
     dispose = () => {
       alive = false;
       cancelAnimationFrame(renderFrame);
+      cancelAnimationFrame(hoverFrame);
       observer.disconnect();
       controls.dispose();
       for (const part of motorFinishes) {
@@ -611,25 +806,38 @@ export function Instrument(props: {
     };
   });
   createEffect(
-    () => [
-      props.pose,
-      props.train,
-      props.sample,
-      points(),
-      wavelength(),
-      axisPath(),
-      scanPath(),
-      dataPath(),
-      selection(),
-      props.view,
-      beam(),
-      ewald(),
-      showTriangle(),
-      labels(),
-      stageFocus(),
-      opticFocus(),
-    ],
-    () => refresh(),
+    () => {
+      const v = props.view;
+      if (v === "reciprocal") {
+        return [
+          v,
+          props.pose,
+          props.mount,
+          props.sample,
+          points(),
+          wavelength(),
+          axisPath(),
+          scanPath(),
+          dataPath(),
+          selection(),
+          ewald(),
+          liveMap(),
+          showTriangle(),
+          labels(),
+        ];
+      }
+      return [
+        v,
+        props.pose,
+        props.mount,
+        props.train,
+        beam(),
+        labels(),
+        stageFocus(),
+        opticFocus(),
+      ];
+    },
+    () => untrack(refresh),
   );
   return (
     <>
@@ -687,7 +895,11 @@ export function Instrument(props: {
             ) : (
               <>
                 <span class="crosshair">⌖</span>{" "}
-                {props.view === "reciprocal" ? "試料座標系 · Å⁻¹" : "SmartLab / 薄膜仕様"}
+                {props.view === "reciprocal"
+                  ? liveMap()
+                    ? "実験室座標系（Live） · Å⁻¹"
+                    : "試料座標系 · Å⁻¹"
+                  : "SmartLab / 薄膜仕様"}
               </>
             )}
           </div>
@@ -739,11 +951,69 @@ export function Instrument(props: {
               {message()}
             </div>
           )}
+          {hasStageHover() && (
+            <div
+              class="hover-tip"
+              role="tooltip"
+              style={(() => {
+                const h = stageHover();
+                if (!h) return undefined;
+                const flipX = h.px > h.w * 0.62,
+                  flipY = h.py >= 74;
+                const tx = flipX ? h.px - 12 : h.px + 12,
+                  ty = flipY ? h.py - 12 : h.py + 12;
+                return {
+                  transform: `translate3d(${tx}px, ${ty}px, 0) translate(${flipX ? "-100%" : "0"}, ${flipY ? "-100%" : "0"})`,
+                };
+              })()}
+            >
+              <div class="hover-tip-title">
+                <i
+                  style={{
+                    background: (() => {
+                      const h = stageHover();
+                      return h ? phaseColor(props.sample, h.r.phase) : "transparent";
+                    })(),
+                  }}
+                />
+                <strong>
+                  {(() => {
+                    const h = stageHover();
+                    return h ? `${phaseName(props.sample, h.r.phase)} ${h.r.hkl.join(" ")}` : "";
+                  })()}
+                </strong>
+              </div>
+              <div>
+                {(() => {
+                  const h = stageHover();
+                  if (!h) return "";
+                  const d = (2 * Math.PI) / Math.hypot(...h.r.q);
+                  return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å`;
+                })()}
+              </div>
+              <div>
+                {(() => {
+                  const h = stageHover();
+                  return h
+                    ? `Q = (${h.q.map((n) => (Math.abs(n) < 0.0005 ? 0 : n).toFixed(3)).join(", ")}) Å⁻¹`
+                    : "";
+                })()}
+              </div>
+            </div>
+          )}
           <div class="stage-foot">
             {props.view === "reciprocal" ? (
-              <button aria-pressed={ewald() ? "true" : "false"} onClick={() => setEwald(!ewald())}>
-                {ewald() ? "☑" : "☐"} Ewald 球
-              </button>
+              <div class="stage-foot-actions">
+                <button aria-pressed={ewald() ? "true" : "false"} onClick={() => setEwald(!ewald())}>
+                  {ewald() ? "☑" : "☐"} Ewald 球
+                </button>
+                <button
+                  aria-pressed={liveMap() ? "true" : "false"}
+                  onClick={() => setLiveMap(!liveMap())}
+                >
+                  {liveMap() ? "☑" : "☐"} Live
+                </button>
+              </div>
             ) : props.view === "sample" ? (
               <span>
                 {stageFocus() === "lift"
@@ -779,13 +1049,31 @@ export function Instrument(props: {
       <section class="card recip-map">
         <div class="panel-title flex items-center justify-between gap-2">
           <h2>逆格子マップ</h2>
-          <button
-            class="recip-collapse"
-            aria-expanded={expanded() ? "true" : "false"}
-            onClick={() => setExpanded(!expanded())}
-          >
-            {expanded() ? "折りたたむ" : "表示する"}
-          </button>
+          <div class="recip-title-actions">
+            <div class="segmented" role="group" aria-label="逆格子マップの座標系">
+              <button
+                class={!liveMap() ? "active" : ""}
+                aria-pressed={!liveMap() ? "true" : "false"}
+                onClick={() => setLiveMap(false)}
+              >
+                試料基準
+              </button>
+              <button
+                class={liveMap() ? "active" : ""}
+                aria-pressed={liveMap() ? "true" : "false"}
+                onClick={() => setLiveMap(true)}
+              >
+                Live
+              </button>
+            </div>
+            <button
+              class="recip-collapse"
+              aria-expanded={expanded() ? "true" : "false"}
+              onClick={() => setExpanded(!expanded())}
+            >
+              {expanded() ? "折りたたむ" : "表示する"}
+            </button>
+          </div>
         </div>
         {expanded() && (
           <>
@@ -827,13 +1115,27 @@ export function Instrument(props: {
                 </select>
               </label>
               <span class="recip-limit">
-                上面反射 · |Q| ≤ {qLimit(wavelength()).toFixed(3)} Å⁻¹
+                {liveMap()
+                  ? `光学面上（${
+                      projection() === "xy" || (projection() === "radial" && props.plan.optics.inPlane)
+                        ? "|Qz|"
+                        : "|Qy|"
+                    } ≤ ${LIVE_SLICE_TOLERANCE}） · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`
+                  : projection() === "xz"
+                    ? `Qx–Qz 断面（|Qy| ≤ ${LIVE_SLICE_TOLERANCE}） · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`
+                    : projection() === "xy"
+                      ? `Qx–Qy 断面（|Qz| ≤ ${LIVE_SLICE_TOLERANCE}） · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`
+                      : `全方位投影 · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`}
               </span>
             </div>
             <div class="recip-plot">
               <ReciprocalProjection
                 sample={props.sample}
-                coplanar={!props.plan.optics.inPlane && projection() !== "xy"}
+                frame={mapFrame()}
+                pose={props.pose}
+                mount={mount()}
+                inPlaneOptics={props.plan.optics.inPlane}
+                coplanar={showCoplanarBlind()}
                 zoom={zoom()}
                 onZoom={setZoom}
                 plane={projection()}
@@ -866,7 +1168,7 @@ export function Instrument(props: {
                     <i style={{ color: vectorColors.q }}>Q</i>
                   </span>
                 )}
-                {!props.plan.optics.inPlane && projection() !== "xy" && (
+                {showCoplanarBlind() && (
                   <span>
                     <i class="blind-key" />
                     面外共面のブラインド領域
@@ -928,9 +1230,6 @@ export function Instrument(props: {
                 測定済み
               </label>
             </div>
-            {scanPath().error && (
-              <p class="recip-error">予定範囲を表示できません。{scanPath().error}</p>
-            )}
             <div class="recip-selection">
               <label>
                 反射
@@ -943,7 +1242,7 @@ export function Instrument(props: {
                 >
                   {points().map((r, i) => (
                     <option value={i}>
-                      {phaseName(props.sample, r.phase)} ({r.hkl.join(" ")}) · Q (
+                      {phaseName(props.sample, r.phase)} {r.hkl.join(" ")} · Q (
                       {r.q.map((x) => (Math.abs(x) < 0.0005 ? 0 : x).toFixed(2)).join(", ")})
                     </option>
                   ))}

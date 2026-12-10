@@ -5,5 +5,6 @@ import { viteSingleFile } from "vite-plugin-singlefile";
 
 export default defineConfig({
   base: "./",
-  plugins: [solid(), tailwind(), viteSingleFile()],
+  server: { forwardConsole: false },
+  plugins: [solid({ performanceTracks: false }), tailwind(), viteSingleFile()],
 });

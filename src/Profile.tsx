@@ -1,23 +1,516 @@
-import { sampleName } from "./stack.ts";
-import { createEffect, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
+import { phaseName, sampleName } from "./stack.ts";
+import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from "solid-js";
 import { axes } from "./geometry.ts";
-import type { MapBounds } from "./reciprocal.ts";
+import {
+  formatStructureFactor,
+  identifyPeak,
+  phaseColor,
+  type IdentifiedPeak,
+} from "./reciprocal.ts";
 import { modes, peakWidth, planSummary, type Scan } from "./scans.ts";
+
+interface ProfileBounds {
+  xmin: number;
+  xmax: number;
+  ymin?: number;
+  ymax?: number;
+}
+
+interface ProfileHover {
+  px: number;
+  py: number;
+  w: number;
+  h: number;
+  x: number;
+  y: number;
+  pointIndex: number;
+  peak?: IdentifiedPeak;
+}
+
+interface RenderedBase {
+  canvas: HTMLCanvasElement;
+  w: number;
+  h: number;
+  l: number;
+  r: number;
+  t: number;
+  b: number;
+  xmin: number;
+  xmax: number;
+  ymin: number;
+  ymax: number;
+  map: boolean;
+  xs: Float64Array;
+  ys: Float64Array;
+  monotonic: 1 | -1 | 0;
+  X: (n: number) => number;
+  Y: (n: number) => number;
+  plotX: (x: number) => number;
+  plotY: (y: number) => number;
+}
+
+function formatRate(rate: number) {
+  if (!Number.isFinite(rate)) return "—";
+  if (rate >= 1e4) return rate.toExponential(2);
+  return rate >= 100 ? rate.toFixed(0) : rate.toFixed(1);
+}
+
+/** Return [start, end) indices covering [lo, hi] in a monotonic array. */
+function monotonicSlice(xs: Float64Array, dir: 1 | -1, lo: number, hi: number): [number, number] {
+  const n = xs.length;
+  if (dir === 1) {
+    let a = 0,
+      b = n;
+    while (a < b) {
+      const m = (a + b) >> 1;
+      if (xs[m] < lo) a = m + 1;
+      else b = m;
+    }
+    const start = Math.max(0, a - 1);
+    a = start;
+    b = n;
+    while (a < b) {
+      const m = (a + b) >> 1;
+      if (xs[m] <= hi) a = m + 1;
+      else b = m;
+    }
+    return [start, Math.min(n, a + 1)];
+  }
+  // Descending array: values >= hi come first, values >= lo end the range.
+  let a = 0,
+    b = n;
+  while (a < b) {
+    const m = (a + b) >> 1;
+    if (xs[m] > hi) a = m + 1;
+    else b = m;
+  }
+  const start = Math.max(0, a - 1);
+  a = start;
+  b = n;
+  while (a < b) {
+    const m = (a + b) >> 1;
+    if (xs[m] >= lo) a = m + 1;
+    else b = m;
+  }
+  return [start, Math.min(n, a + 1)];
+}
 
 export function Profile(props: { scan: Scan; selected: number; choose: (i: number) => void }) {
   let canvas!: HTMLCanvasElement;
-  let draw = () => {},
-    pick = (x: number, y: number) => {
-      void x;
-      void y;
-    };
-  const [zoom, setZoom] = createSignal<{ plan: Scan["plan"]; bounds: MapBounds }>();
+  const [size, setSize] = createSignal<[number, number]>([0, 0]);
+  const [zoom, setZoom] = createSignal<{ plan: Scan["plan"]; bounds: ProfileBounds }>();
   const bounds = () => (zoom()?.plan === props.scan.plan ? zoom()?.bounds : undefined);
   type Pixel = { x: number; y: number };
   type Drag = { id: number; start: Pixel; end: Pixel };
   const [drag, setDrag] = createSignal<Drag>();
-  let plotX = (x: number) => x,
-    plotY = (y: number) => y;
+  const [hover, setHover] = createSignal<ProfileHover>();
+  const hasHoverTip = createMemo(() => Boolean(hover() && !drag()));
+  const hoverMarkKey = createMemo(() => {
+    const h = hover();
+    return h ? `${h.pointIndex}:${h.peak?.reflection.phase ?? ""}` : "";
+  });
+  const [logScale, setLogScale] = createSignal(true);
+  let hoverFrame = 0,
+    pendingHover: Pixel | undefined;
+  let observer: ResizeObserver | undefined;
+  let cachedBaseCanvas: HTMLCanvasElement | undefined;
+
+  // Cache the static axes and plot curve/heatmap on an offscreen canvas so pointer hover
+  // and point selection only blit the cached bitmap and draw lightweight overlays.
+  const basePlot = createMemo<RenderedBase | undefined>(() => {
+    const [w, h] = size();
+    const sc = props.scan,
+      data = sc.data;
+    if (!w || !h || !data.length) return undefined;
+    const d = Math.min(devicePixelRatio, 2),
+      l = 51,
+      r = w - 20,
+      t = 18,
+      b = h - 34;
+    const pw = Math.round(w * d),
+      ph = Math.round(h * d);
+    if (!cachedBaseCanvas) cachedBaseCanvas = document.createElement("canvas");
+    if (cachedBaseCanvas.width !== pw) cachedBaseCanvas.width = pw;
+    if (cachedBaseCanvas.height !== ph) cachedBaseCanvas.height = ph;
+    const ctx = cachedBaseCanvas.getContext("2d")!;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, pw, ph);
+    ctx.scale(d, d);
+    ctx.font = "11px ui-monospace, monospace";
+    ctx.lineWidth = 1;
+
+    const map = sc.plan.mode === "rsm";
+    const isLog = logScale();
+    const n = data.length;
+    const xs = new Float64Array(n);
+    const ys = new Float64Array(n);
+    let xmin = Infinity,
+      xmax = -Infinity,
+      ymin = map ? Infinity : 0,
+      ymax = -Infinity;
+    let inc = true,
+      dec = true;
+    for (let i = 0; i < n; i++) {
+      const p = data[i];
+      const x = map ? p.q[0] : p.x;
+      const y = map ? p.q[2] : isLog ? Math.log10(Math.max(1, p.rate)) : p.rate;
+      xs[i] = x;
+      ys[i] = y;
+      if (x < xmin) xmin = x;
+      if (x > xmax) xmax = x;
+      if (map && y < ymin) ymin = y;
+      if (y > ymax) ymax = y;
+      if (i > 0) {
+        if (x < xs[i - 1]) inc = false;
+        if (x > xs[i - 1]) dec = false;
+      }
+    }
+    const monotonic: 1 | -1 | 0 = !map && n > 1 ? (inc ? 1 : dec ? -1 : 0) : 0;
+    if (!map) {
+      const { start, end } = planSummary(sc.plan);
+      xmin = Math.min(start, end);
+      xmax = Math.max(start, end);
+    }
+    const window = bounds();
+    if (window) {
+      xmin = window.xmin;
+      xmax = window.xmax;
+      if (map && window.ymin !== undefined && window.ymax !== undefined) {
+        ymin = window.ymin;
+        ymax = window.ymax;
+      } else if (!map) {
+        const [start, end] = monotonic ? monotonicSlice(xs, monotonic, xmin, xmax) : [0, n];
+        let localMax = -Infinity;
+        for (let i = start; i < end; i++)
+          if (xs[i] >= xmin && xs[i] <= xmax && ys[i] > localMax) localMax = ys[i];
+        if (Number.isFinite(localMax)) ymax = localMax;
+      }
+    }
+    if (xmin === xmax) {
+      xmin -= 0.01;
+      xmax += 0.01;
+    }
+    if (ymin === ymax) ymax = ymin + 0.01;
+    if (!map) ymax = isLog ? Math.max(1, Math.ceil(ymax)) : ymax * 1.05;
+
+    const plotWidth = r - l,
+      plotHeight = b - t;
+    const invX = plotWidth / (xmax - xmin),
+      invY = plotHeight / (ymax - ymin);
+    const X = (v: number) => l + (v - xmin) * invX;
+    const Y = (v: number) => b - (v - ymin) * invY;
+    const plotX = (px: number) => xmin + ((px - l) / plotWidth) * (xmax - xmin);
+    const plotY = (py: number) => ymin + ((b - py) / plotHeight) * (ymax - ymin);
+
+    const tickDigits = (span: number) =>
+      Math.max(map ? 3 : 2, Math.min(12, Math.ceil(-Math.log10(span / 4))));
+    const xDigits = tickDigits(xmax - xmin);
+    const yDigits = map ? tickDigits(ymax - ymin) : 0;
+    ctx.strokeStyle = "#e8eaf1";
+    ctx.fillStyle = "#595959";
+    ctx.textAlign = "right";
+    for (let i = 0; i <= 4; i++) {
+      const y = ymin + ((ymax - ymin) * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(l, Y(y));
+      ctx.lineTo(r, Y(y));
+      ctx.stroke();
+      const label = map
+        ? y.toFixed(yDigits)
+        : (isLog ? 10 ** y : y).toLocaleString("en", {
+            notation: "compact",
+            maximumFractionDigits: 1,
+          });
+      ctx.fillText(label, l - 7, Y(y) + 3);
+    }
+    ctx.textAlign = "center";
+    for (let i = 0; i <= 4; i++) {
+      const x = xmin + ((xmax - xmin) * i) / 4;
+      ctx.fillText(x.toFixed(xDigits), X(x), b + 15);
+    }
+    ctx.fillText(
+      map ? "Qx  (Å⁻¹)" : axes[sc.plan.axis].symbol + "  (" + axes[sc.plan.axis].unit + ")",
+      (l + r) / 2,
+      h - 3,
+    );
+    ctx.textAlign = "left";
+    ctx.fillText(map ? "Qz (Å⁻¹)" : "cps", 7, 12);
+
+    if (map) {
+      let rateMin = Infinity,
+        rateMax = -Infinity;
+      for (let i = 0; i < n; i++) {
+        const v = isLog ? Math.log10(Math.max(1, data[i].rate)) : data[i].rate;
+        if (v < rateMin) rateMin = v;
+        if (v > rateMax) rateMax = v;
+      }
+      const denom = rateMax - rateMin || 1;
+      const px = Math.max(3, plotWidth / sc.plan.rows),
+        py = Math.max(3, plotHeight / planSummary(sc.plan).points);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(l, t, plotWidth, plotHeight);
+      ctx.clip();
+      for (let i = 0; i < n; i++) {
+        const v = isLog ? Math.log10(Math.max(1, data[i].rate)) : data[i].rate;
+        const f = (v - rateMin) / denom;
+        ctx.fillStyle = `hsl(226 57% ${94 - 65 * f}%)`;
+        ctx.fillRect(X(xs[i]) - px / 2, Y(ys[i]) - py / 2, px, py);
+      }
+      ctx.restore();
+    } else {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(l, t, plotWidth, plotHeight);
+      ctx.clip();
+      const [start, end] = monotonic ? monotonicSlice(xs, monotonic, xmin, xmax) : [0, n];
+      const count = end - start;
+      ctx.beginPath();
+      let firstX = X(xs[start]),
+        lastX = firstX;
+      if (monotonic && count > plotWidth * 2) {
+        // Draw per-pixel min/max envelopes for dense 1D scans without dropping sharp peaks.
+        let started = false;
+        let col = -1,
+          colFirstY = 0,
+          colMinY = 0,
+          colMaxY = 0,
+          colLastY = 0,
+          colX = 0;
+        const flush = () => {
+          if (!started) {
+            ctx.moveTo(colX, colFirstY);
+            firstX = colX;
+            started = true;
+          } else {
+            ctx.lineTo(colX, colFirstY);
+          }
+          if (colMinY !== colFirstY) ctx.lineTo(colX, colMinY);
+          if (colMaxY !== colMinY) ctx.lineTo(colX, colMaxY);
+          if (colLastY !== colMaxY) ctx.lineTo(colX, colLastY);
+          lastX = colX;
+        };
+        for (let i = start; i < end; i++) {
+          const sx = X(xs[i]),
+            sy = Y(ys[i]);
+          const pxCol = Math.round(sx);
+          if (pxCol !== col) {
+            if (col !== -1) flush();
+            col = pxCol;
+            colX = sx;
+            colFirstY = colMinY = colMaxY = colLastY = sy;
+          } else {
+            if (sy < colMinY) colMinY = sy;
+            if (sy > colMaxY) colMaxY = sy;
+            colLastY = sy;
+          }
+        }
+        if (col !== -1) flush();
+      } else {
+        for (let i = start; i < end; i++) {
+          const sx = X(xs[i]),
+            sy = Y(ys[i]);
+          if (i === start) {
+            ctx.moveTo(sx, sy);
+            firstX = sx;
+          } else ctx.lineTo(sx, sy);
+          lastX = sx;
+        }
+      }
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = "#435ea5";
+      ctx.stroke();
+      ctx.lineTo(lastX, b);
+      ctx.lineTo(firstX, b);
+      ctx.closePath();
+      const gradient = ctx.createLinearGradient(0, t, 0, b);
+      gradient.addColorStop(0, "#435ea535");
+      gradient.addColorStop(1, "#435ea504");
+      ctx.fillStyle = gradient;
+      ctx.fill();
+      ctx.restore();
+    }
+
+    return {
+      canvas: cachedBaseCanvas,
+      w,
+      h,
+      l,
+      r,
+      t,
+      b,
+      xmin,
+      xmax,
+      ymin,
+      ymax,
+      map,
+      xs,
+      ys,
+      monotonic,
+      X,
+      Y,
+      plotX,
+      plotY,
+    };
+  });
+
+  function draw() {
+    if (!canvas) return;
+    const base = basePlot();
+    if (!base) return;
+    canvas.dataset.viewXmin = String(base.xmin);
+    canvas.dataset.viewXmax = String(base.xmax);
+    if (canvas.width !== base.canvas.width) canvas.width = base.canvas.width;
+    if (canvas.height !== base.canvas.height) canvas.height = base.canvas.height;
+    const ctx = canvas.getContext("2d")!;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(base.canvas, 0, 0);
+    ctx.scale(canvas.width / base.w, canvas.height / base.h);
+
+    const sc = props.scan,
+      data = sc.data;
+    const hovered = hover();
+    if (hovered && !drag() && hovered.pointIndex >= 0 && hovered.pointIndex < data.length) {
+      const hx = base.X(base.xs[hovered.pointIndex]),
+        hy = base.Y(base.ys[hovered.pointIndex]);
+      if (hx >= base.l && hx <= base.r && hy >= base.t && hy <= base.b) {
+        ctx.save();
+        if (!base.map) {
+          ctx.strokeStyle = "#435ea566";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(hx, base.t);
+          ctx.lineTo(hx, base.b);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        ctx.strokeStyle = hovered.peak
+          ? phaseColor(sc.sample, hovered.peak.reflection.phase)
+          : "#1c3177";
+        ctx.fillStyle = "#fff";
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(hx, hy, hovered.peak ? 4.5 : 3.2, 0, 2 * Math.PI);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+    const j = props.selected;
+    if (j >= 0 && j < data.length) {
+      const x = base.X(base.xs[j]),
+        y = base.Y(base.ys[j]);
+      if (x >= base.l && x <= base.r && y >= base.t && y <= base.b) {
+        ctx.fillStyle = "#b8480d";
+        ctx.beginPath();
+        ctx.arc(x, y, 4, 0, 2 * Math.PI);
+        ctx.fill();
+      }
+    }
+  }
+
+  function pick(x: number, y: number) {
+    const base = basePlot();
+    if (!base) return;
+    const data = props.scan.data;
+    const [start, end] = base.monotonic
+      ? monotonicSlice(base.xs, base.monotonic, base.plotX(x - 16), base.plotX(x + 16))
+      : [0, data.length];
+    let best = -1,
+      dist = Infinity;
+    for (let i = start; i < end; i++) {
+      const xi = base.xs[i],
+        yi = base.ys[i];
+      if (xi < base.xmin || xi > base.xmax) continue;
+      if (base.map && (yi < base.ymin || yi > base.ymax)) continue;
+      const v = (base.X(xi) - x) ** 2 + (base.map ? (base.Y(yi) - y) ** 2 : 0);
+      if (v < dist) {
+        dist = v;
+        best = i;
+      }
+    }
+    if (best < 0 && data.length) {
+      for (let i = 0; i < data.length; i++) {
+        const xi = base.xs[i],
+          yi = base.ys[i];
+        if (xi < base.xmin || xi > base.xmax) continue;
+        if (base.map && (yi < base.ymin || yi > base.ymax)) continue;
+        const v = (base.X(xi) - x) ** 2 + (base.map ? (base.Y(yi) - y) ** 2 : 0);
+        if (v < dist) {
+          dist = v;
+          best = i;
+        }
+      }
+    }
+    if (best >= 0) props.choose(best);
+  }
+
+  function inspect(px: number, py: number) {
+    const base = basePlot();
+    if (!base || px < base.l || px > base.r || py < base.t || py > base.b) {
+      setHover(undefined);
+      return;
+    }
+    const sc = props.scan,
+      data = sc.data;
+    const radius = base.map ? 10 : 5;
+    const closeRadius = base.map ? 4 : 2;
+    const [start, end] = base.monotonic
+      ? monotonicSlice(
+          base.xs,
+          base.monotonic,
+          base.plotX(px - radius - 2),
+          base.plotX(px + radius + 2),
+        )
+      : [0, data.length];
+    let nearest = -1,
+      nearestDist = Infinity,
+      closeBest = -1,
+      closeRate = -Infinity,
+      strongest = -1,
+      strongestRate = -Infinity;
+    for (let i = start; i < end; i++) {
+      const xi = base.xs[i],
+        yi = base.ys[i];
+      if (xi < base.xmin || xi > base.xmax) continue;
+      if (base.map && (yi < base.ymin || yi > base.ymax)) continue;
+      const sx = base.X(xi),
+        sy = base.Y(yi);
+      const dist = base.map ? Math.hypot(sx - px, sy - py) : Math.abs(sx - px);
+      if (dist < nearestDist) {
+        nearestDist = dist;
+        nearest = i;
+      }
+      if (dist <= closeRadius && data[i].rate > closeRate) {
+        closeRate = data[i].rate;
+        closeBest = i;
+      }
+      if (dist <= radius && data[i].rate > strongestRate) {
+        strongestRate = data[i].rate;
+        strongest = i;
+      }
+    }
+    const closePeak =
+      closeBest >= 0 ? identifyPeak(data[closeBest], sc.sample, sc.spectrum) : undefined;
+    const peakCandidate =
+      closePeak ??
+      (strongest >= 0 ? identifyPeak(data[strongest], sc.sample, sc.spectrum) : undefined);
+    const activeIndex = closePeak ? closeBest : peakCandidate ? strongest : nearest;
+    setHover({
+      px,
+      py,
+      w: base.w,
+      h: base.h,
+      x: base.plotX(px),
+      y: base.plotY(py),
+      pointIndex: activeIndex,
+      peak: peakCandidate,
+    });
+  }
+
   function position(event: PointerEvent): Pixel {
     const rect = canvas.getBoundingClientRect();
     return {
@@ -26,9 +519,13 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
     };
   }
   function startDrag(event: PointerEvent) {
-    if (props.scan.plan.mode !== "rsm" || !event.isPrimary || event.button !== 0) return;
+    if (!event.isPrimary || event.button !== 0) return;
     const point = position(event);
     if (Math.abs(point.x - event.offsetX) > 1 || Math.abs(point.y - event.offsetY) > 1) return;
+    cancelAnimationFrame(hoverFrame);
+    hoverFrame = 0;
+    pendingHover = undefined;
+    setHover(undefined);
     canvas.setPointerCapture(event.pointerId);
     setDrag({ id: event.pointerId, start: point, end: point });
   }
@@ -44,160 +541,52 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       pick(end.x, end.y);
       return;
     }
-    if (dx < 6 || dy < 6) return;
-    const xmin = plotX(Math.min(d.start.x, end.x)),
-      xmax = plotX(Math.max(d.start.x, end.x));
-    const ymin = plotY(Math.max(d.start.y, end.y)),
-      ymax = plotY(Math.min(d.start.y, end.y));
-    if (xmax - xmin > 1e-9 && ymax - ymin > 1e-9)
-      setZoom({ plan: props.scan.plan, bounds: { xmin, xmax, ymin, ymax } });
+    const base = basePlot();
+    if (!base) return;
+    const isRsm = props.scan.plan.mode === "rsm";
+    if (dx < 6 || (isRsm && dy < 6)) return;
+    const xmin = base.plotX(Math.min(d.start.x, end.x)),
+      xmax = base.plotX(Math.max(d.start.x, end.x));
+    if (isRsm) {
+      const ymin = base.plotY(Math.max(d.start.y, end.y)),
+        ymax = base.plotY(Math.min(d.start.y, end.y));
+      if (xmax - xmin > 1e-9 && ymax - ymin > 1e-9)
+        setZoom({ plan: props.scan.plan, bounds: { xmin, xmax, ymin, ymax } });
+    } else if (xmax - xmin > 1e-9) {
+      setZoom({ plan: props.scan.plan, bounds: { xmin, xmax } });
+    }
   }
-  const peak = createMemo(() =>
-    props.scan.plan.mode === "rsm" ? undefined : peakWidth(props.scan.data),
-  );
-  const [logScale, setLogScale] = createSignal(true);
-  let observer: ResizeObserver;
-  onCleanup(() => observer?.disconnect());
+  const peak = createMemo(() => {
+    if (props.scan.plan.mode === "rsm") return undefined;
+    const window = bounds();
+    const visible = window
+      ? props.scan.data.filter((p) => p.x >= window.xmin && p.x <= window.xmax)
+      : props.scan.data;
+    return peakWidth(visible);
+  });
+
   onSettled(() => {
-    const ctx = canvas.getContext("2d")!;
-    draw = () => {
+    const updateSize = () => {
       const w = canvas.clientWidth,
         h = canvas.clientHeight;
-      if (!w || !h) return;
-      const d = Math.min(devicePixelRatio, 2),
-        l = 51,
-        r = w - 20,
-        t = 18,
-        b = h - 34;
-      canvas.width = w * d;
-      canvas.height = h * d;
-      ctx.scale(d, d);
-      ctx.font = "11px ui-monospace, monospace";
-      ctx.lineWidth = 1;
-      const sc = props.scan,
-        data = sc.data;
-      if (!data.length) return;
-      const map = sc.plan.mode === "rsm";
-      const transformed = (rate: number) => (logScale() ? Math.log10(Math.max(1, rate)) : rate);
-      const xs = data.map((p) => (map ? p.q[0] : p.x));
-      const ys = data.map((p) => (map ? p.q[2] : transformed(p.rate)));
-      let xmin = Math.min(...xs),
-        xmax = Math.max(...xs),
-        ymin = map ? Math.min(...ys) : 0,
-        ymax = Math.max(...ys);
-      if (!map) {
-        const { start, end } = planSummary(sc.plan);
-        xmin = Math.min(start, end);
-        xmax = Math.max(start, end);
-      }
-      if (xmin === xmax) {
-        xmin -= 0.01;
-        xmax += 0.01;
-      }
-      if (ymin === ymax) ymax = ymin + 0.01;
-      if (!map) ymax = logScale() ? Math.max(1, Math.ceil(ymax)) : ymax * 1.05;
-      const window = map && bounds();
-      if (window) ({ xmin, xmax, ymin, ymax } = window);
-      plotX = (x) => xmin + ((x - l) / (r - l)) * (xmax - xmin);
-      plotY = (y) => ymin + ((b - y) / (b - t)) * (ymax - ymin);
-      const X = (n: number) => l + ((r - l) * (n - xmin)) / (xmax - xmin);
-      const Y = (n: number) => b - ((b - t) * (n - ymin)) / (ymax - ymin);
-      const tickDigits = (span: number) =>
-        Math.max(3, Math.min(12, Math.ceil(-Math.log10(span / 4))));
-      const xDigits = map ? tickDigits(xmax - xmin) : 2;
-      const yDigits = map ? tickDigits(ymax - ymin) : 0;
-      ctx.strokeStyle = "#e8eaf1";
-      ctx.fillStyle = "#595959";
-      ctx.textAlign = "right";
-      for (let i = 0; i <= 4; i++) {
-        const y = ymin + ((ymax - ymin) * i) / 4;
-        ctx.beginPath();
-        ctx.moveTo(l, Y(y));
-        ctx.lineTo(r, Y(y));
-        ctx.stroke();
-        const label = map
-          ? y.toFixed(yDigits)
-          : (logScale() ? 10 ** y : y).toLocaleString("en", {
-              notation: "compact",
-              maximumFractionDigits: 1,
-            });
-        ctx.fillText(label, l - 7, Y(y) + 3);
-      }
-      ctx.textAlign = "center";
-      for (let i = 0; i <= 4; i++) {
-        const x = xmin + ((xmax - xmin) * i) / 4;
-        ctx.fillText(x.toFixed(xDigits), X(x), b + 15);
-      }
-      ctx.fillText(
-        map ? "Qx  (Å⁻¹)" : axes[sc.plan.axis].symbol + "  (" + axes[sc.plan.axis].unit + ")",
-        (l + r) / 2,
-        h - 3,
-      );
-      ctx.textAlign = "left";
-      ctx.fillText(map ? "Qz (Å⁻¹)" : "cps", 7, 12);
-      if (map) {
-        const max = Math.max(...data.map((p) => transformed(p.rate))),
-          min = Math.min(...data.map((p) => transformed(p.rate)));
-        const px = Math.max(3, (r - l) / sc.plan.rows),
-          py = Math.max(3, (b - t) / planSummary(sc.plan).points);
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(l, t, r - l, b - t);
-        ctx.clip();
-        data.forEach((p, i) => {
-          const f = (transformed(p.rate) - min) / (max - min || 1);
-          ctx.fillStyle = `hsl(226 57% ${94 - 65 * f}%)`;
-          ctx.fillRect(X(xs[i]) - px / 2, Y(ys[i]) - py / 2, px, py);
-        });
-        ctx.restore();
-      } else {
-        ctx.beginPath();
-        data.forEach((_, i) => {
-          if (i === 0) ctx.moveTo(X(xs[i]), Y(ys[i]));
-          else ctx.lineTo(X(xs[i]), Y(ys[i]));
-        });
-        ctx.lineWidth = 1.8;
-        ctx.strokeStyle = "#435ea5";
-        ctx.stroke();
-        ctx.lineTo(X(xs.at(-1)!), b);
-        ctx.lineTo(X(xs[0]), b);
-        ctx.closePath();
-        const gradient = ctx.createLinearGradient(0, t, 0, b);
-        gradient.addColorStop(0, "#435ea535");
-        gradient.addColorStop(1, "#435ea504");
-        ctx.fillStyle = gradient;
-        ctx.fill();
-      }
-      const j = props.selected;
-      if (j >= 0 && j < data.length) {
-        const x = X(xs[j]),
-          y = Y(ys[j]);
-        ctx.fillStyle = "#b8480d";
-        ctx.beginPath();
-        if (x >= l && x <= r && y >= t && y <= b) ctx.arc(x, y, 4, 0, 2 * Math.PI);
-        ctx.fill();
-      }
-      pick = (x, y) => {
-        let best = 0,
-          dist = Infinity;
-        data.forEach((_, i) => {
-          if (map && (xs[i] < xmin || xs[i] > xmax || ys[i] < ymin || ys[i] > ymax)) return;
-          const v = (X(xs[i]) - x) ** 2 + (map ? (Y(ys[i]) - y) ** 2 : 0);
-          if (v < dist) {
-            dist = v;
-            best = i;
-          }
-        });
-        if (Number.isFinite(dist)) props.choose(best);
-      };
+      if (w > 0 && h > 0) setSize((prev) => (prev[0] === w && prev[1] === h ? prev : [w, h]));
     };
-    observer = new ResizeObserver(draw);
+    observer = new ResizeObserver(updateSize);
     observer.observe(canvas);
-    draw();
+    updateSize();
+    untrack(draw);
+  });
+  onCleanup(() => {
+    observer?.disconnect();
+    cancelAnimationFrame(hoverFrame);
   });
   createEffect(
-    () => [props.scan, props.selected, logScale(), bounds()],
-    () => draw(),
+    () => [props.scan],
+    () => setHover(undefined),
+  );
+  createEffect(
+    () => [basePlot(), props.selected, hoverMarkKey(), Boolean(drag())],
+    () => untrack(draw),
   );
   return (
     <section class="card profile">
@@ -226,32 +615,128 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
           ref={(el) => {
             canvas = el;
           }}
-          aria-label="模擬強度プロット。点を選ぶと装置ビューに再現します"
-          style={{ "touch-action": props.scan.plan.mode === "rsm" ? "none" : "auto" }}
+          aria-label="模擬強度プロット。ドラッグで拡大、点を選ぶと装置ビューに再現します"
+          style={{ "touch-action": "none" }}
           onPointerDown={startDrag}
           onPointerMove={(event) => {
             const active = drag();
-            if (active?.id === event.pointerId) setDrag({ ...active, end: position(event) });
+            if (active?.id === event.pointerId) {
+              setDrag({ ...active, end: position(event) });
+              return;
+            }
+            if (event.pointerType === "touch") return;
+            if (event.target === canvas) {
+              pendingHover = { x: event.offsetX, y: event.offsetY };
+            } else {
+              const rect = canvas.getBoundingClientRect();
+              pendingHover = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+            }
+            if (!hoverFrame) {
+              hoverFrame = requestAnimationFrame(() => {
+                hoverFrame = 0;
+                if (pendingHover && !drag()) inspect(pendingHover.x, pendingHover.y);
+              });
+            }
           }}
           onPointerUp={endDrag}
+          onPointerLeave={() => {
+            cancelAnimationFrame(hoverFrame);
+            hoverFrame = 0;
+            pendingHover = undefined;
+            setHover(undefined);
+          }}
           onLostPointerCapture={() => setDrag(undefined)}
-          onPointerCancel={() => setDrag(undefined)}
-          onClick={(e) => {
-            if (props.scan.plan.mode === "rsm") return;
-            const b = canvas.getBoundingClientRect();
-            pick(e.clientX - b.left, e.clientY - b.top);
+          onPointerCancel={() => {
+            cancelAnimationFrame(hoverFrame);
+            hoverFrame = 0;
+            pendingHover = undefined;
+            setDrag(undefined);
+            setHover(undefined);
           }}
         />
+        {hasHoverTip() && (
+          <div
+            class="hover-tip"
+            role="tooltip"
+            style={(() => {
+              const h = hover();
+              if (!h) return undefined;
+              const flipX = h.px > h.w * 0.58,
+                flipY = h.py >= 68;
+              const tx = flipX ? h.px - 12 : h.px + 12,
+                ty = flipY ? h.py - 12 : h.py + 12;
+              return {
+                transform: `translate3d(${tx}px, ${ty}px, 0) translate(${flipX ? "-100%" : "0"}, ${flipY ? "-100%" : "0"})`,
+              };
+            })()}
+          >
+            <div
+              class="hover-tip-title"
+              style={{ display: hover()?.peak ? "flex" : "none" }}
+            >
+              <i
+                style={{
+                  background: (() => {
+                    const p = hover()?.peak;
+                    return p ? phaseColor(props.scan.sample, p.reflection.phase) : "transparent";
+                  })(),
+                }}
+              />
+              <strong>
+                {(() => {
+                  const p = hover()?.peak;
+                  if (!p) return "";
+                  const sc = props.scan;
+                  const suffix =
+                    sc.spectrum === "doublet" ? (p.line === "ka1" ? " · Kα₁" : " · Kα₂") : "";
+                  return `${phaseName(sc.sample, p.reflection.phase)} ${p.reflection.hkl.join(" ")}${suffix}`;
+                })()}
+              </strong>
+            </div>
+            <div style={{ display: hover()?.peak ? "block" : "none" }}>
+              {(() => {
+                const p = hover()?.peak;
+                return p
+                  ? `|F(hkl)|² = ${formatStructureFactor(p.reflection.fSquared)} e² · d = ${p.d.toFixed(4)} Å`
+                  : "";
+              })()}
+            </div>
+            <div>
+              {(() => {
+                const h = hover();
+                if (!h) return "";
+                const sc = props.scan;
+                const isRsm = sc.plan.mode === "rsm";
+                const pt = h.pointIndex >= 0 ? sc.data[h.pointIndex] : undefined;
+                const axisInfo = axes[sc.plan.axis];
+                return isRsm
+                  ? `Qx = ${(pt ? pt.q[0] : h.x).toFixed(3)}, Qz = ${(pt ? pt.q[2] : h.y).toFixed(3)} Å⁻¹` +
+                      (pt ? ` · ${formatRate(pt.rate)} cps` : "")
+                  : `${axisInfo.symbol} = ${(pt ? pt.x : h.x).toFixed(3)} ${axisInfo.unit}` +
+                      (pt ? ` · ${formatRate(pt.rate)} cps` : "");
+              })()}
+            </div>
+          </div>
+        )}
         {drag() && (
           <div
             aria-hidden="true"
             class="rsm-rectangle"
-            style={{
-              left: Math.min(drag()!.start.x, drag()!.end.x) + "px",
-              top: Math.min(drag()!.start.y, drag()!.end.y) + "px",
-              width: Math.abs(drag()!.start.x - drag()!.end.x) + "px",
-              height: Math.abs(drag()!.start.y - drag()!.end.y) + "px",
-            }}
+            style={
+              props.scan.plan.mode === "rsm"
+                ? {
+                    left: Math.min(drag()!.start.x, drag()!.end.x) + "px",
+                    top: Math.min(drag()!.start.y, drag()!.end.y) + "px",
+                    width: Math.abs(drag()!.start.x - drag()!.end.x) + "px",
+                    height: Math.abs(drag()!.start.y - drag()!.end.y) + "px",
+                  }
+                : {
+                    left: Math.min(drag()!.start.x, drag()!.end.x) + "px",
+                    top: "18px",
+                    width: Math.abs(drag()!.start.x - drag()!.end.x) + "px",
+                    bottom: "34px",
+                  }
+            }
           />
         )}
       </div>
@@ -270,9 +755,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
             "　" +
             (props.scan.data[props.selected]?.rate.toFixed(2) ?? "—") +
             " cps"
-          : props.scan.plan.mode === "rsm"
-            ? "ドラッグで範囲拡大 · 点をクリックして測定姿勢を再現"
-            : "点をクリックして測定姿勢を再現"}
+          : "ドラッグで範囲拡大 · 点をクリックして測定姿勢を再現"}
         <span>{props.scan.data.length} 点</span>
       </div>
     </section>

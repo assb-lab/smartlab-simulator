@@ -1,11 +1,15 @@
 import { createMemo, createSignal, onCleanup } from "solid-js";
 import {
+  alignedMount,
   axes,
+  coupledPose,
   flat,
   geometry,
   K_ALPHA1,
   type Axis,
+  type CoupledAxis,
   type Pose,
+  type SampleMount,
   type Vec,
   validatePose,
 } from "./geometry.ts";
@@ -37,6 +41,21 @@ import { Instrument, type View } from "./Instrument";
 import { MeasurementSettings } from "./MeasurementSettings";
 import { interpolatePose, travelMilliseconds } from "./motion.ts";
 import { Profile } from "./Profile";
+import {
+  alignedSymmetricPlan,
+  directOmegaPlan,
+  filmRockingPlan,
+  filmTarget,
+  halfCutPlan,
+  halfCutZ,
+  isAlignedMount,
+  peakCenter,
+  substrateOmegaPlan,
+  substrateRxPlan,
+  substrateTarget,
+  unalignedMount,
+  unalignedStartPose,
+} from "./workflow.ts";
 
 const axisKeys = Object.keys(axes) as Axis[];
 const modeKeys = Object.keys(modes) as Mode[];
@@ -82,6 +101,7 @@ export function App() {
   const [plan, setPlan] = createSignal<Plan>(preview.plan);
   const train = createMemo(() => mountedTrain(plan().optics));
   const [sample, setSample] = createSignal<Sample>("film");
+  const [mount, setMount] = createSignal<SampleMount>(alignedMount);
   const [customSample, setCustomSample] = createSignal<FilmStack>();
   const recordedSample = createMemo(() => {
     const s = sample();
@@ -94,7 +114,7 @@ export function App() {
   const current = createMemo(() => scans()[scanIndex()]);
   const [selected, setSelected] = createSignal(-1);
   const [view, setView] = createSignal<View>("goniometer");
-  const [panel, setPanel] = createSignal<"axes" | "hkl" | "command">("axes");
+  const [panel, setPanel] = createSignal<"axes" | "hkl" | "workflow" | "command">("axes");
   const [busy, setBusy] = createSignal(false),
     [error, setError] = createSignal("");
   const [phase, setPhase] = createSignal<Phase>("STO"),
@@ -109,21 +129,81 @@ export function App() {
   const [message, setMessage] = createSignal("wa で現在位置を確認できます。");
   const [command, setCommand] = createSignal("");
   const [jog, setJog] = createSignal(0.1);
-  const [physical, setPhysical] = createSignal(false);
+  const [axisMode, setAxisMode] = createSignal<"scan" | "physical" | "coupled">("scan");
   const [speed, setSpeed] = createSignal(120);
   const controlPose = () => (busy() ? pose() : destination());
   const draftPlan = createMemo(() => (busy() ? plan() : { ...plan(), base: destination() }));
   let dialog!: HTMLDialogElement, importFile!: HTMLInputElement;
   let frame = 0;
-  onCleanup(() => cancelAnimationFrame(frame));
-  const g = createMemo(() => geometry(pose()));
-  const liveRate = createMemo(() => intensity(pose(), sample(), spectrum(), plan().slit));
+  let errorTimer: number | undefined;
+  let lastPlanToast = "";
+  const [toastSeq, setToastSeq] = createSignal(0);
+  function showError(msg: string) {
+    window.clearTimeout(errorTimer);
+    setError(msg);
+    if (msg) {
+      setToastSeq((n) => n + 1);
+      errorTimer = window.setTimeout(() => setError(""), 5000);
+    }
+  }
+  function clearError() {
+    window.clearTimeout(errorTimer);
+    setError("");
+  }
+  function handlePlanError(msg: string) {
+    if (msg) {
+      lastPlanToast = msg;
+      showError(msg);
+    } else if (lastPlanToast && error() === lastPlanToast) {
+      lastPlanToast = "";
+      clearError();
+    } else {
+      lastPlanToast = "";
+    }
+  }
+  onCleanup(() => {
+    cancelAnimationFrame(frame);
+    window.clearTimeout(errorTimer);
+  });
+  const g = createMemo(() => geometry(pose(), K_ALPHA1, mount()));
+  const liveRate = () => intensity(pose(), sample(), spectrum(), plan().slit, mount());
+  const workflowSubstrate = createMemo(() => substrateTarget(sample()));
+  const workflowFilm = createMemo(() => filmTarget(sample()));
+  const workflowSelectedFilmAngle = createMemo(() => {
+    if (panel() !== "workflow") return undefined;
+    const sc = current(),
+      idx = selected();
+    if (sc.plan.mode === "symmetric" && idx >= 0 && sc.data[idx]) return sc.data[idx].x;
+    return undefined;
+  });
+  const detectedHalfCut = createMemo(() => {
+    if (panel() !== "workflow") return undefined;
+    const sc = current();
+    return sc.plan.axis === "z" ? halfCutZ(sc.data) : undefined;
+  });
+  const detectedDirectOmega = createMemo(() => {
+    if (panel() !== "workflow") return undefined;
+    const sc = current();
+    return sc.plan.axis === "omega" && Math.abs(sc.plan.base.twoTheta) < 0.5
+      ? peakCenter(sc.data)
+      : undefined;
+  });
+  const detectedSubstrateOmega = createMemo(() => {
+    if (panel() !== "workflow") return undefined;
+    const sc = current();
+    return sc.plan.axis === "omega" && sc.plan.base.twoTheta >= 5 ? peakCenter(sc.data) : undefined;
+  });
+  const detectedSubstrateRx = createMemo(() => {
+    if (panel() !== "workflow") return undefined;
+    const sc = current();
+    return sc.plan.axis === "rx" ? peakCenter(sc.data) : undefined;
+  });
   function attempt(fn: () => void) {
     try {
       fn();
-      setError("");
+      clearError();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      showError(e instanceof Error ? e.message : String(e));
     }
   }
   function travel(target: Pose, arrived?: () => void) {
@@ -180,9 +260,14 @@ export function App() {
     setSample(s);
   }
   function chooseSample(s: Sample) {
+    setMount(alignedMount);
     chooseMode(plan().mode, s);
     if (typeof s === "object") setCustomSample(s);
     activateSample(s);
+  }
+  function preparePlan(next: Plan) {
+    setPlan(next);
+    move(next.base);
   }
   function editSample() {
     const s = sample();
@@ -218,7 +303,8 @@ export function App() {
     const points = planPoints(actual);
     const timing = planSummary(actual);
     const s = sample(),
-      sp = spectrum();
+      sp = spectrum(),
+      m = mount();
     const scan: Scan = { plan: actual, data: [], sample: s, spectrum: sp, complete: false };
     const history = scans().slice(-11);
     setPlan(actual);
@@ -246,7 +332,7 @@ export function App() {
           const next = Math.min(end, due, total + 512);
           if (next > total) {
             for (let i = total; i < next; i++)
-              scan.data.push(measure(points[i], s, sp, actual.slit));
+              scan.data.push(measure(points[i], s, sp, actual.slit, m));
             total = next;
             scan.complete = total === points.length;
             setScans([...history, { ...scan, data: [...scan.data] }]);
@@ -275,7 +361,7 @@ export function App() {
           frame = requestAnimationFrame(tick);
         } catch (e) {
           halt();
-          setError(e instanceof Error ? e.message : String(e));
+          showError(e instanceof Error ? e.message : String(e));
         }
       }
       frame = requestAnimationFrame(tick);
@@ -317,6 +403,20 @@ export function App() {
       if (!key) throw Error("未知の軸です。");
       return key;
     };
+    const coupledAliases: Record<string, CoupledAxis> = {
+      "2θ/θ": "twoThetaTheta",
+      "2theta/theta": "twoThetaTheta",
+      "tth/th": "twoThetaTheta",
+      "2θ/ω": "twoThetaOmega",
+      "2theta/omega": "twoThetaOmega",
+      "tth/om": "twoThetaOmega",
+      "2θχ/φ": "twoThetaChiPhi",
+      "2θχ/Φ": "twoThetaChiPhi",
+      "2thetachi/phi": "twoThetaChiPhi",
+      "tthchi/phi": "twoThetaChiPhi",
+    };
+    const coupledAxis = (name: string): CoupledAxis | undefined =>
+      coupledAliases[name] ?? coupledAliases[name?.toLowerCase()];
     if (op === "wa") {
       setMessage(axisKeys.map((k) => axes[k].symbol + " " + format(pose()[k])).join("  "));
       return;
@@ -327,10 +427,17 @@ export function App() {
     }
     if (op === "mv" || op === "mvr") {
       if (args.length < 2 || args.length % 2) throw Error("mv 軸名 位置 [軸名 位置 …]");
-      const p = { ...destination() };
+      let p = { ...destination() };
       for (let i = 0; i < args.length; i += 2) {
-        const k = axis(args[i]);
-        p[k] = (op === "mvr" ? p[k] : 0) + n(i + 1);
+        const coupled = coupledAxis(args[i]);
+        if (coupled) {
+          const primary: Axis = coupled === "twoThetaChiPhi" ? "twoThetaChi" : "twoTheta";
+          const target = (op === "mvr" ? p[primary] : 0) + n(i + 1);
+          p = coupledPose(coupled, target, p);
+        } else {
+          const k = axis(args[i]);
+          p[k] = (op === "mvr" ? p[k] : 0) + n(i + 1);
+        }
       }
       move(p);
       setMessage("目標位置 · " + command());
@@ -368,6 +475,7 @@ export function App() {
         stacks: archive.stacks,
         spectrum: spectrum(),
         pose: pose(),
+        ...(isAlignedMount(mount()) ? {} : { mount: mount() }),
         plan: draftPlan(),
         scans: history,
         scanIndex: scanIndex(),
@@ -438,6 +546,22 @@ export function App() {
           throw Error("測定点に不正な値があります。");
       }
     }
+    let loadedMount = alignedMount;
+    if (s.mount !== undefined) {
+      if (
+        !s.mount ||
+        typeof s.mount !== "object" ||
+        ![s.mount.z, s.mount.rx, s.mount.ry, s.mount.miscutY].every(Number.isFinite)
+      )
+        throw Error("試料マウント条件を確認してください。");
+      loadedMount = {
+        z: s.mount.z,
+        rx: s.mount.rx,
+        ry: s.mount.ry,
+        miscutY: s.mount.miscutY,
+      };
+    }
+    setMount(loadedMount);
     setCustomSample(custom);
     activateSample(s.sample);
     setSpectrum(s.spectrum);
@@ -482,6 +606,50 @@ export function App() {
           }}
         />
         <button class="jog" aria-label={symbol + " 増加"} onClick={() => moveArm(angle() + jog())}>
+          +
+        </button>
+      </div>
+    );
+  }
+  function coupledField(kind: CoupledAxis, id: string, symbol: string, label: string) {
+    const primary: Axis = kind === "twoThetaChiPhi" ? "twoThetaChi" : "twoTheta";
+    const angle = () => controlPose()[primary];
+    const moveCoupled = (value: number) =>
+      attempt(() => {
+        move(coupledPose(kind, value, destination()));
+      });
+    return (
+      <div class="motor-row coupled-row">
+        <label for={id}>
+          <strong>{symbol}</strong>
+          <span>{label}</span>
+        </label>
+        <button
+          class="jog"
+          aria-label={symbol + " 減少"}
+          onClick={() => moveCoupled(Number((destination()[primary] - jog()).toFixed(6)))}
+        >
+          −
+        </button>
+        <input
+          id={id}
+          aria-label={symbol + " " + label}
+          type="number"
+          step="any"
+          value={Number(angle().toFixed(5))}
+          onChange={(e) => {
+            const el = e.currentTarget;
+            moveCoupled(el.valueAsNumber);
+            queueMicrotask(() => {
+              el.value = String(Number(angle().toFixed(5)));
+            });
+          }}
+        />
+        <button
+          class="jog"
+          aria-label={symbol + " 増加"}
+          onClick={() => moveCoupled(Number((destination()[primary] + jog()).toFixed(6)))}
+        >
           +
         </button>
       </div>
@@ -556,9 +724,21 @@ export function App() {
           ))}
         </nav>
         {error() && (
-          <div class="error" role="alert">
-            {error()}{" "}
-            <button onClick={() => setError("")} aria-label="エラーを閉じる">
+          <div
+            class="toast error"
+            role="alert"
+            aria-live="assertive"
+            data-toast-seq={toastSeq()}
+            onPointerEnter={() => window.clearTimeout(errorTimer)}
+            onPointerLeave={() => {
+              if (error()) errorTimer = window.setTimeout(() => setError(""), 2500);
+            }}
+          >
+            <span class="toast-icon" aria-hidden="true">
+              ⚠
+            </span>
+            <span class="toast-text">{error()}</span>
+            <button onClick={clearError} aria-label="エラーを閉じる">
               ×
             </button>
           </div>
@@ -651,9 +831,9 @@ export function App() {
                 <h2>ゴニオ制御</h2>
               </div>
               <div class="subnav" role="group" aria-label="制御パネル">
-                {(["axes", "hkl", "command"] as const).map((k, i) => (
+                {(["axes", "hkl", "workflow", "command"] as const).map((k, i) => (
                   <button class={panel() === k ? "chosen" : ""} onClick={() => setPanel(k)}>
-                    {["軸位置", "HKL", "コマンド"][i]}
+                    {["軸位置", "HKL", "手順", "コマンド"][i]}
                   </button>
                 ))}
               </div>
@@ -664,11 +844,14 @@ export function App() {
                       <label>
                         <select
                           aria-label="アームの操作座標"
-                          value={physical() ? "physical" : "scan"}
-                          onChange={(e) => setPhysical(e.currentTarget.value === "physical")}
+                          value={axisMode()}
+                          onChange={(e) =>
+                            setAxisMode(e.currentTarget.value as "scan" | "physical" | "coupled")
+                          }
                         >
                           <option value="scan">測定軸 ω / 2θ</option>
                           <option value="physical">実アーム θs / θd</option>
+                          <option value="coupled">連動 2θ/θ・2θ/ω・2θχ/φ</option>
                         </select>
                       </label>
                       <label>
@@ -680,18 +863,31 @@ export function App() {
                         </select>
                       </label>
                     </div>
-                    {physical() ? (
+                    {axisMode() === "physical" ? (
                       <>
                         {armField(true)}
                         {armField(false)}
+                        {axisKeys.slice(2).map(motorField)}
+                      </>
+                    ) : axisMode() === "coupled" ? (
+                      <>
+                        {coupledField("twoThetaTheta", "coupled-2theta-theta", "2θ/θ", "面外対称")}
+                        {coupledField("twoThetaOmega", "coupled-2theta-omega", "2θ/ω", "面外連動")}
+                        {coupledField(
+                          "twoThetaChiPhi",
+                          "coupled-2thetachi-phi",
+                          "2θχ/φ",
+                          "面内連動",
+                        )}
+                        {(["omega", "phi", "chi", "z", "rx", "ry"] as const).map(motorField)}
                       </>
                     ) : (
                       <>
                         {motorField("omega")}
                         {motorField("twoTheta")}
+                        {axisKeys.slice(2).map(motorField)}
                       </>
                     )}
-                    {axisKeys.slice(2).map(motorField)}
                     <p class="hint">角度は °、Z は mm</p>
                   </>
                 )}
@@ -752,6 +948,207 @@ export function App() {
                     </button>
                   </div>
                 )}
+                {panel() === "workflow" && (
+                  <div class="workflow-panel">
+                    <div class="workflow-status">
+                      <span>
+                        {isAlignedMount(mount())
+                          ? `整列済み（半割り Z = ${mount().z.toFixed(2)} mm）`
+                          : "未調整試料（高さ・あおりズレあり）"}
+                      </span>
+                      <div class="workflow-actions">
+                        <button
+                          class="secondary"
+                          onClick={() =>
+                            attempt(() => {
+                              setMount(unalignedMount);
+                              move(unalignedStartPose);
+                            })
+                          }
+                        >
+                          未調整試料をセット
+                        </button>
+                        {!isAlignedMount(mount()) && (
+                          <button
+                            onClick={() =>
+                              attempt(() => {
+                                setMount(alignedMount);
+                                move(flat);
+                              })
+                            }
+                          >
+                            整列済みに戻す
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <ol class="workflow-steps">
+                      <li>
+                        <strong>1. 半割り（Z 位置調整）</strong>
+                        <p>ダイレクトビームが50%になる Z を探します。</p>
+                        <div class="workflow-actions">
+                          <button
+                            class="secondary"
+                            onClick={() =>
+                              attempt(() => preparePlan(halfCutPlan(sample(), destination())))
+                            }
+                          >
+                            Z走査セット
+                          </button>
+                          {detectedHalfCut() !== undefined && (
+                            <button
+                              onClick={() =>
+                                attempt(() =>
+                                  move({
+                                    ...destination(),
+                                    z: Number(detectedHalfCut()!.toFixed(4)),
+                                  }),
+                                )
+                              }
+                            >
+                              半割り Z={detectedHalfCut()!.toFixed(3)} へ
+                            </button>
+                          )}
+                        </div>
+                      </li>
+                      <li>
+                        <strong>2. ω 平行出し</strong>
+                        <p>2θ=0° で試料表面をビームに平行にします。</p>
+                        <div class="workflow-actions">
+                          <button
+                            class="secondary"
+                            onClick={() =>
+                              attempt(() => preparePlan(directOmegaPlan(sample(), destination())))
+                            }
+                          >
+                            ω走査セット
+                          </button>
+                          {detectedDirectOmega() && (
+                            <button
+                              onClick={() =>
+                                attempt(() =>
+                                  move({
+                                    ...destination(),
+                                    ry: Number(
+                                      (destination().ry - detectedDirectOmega()!.x).toFixed(4),
+                                    ),
+                                    omega: 0,
+                                  }),
+                                )
+                              }
+                            >
+                              ω={detectedDirectOmega()!.x.toFixed(3)}° → Ry補正
+                            </button>
+                          )}
+                        </div>
+                      </li>
+                      <li>
+                        <strong>
+                          3. 基板の軸立て（{workflowSubstrate().phaseLabel}{" "}
+                          {workflowSubstrate().hkl.join(" ")}）
+                        </strong>
+                        <p>2θ={workflowSubstrate().twoTheta.toFixed(2)}° で ω・Rx を合わせます。</p>
+                        <div class="workflow-actions">
+                          <button
+                            class="secondary"
+                            onClick={() =>
+                              attempt(() =>
+                                preparePlan(substrateOmegaPlan(sample(), destination())),
+                              )
+                            }
+                          >
+                            基板ωセット
+                          </button>
+                          <button
+                            class="secondary"
+                            onClick={() =>
+                              attempt(() => preparePlan(substrateRxPlan(sample(), destination())))
+                            }
+                          >
+                            基板Rxセット
+                          </button>
+                          {detectedSubstrateOmega() && (
+                            <button
+                              onClick={() =>
+                                attempt(() => {
+                                  const half = current().plan.base.twoTheta / 2;
+                                  const delta = detectedSubstrateOmega()!.x - half;
+                                  move({
+                                    ...destination(),
+                                    ry: Number((destination().ry - delta).toFixed(4)),
+                                    omega: half,
+                                  });
+                                })
+                              }
+                            >
+                              Δω={(
+                                detectedSubstrateOmega()!.x -
+                                current().plan.base.twoTheta / 2
+                              ).toFixed(3)}
+                              ° → Ry補正
+                            </button>
+                          )}
+                          {detectedSubstrateRx() && (
+                            <button
+                              onClick={() =>
+                                attempt(() =>
+                                  move({
+                                    ...destination(),
+                                    rx: Number(detectedSubstrateRx()!.x.toFixed(4)),
+                                  }),
+                                )
+                              }
+                            >
+                              Rx={detectedSubstrateRx()!.x.toFixed(3)}° へ
+                            </button>
+                          )}
+                        </div>
+                      </li>
+                      <li>
+                        <strong>4. 2θ/ω 測定</strong>
+                        <p>調整済み姿勢で 10～100° (0.02°, 3°/min) を走査します。</p>
+                        <div class="workflow-actions">
+                          <button
+                            class="secondary"
+                            onClick={() =>
+                              attempt(() =>
+                                preparePlan(alignedSymmetricPlan(sample(), destination())),
+                              )
+                            }
+                          >
+                            2θ/ω セット
+                          </button>
+                        </div>
+                      </li>
+                      <li>
+                        <strong>5. 膜ピーク → ロッキングカーブ</strong>
+                        <p>
+                          {workflowSelectedFilmAngle() !== undefined
+                            ? `選択点 2θ=${workflowSelectedFilmAngle()!.toFixed(3)}° で ω 走査`
+                            : `${workflowFilm().phaseLabel} ${workflowFilm().hkl.join(" ")} · 2θ=${workflowFilm().twoTheta.toFixed(2)}°`}
+                        </p>
+                        <div class="workflow-actions">
+                          <button
+                            class="secondary"
+                            onClick={() =>
+                              attempt(() =>
+                                preparePlan(
+                                  filmRockingPlan(
+                                    sample(),
+                                    destination(),
+                                    workflowSelectedFilmAngle(),
+                                  ),
+                                ),
+                              )
+                            }
+                          >
+                            膜位置へ移動 & ωセット
+                          </button>
+                        </div>
+                      </li>
+                    </ol>
+                  </div>
+                )}
                 {panel() === "command" && (
                   <form
                     class="form-stack inner"
@@ -802,7 +1199,7 @@ export function App() {
                       const s = await f.text();
                       attempt(() => loadSession(s));
                     } catch (err) {
-                      setError(String(err));
+                      showError(String(err));
                     }
                   }
                 }}
@@ -812,6 +1209,7 @@ export function App() {
           <div class="main-col">
             <Instrument
               pose={pose()}
+              mount={mount()}
               plan={draftPlan()}
               spectrum={spectrum()}
               pathSpectrum={current().spectrum}
@@ -822,6 +1220,7 @@ export function App() {
               path={current().sample === sample() ? current().data : []}
               view={view()}
               onView={setView}
+              onPlanError={handlePlanError}
             />
             <div class="readouts card">
               {(
@@ -938,7 +1337,9 @@ export function App() {
           <p>
             水平試料を基準に、線源は θs = ω、受光アームは θd = 2θ − ω で動きます。面内軸 2θχ
             は受光アームに載ります。2θ = ω にすると受光軌道が水平になります。面内連動では Δφ = Δ2θχ
-            / 2 です。
+            / 2 です。試料高さ Z の既定半割り位置は 1.000 mm です。逆格子マップの Live
+            モードでは、3D 逆格子点を保持したまま試料の回転（φ・χ・Rx・Ry）に連動して回転させ、光学面に乗っているピークのみを表示します。試料基準の
+            Qx–Qz / Qx–Qy マップでも各断面に乗っている反射のみを表示します。
           </p>
           <h3>薄膜用ステージ</h3>
           <p>
