@@ -133,7 +133,24 @@ export function App() {
   const draftPlan = createMemo(() => (busy() ? plan() : { ...plan(), base: destination() }));
   let dialog!: HTMLDialogElement, importFile!: HTMLInputElement;
   let frame = 0;
-  onCleanup(() => cancelAnimationFrame(frame));
+  let errorTimer: number | undefined;
+  const [toastSeq, setToastSeq] = createSignal(0);
+  function showError(msg: string) {
+    window.clearTimeout(errorTimer);
+    setError(msg);
+    if (msg) {
+      setToastSeq((n) => n + 1);
+      errorTimer = window.setTimeout(() => setError(""), 5000);
+    }
+  }
+  function clearError() {
+    window.clearTimeout(errorTimer);
+    setError("");
+  }
+  onCleanup(() => {
+    cancelAnimationFrame(frame);
+    window.clearTimeout(errorTimer);
+  });
   const g = createMemo(() => geometry(pose(), K_ALPHA1, mount()));
   const liveRate = createMemo(() => intensity(pose(), sample(), spectrum(), plan().slit, mount()));
   const workflowSubstrate = createMemo(() => substrateTarget(sample()));
@@ -165,9 +182,9 @@ export function App() {
   function attempt(fn: () => void) {
     try {
       fn();
-      setError("");
+      clearError();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      showError(e instanceof Error ? e.message : String(e));
     }
   }
   function travel(target: Pose, arrived?: () => void) {
@@ -325,7 +342,7 @@ export function App() {
           frame = requestAnimationFrame(tick);
         } catch (e) {
           halt();
-          setError(e instanceof Error ? e.message : String(e));
+          showError(e instanceof Error ? e.message : String(e));
         }
       }
       frame = requestAnimationFrame(tick);
@@ -623,9 +640,21 @@ export function App() {
           ))}
         </nav>
         {error() && (
-          <div class="error" role="alert">
-            {error()}{" "}
-            <button onClick={() => setError("")} aria-label="エラーを閉じる">
+          <div
+            class="toast error"
+            role="alert"
+            aria-live="assertive"
+            data-toast-seq={toastSeq()}
+            onPointerEnter={() => window.clearTimeout(errorTimer)}
+            onPointerLeave={() => {
+              if (error()) errorTimer = window.setTimeout(() => setError(""), 2500);
+            }}
+          >
+            <span class="toast-icon" aria-hidden="true">
+              ⚠
+            </span>
+            <span class="toast-text">{error()}</span>
+            <button onClick={clearError} aria-label="エラーを閉じる">
               ×
             </button>
           </div>
@@ -1070,7 +1099,7 @@ export function App() {
                       const s = await f.text();
                       attempt(() => loadSession(s));
                     } catch (err) {
-                      setError(String(err));
+                      showError(String(err));
                     }
                   }
                 }}

@@ -286,6 +286,18 @@ export async function checkMapInteractions(page) {
   await page.getByRole("button", { name: "整列済みに戻す" }).click();
   await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
   await page.getByRole("button", { name: "軸位置", exact: true }).click();
+  // Out-of-range axis input displays a fixed warning toast without shifting layout.
+  await page.locator("#axis-omega").fill("-10");
+  await page.locator("#axis-omega").press("Enter");
+  const toast = page.locator(".toast.error");
+  await expect(toast).toBeVisible();
+  await expect(toast).toContainText("ω の入力範囲は -5 ～ 90 ° です。");
+  assert.equal(
+    await toast.evaluate((el) => getComputedStyle(el).position),
+    "fixed",
+  );
+  await toast.getByRole("button", { name: "エラーを閉じる" }).click();
+  await expect(toast).toHaveCount(0);
   await page.getByRole("button", { name: "逆格子", exact: true }).click();
   await page.getByRole("button", { name: "視点リセット" }).click();
   await page.getByRole("button", { name: "逆格子3Dを拡大" }).click();
