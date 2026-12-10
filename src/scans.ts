@@ -29,23 +29,24 @@ export const modes = {
 export type Mode = keyof typeof modes;
 export interface Optics {
   inPlane: boolean;
-  standardPsa: "open" | "0.5deg";
 }
 export const opticalTrains = {
-  open: { incident: "Soller slit open", receiver: "PSA open" },
-  standard: { incident: "Soller slit open", receiver: "PSA 0.5deg" },
-  inplane: { incident: "In-plane PSC 0.5deg (short)", receiver: "In-plane PSA 0.5deg" },
+  outOfPlane: { incident: "Soller slit open", receiving: ["PSA open", "Soller slit 2.5 deg"] },
+  inPlane: {
+    incident: "In-plane PSC 0.5deg (short)",
+    receiving: ["PSA open", "In-plane PSA 0.5deg"],
+  },
 } as const;
 export type OpticalTrain = keyof typeof opticalTrains;
 export function mountedTrain(optics: Optics): OpticalTrain {
-  return optics.inPlane ? "inplane" : optics.standardPsa === "0.5deg" ? "standard" : "open";
+  return optics.inPlane ? "inPlane" : "outOfPlane";
 }
 export function opticsForMode(mode: Mode, previous?: Optics): Optics {
   const inPlane =
     mode === "single" || mode === "height"
       ? (previous?.inPlane ?? false)
       : mode === "inplane" || mode === "detector" || mode === "azimuth";
-  return { inPlane, standardPsa: previous?.standardPsa ?? "open" };
+  return { inPlane };
 }
 export interface Plan {
   mode: Mode;
@@ -258,6 +259,7 @@ export function csv(scan: Scan) {
       "model_cps",
       "incident_collimator",
       "receiving_unit_1",
+      "receiving_unit_2",
     ].join(","),
     ...scan.data.map((d) =>
       [
@@ -273,7 +275,7 @@ export function csv(scan: Scan) {
         ...d.q,
         d.rate,
         parts.incident,
-        parts.receiver,
+        ...parts.receiving,
       ].join(","),
     ),
   ].join("\n");

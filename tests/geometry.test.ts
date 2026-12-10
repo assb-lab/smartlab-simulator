@@ -29,15 +29,17 @@ function close(actual: number, target: number, tol = 1e-9) {
 }
 
 test("in-plane presets install both collimators and independent moves retain the fitted train", () => {
-  const normal = { inPlane: false, standardPsa: "0.5deg" } as const;
+  const normal = { inPlane: false };
   for (const mode of ["inplane", "detector", "azimuth"] as const) {
     const inPlane = preset(mode, "film", flat, normal).optics;
-    assert.equal(mountedTrain(inPlane), "inplane");
-    assert.equal(mountedTrain(preset("single", "film", flat, inPlane).optics), "inplane");
-    assert.equal(mountedTrain(preset("height", "film", flat, inPlane).optics), "inplane");
-    assert.equal(mountedTrain(preset("symmetric", "film", flat, inPlane).optics), "standard");
+    assert.equal(mountedTrain(inPlane), "inPlane");
+    assert.equal(mountedTrain(preset("single", "film", flat, inPlane).optics), "inPlane");
+    assert.equal(mountedTrain(preset("height", "film", flat, inPlane).optics), "inPlane");
+    for (const mode of ["symmetric", "grazing", "rocking", "xrr", "rsm"] as const) {
+      assert.equal(mountedTrain(preset(mode, "film", flat, inPlane).optics), "outOfPlane");
+    }
   }
-  assert.equal(mountedTrain(preset("symmetric", "film", flat).optics), "open");
+  assert.equal(mountedTrain(preset("symmetric", "film", flat).optics), "outOfPlane");
 });
 test("independent arms leave a flat specimen horizontal in a symmetric scan", () => {
   for (const angle of [0, 0.3, 25, 65]) {
@@ -155,7 +157,13 @@ test("RSM independent rocking rows, CSV coordinates and acquisition order", () =
     complete: true,
   }).split("\n");
   assert.equal(lines.length, 10);
-  assert.equal(lines[0].split(",").length, lines[1].split(",").length);
+  const columns = lines[0].split(",");
+  for (const line of lines.slice(1)) {
+    const values = line.split(",");
+    assert.equal(values.length, columns.length);
+    assert.equal(values[columns.indexOf("receiving_unit_1")], "PSA open");
+    assert.equal(values[columns.indexOf("receiving_unit_2")], "Soller slit 2.5 deg");
+  }
 });
 test("Parratt reflectivity and knife-edge illumination respond to angle and height", () => {
   for (const s of ["silicon", "film"] as const) {

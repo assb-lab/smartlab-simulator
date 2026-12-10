@@ -18,19 +18,18 @@ export function bindRig(root: Object3D) {
     rx = node("SL_RX");
   const openSoller = node("SL_INCIDENT_SOLLER_OPEN"),
     shortPsc = node("SL_INCIDENT_PSC_05"),
-    openPsa = node("SL_PSA_OPEN"),
+    receivingSoller = node("SL_SOLLER_25"),
     halfDegreePsa = node("SL_PSA_05");
   // The GLB parks spare parts at zero scale for viewers without a rig.
   for (const spare of [shortPsc, halfDegreePsa]) spare.scale.setScalar(1);
   function setOptics(train: OpticalTrain) {
-    openSoller.visible = train !== "inplane";
-    shortPsc.visible = train === "inplane";
-    openPsa.visible = train === "open";
-    halfDegreePsa.visible = train !== "open";
-    // Local beam axis is +X. A quarter-turn brings the top face to the operator.
-    halfDegreePsa.rotation.x = train === "inplane" ? Math.PI / 2 : 0;
+    const inPlane = train === "inPlane";
+    openSoller.visible = receivingSoller.visible = !inPlane;
+    shortPsc.visible = halfDegreePsa.visible = inPlane;
   }
-  setOptics("open");
+  // The in-plane PSA is mounted in slot 2 with its top face toward the operator.
+  halfDegreePsa.rotation.x = Math.PI / 2;
+  setOptics("outOfPlane");
   return {
     enclosure: node("SL_ENCLOSURE"),
     fixedBase: node("SL_GONIO_BASE"),

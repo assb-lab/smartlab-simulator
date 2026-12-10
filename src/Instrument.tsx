@@ -234,8 +234,8 @@ export function Instrument(props: {
           ? opticFocus() === "cables"
             ? "受光側の配線。⑦・⑧・⑨は接続、⑩は空き。離れた端子に検出器を接続"
             : "受光光学系。試料側から " +
-              opticalTrains[props.train].receiver +
-              "、Soller slit 2.5 deg の順に装着"
+              opticalTrains[props.train].receiving.join("、") +
+              " の順に装着"
           : v === "optics"
             ? "入射光学系。" + opticalTrains[props.train].incident
             : "SmartLab 3Dモデル。ドラッグで回転、ホイールで拡大",

@@ -263,10 +263,11 @@ export function App() {
       if (
         !p.optics ||
         typeof p.optics.inPlane !== "boolean" ||
-        !["open", "0.5deg"].includes(p.optics.standardPsa) ||
         p.optics.inPlane !== opticsForMode(p.mode, p.optics).inPlane
       )
         throw Error("光学系と測定モードの組み合わせを確認してください。");
+      // Older files may carry a superseded PSA choice. Keep the installation used by the scan.
+      p.optics = { inPlane: p.optics.inPlane };
       validatePose(p.base);
       return planPoints(p);
     }
@@ -443,32 +444,23 @@ export function App() {
                   </select>
                 </label>
                 <div class="optics-condition">
-                  <span>入射コリメータ</span>
-                  <output>{opticalTrains[train()].incident}</output>
+                  <span id="incident-collimator-label">入射コリメータ</span>
+                  <output aria-labelledby="incident-collimator-label">
+                    {opticalTrains[train()].incident}
+                  </output>
                 </div>
-                <label>
-                  受光ユニット1
-                  {plan().optics.inPlane ? (
-                    <output>{opticalTrains.inplane.receiver}</output>
-                  ) : (
-                    <select
-                      aria-label="受光ユニット1"
-                      value={plan().optics.standardPsa}
-                      onChange={(e) =>
-                        setPlan({
-                          ...plan(),
-                          optics: {
-                            ...plan().optics,
-                            standardPsa: e.currentTarget.value === "0.5deg" ? "0.5deg" : "open",
-                          },
-                        })
-                      }
-                    >
-                      <option value="open">PSA open</option>
-                      <option value="0.5deg">PSA 0.5deg</option>
-                    </select>
-                  )}
-                </label>
+                <div class="optics-condition">
+                  <span id="receiving-unit-1-label">受光ユニット1（試料側）</span>
+                  <output aria-labelledby="receiving-unit-1-label">
+                    {opticalTrains[train()].receiving[0]}
+                  </output>
+                </div>
+                <div class="optics-condition">
+                  <span id="receiving-unit-2-label">受光ユニット2（検出器側）</span>
+                  <output aria-labelledby="receiving-unit-2-label">
+                    {opticalTrains[train()].receiving[1]}
+                  </output>
+                </div>
                 <label>
                   線源
                   <select

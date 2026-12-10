@@ -18,9 +18,9 @@ SOURCE_SHA256 = "d594e0d2d7a0a21afc44862b7ab46e2ce42cedfb7f0edd56261bb1ab7f89271
 CENTER = Vector((0.0, -0.120, 1.235))
 OPTICAL_RADIUS = 0.300
 ANGLE = math.radians(20)
-OPEN_UNITS = ("SL_INCIDENT_SOLLER_OPEN", "SL_PSA_OPEN")
+OUT_OF_PLANE_UNITS = ("SL_INCIDENT_SOLLER_OPEN", "SL_SOLLER_25")
 INPLANE_UNITS = ("SL_INCIDENT_PSC_05", "SL_PSA_05")
-OPEN_COLLECTION = "09 | Open exchange units"
+OUT_OF_PLANE_COLLECTION = "09 | Out-of-plane exchange units"
 INPLANE_COLLECTION = "10 | In-plane exchange units"
 RIG = {}
 PAINT = {}
@@ -891,9 +891,9 @@ def make_incident_optics():
     )
     slot = "SL_INCIDENT_SLOT"
     axis(slot, group, (-0.1485, 0, 0))
-    for unit in (OPEN_UNITS[0], INPLANE_UNITS[0]):
+    for unit in (OUT_OF_PLANE_UNITS[0], INPLANE_UNITS[0]):
         axis(unit, slot)
-    incident_short_unit(OPEN_UNITS[0], False)
+    incident_short_unit(OUT_OF_PLANE_UNITS[0], False)
     incident_short_unit(INPLANE_UNITS[0], True)
     block("Ge module | lower seat", (-0.161, -0.040, -0.011), (0.061, 0.015, 0.005), group, "steel")
     for x in (-0.1905, -0.165):
@@ -1660,15 +1660,16 @@ def make_receiving_optics():
         "silver",
         0,
     )
-    psa, soller = "SL_RECEIVER_PSA", "SL_RECEIVER_SOLLER"
-    for name, x, adapter in ((psa, 0.145, "ROD"), (soller, 0.192, "RPS")):
+    left, right = "SL_RECEIVER_PSA", "SL_RECEIVER_SOLLER"
+    for name, x, adapter in ((left, 0.145, "ROD"), (right, 0.192, "RPS")):
         axis(name, group, (x, 0, 0))
         receiving_adapter(adapter, x, group)
-    for unit in (OPEN_UNITS[1], INPLANE_UNITS[1]):
-        axis(unit, psa)
-    receiver_psa(OPEN_UNITS[1])
+    axis("SL_PSA_OPEN", left)
+    receiver_psa("SL_PSA_OPEN")
+    for unit in (OUT_OF_PLANE_UNITS[1], INPLANE_UNITS[1]):
+        axis(unit, right)
+    receiver_soller(OUT_OF_PLANE_UNITS[1])
     receiver_half_degree_psa(INPLANE_UNITS[1])
-    receiver_soller(soller)
 
     # The fixed adapter and its two open side guides remain in place when the
     # protective detector cover is removed. The original active window is at R300.
@@ -1934,6 +1935,9 @@ def setup_native():
         "SmartLab Instruction Manual, pp. 13, 15, 40–42, 50–51, 55–57, 62–64, 70, 79–81. "
         "SmartLab + HyPix-3000/3000HE System, pp. 9–12, shows the two adapter leads, RS1 and detector."
     )
+    scene["Receiving order, sample to detector"] = (
+        "Out-of-plane: PSA open, Soller slit 2.5 deg. In-plane: PSA open, In-plane PSA 0.5deg."
+    )
     scene["Dimensional scope"] = (
         "Attachment envelopes, surface finishes and service routing are schematic."
     )
@@ -2061,7 +2065,10 @@ def setup_native():
             housing.objects.link(obj)
     # Use view-layer collection exclusions so both native configurations keep
     # their editable parts, while viewport, render and ray casts agree on the installed set.
-    for collection_name, units in ((OPEN_COLLECTION, OPEN_UNITS), (INPLANE_COLLECTION, INPLANE_UNITS)):
+    for collection_name, units in (
+        (OUT_OF_PLANE_COLLECTION, OUT_OF_PLANE_UNITS),
+        (INPLANE_COLLECTION, INPLANE_UNITS),
+    ):
         target_collection = collection(collection_name)
         for name in units:
             unit = RIG[name]
@@ -2073,7 +2080,7 @@ def setup_native():
         layout.layer_collection.children[INPLANE_COLLECTION].exclude = True
     inplane = scene.view_layers.new("In-plane optics")
     for entry in inplane.layer_collection.children:
-        if entry.name[:2] in ("01", "02", "03") or entry.name == OPEN_COLLECTION:
+        if entry.name[:2] in ("01", "02", "03") or entry.name == OUT_OF_PLANE_COLLECTION:
             entry.exclude = True
     RIG["SL_PSA_05"].rotation_euler.x = math.pi / 2
     scene.render.use_single_layer = True

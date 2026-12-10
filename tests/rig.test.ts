@@ -160,9 +160,8 @@ test("the modeled slits surround the open beam path, which ends at the HyPix ent
     assert.ok(offsetRay.intersectObject(optics).length > 0);
   }
   for (const [train, pose] of [
-    ["open", flat],
-    ["standard", flat],
-    ["inplane", { ...flat, omega: 5, twoTheta: 38, twoThetaChi: 27 }],
+    ["outOfPlane", flat],
+    ["inPlane", { ...flat, omega: 5, twoTheta: 38, twoThetaChi: 27 }],
   ] as const) {
     rig.setOptics(train);
     rig.apply(pose);
@@ -184,7 +183,7 @@ test("the receiving rail carries two exchange units, PSA open followed by the 2.
   const bytes = gunzipSync(readFileSync(new URL("../models/smartlab.glb.gz", import.meta.url)));
   const { scene } = await new GLTFLoader().parseAsync(new Uint8Array(bytes).buffer, "");
   const optics = scene.getObjectByName("SL_RECEIVING_OPTICS")!;
-  bindRig(scene).setOptics("open");
+  bindRig(scene).setOptics("outOfPlane");
   const units = optics.children
     .filter((part) => part.name.startsWith("SL_RECEIVER_") && !(part instanceof Mesh))
     .sort((a, b) => a.position.x - b.position.x);
@@ -198,10 +197,16 @@ test("the receiving rail carries two exchange units, PSA open followed by the 2.
   // between the fixed aperture wall and the detector mount.
   const frontRay = (x: number) =>
     new Raycaster(new Vector3(x, 0.01, 0.08), new Vector3(0, 0, -1), 0, 0.16);
-  assert.equal(frontRay((0.118 + psa.min.x) / 2).intersectObject(optics).length, 0);
-  assert.equal(frontRay((soller.max.x + 0.275) / 2).intersectObject(optics).length, 0);
+  assert.equal(
+    frontRay((0.118 + psa.min.x) / 2).intersectObjects(visibleMeshes(optics), false).length,
+    0,
+  );
+  assert.equal(
+    frontRay((soller.max.x + 0.275) / 2).intersectObjects(visibleMeshes(optics), false).length,
+    0,
+  );
   for (const part of units) {
-    assert.ok(frontRay(part.position.x).intersectObject(part).length > 0);
+    assert.ok(frontRay(part.position.x).intersectObjects(visibleMeshes(part), false).length > 0);
   }
   // Probe unprinted silver just inside and outside each engraved area. The
   // underlying surface must be continuous in both depth and finish.
@@ -222,31 +227,36 @@ test("the receiving rail carries two exchange units, PSA open followed by the 2.
   }
 });
 
-test("the in-plane mounting exchanges the incident short cassette and turns the same PSA top toward the operator", async () => {
+test("PSA open stays in slot 1 while slot 2 swaps the Soller for the rotated in-plane PSA", async () => {
   const bytes = gunzipSync(readFileSync(new URL("../models/smartlab.glb.gz", import.meta.url)));
   const { scene } = await new GLTFLoader().parseAsync(new Uint8Array(bytes).buffer, "");
   const rig = bindRig(scene);
   const open = scene.getObjectByName("SL_PSA_OPEN")!,
+    receivingSoller = scene.getObjectByName("SL_SOLLER_25")!,
     psa = scene.getObjectByName("SL_PSA_05")!;
   const soller = scene.getObjectByName("SL_INCIDENT_SOLLER_OPEN")!,
     psc = scene.getObjectByName("SL_INCIDENT_PSC_05")!;
-  assert.equal(open.parent, psa.parent);
+  assert.equal(open.parent?.name, "SL_RECEIVER_PSA");
+  assert.equal(psa.parent?.name, "SL_RECEIVER_SOLLER");
+  assert.equal(psa.parent, receivingSoller.parent);
   assert.equal(soller.parent, psc.parent);
-  for (const train of ["open", "standard", "inplane", "standard", "open"] as const) {
+  for (const train of ["outOfPlane", "inPlane", "outOfPlane"] as const) {
     rig.setOptics(train);
     scene.updateMatrixWorld(true);
+    const inPlane = train === "inPlane";
     assert.deepEqual(
-      [open.visible, psa.visible, soller.visible, psc.visible],
-      [train === "open", train !== "open", train !== "inplane", train === "inplane"],
+      [open.visible, receivingSoller.visible, psa.visible, soller.visible, psc.visible],
+      [true, !inPlane, inPlane, !inPlane, inPlane],
     );
-    const normal = new Vector3(0, 1, 0).transformDirection(psa.matrixWorld);
-    assert.ok(
-      normal.distanceTo(train === "inplane" ? new Vector3(0, 0, 1) : new Vector3(0, 1, 0)) < 1e-8,
-    );
-    assert.ok(
-      psa.getWorldPosition(new Vector3()).distanceTo(open.getWorldPosition(new Vector3())) < 1e-8,
-    );
-    for (const installed of [psa.visible ? psa : open, psc.visible ? psc : soller]) {
+    const right = inPlane ? psa : receivingSoller;
+    assert.ok(open.getWorldPosition(new Vector3()).distanceTo(new Vector3(0.145, 0, 0)) < 1e-7);
+    assert.ok(right.getWorldPosition(new Vector3()).distanceTo(new Vector3(0.192, 0, 0)) < 1e-7);
+    assert.ok(new Box3().setFromObject(open).max.x < new Box3().setFromObject(right).min.x);
+    if (inPlane) {
+      const normal = new Vector3(0, 1, 0).transformDirection(psa.matrixWorld);
+      assert.ok(normal.distanceTo(new Vector3(0, 0, 1)) < 1e-8);
+    }
+    for (const installed of [open, right, inPlane ? psc : soller]) {
       const bounds = new Box3().setFromObject(installed);
       assert.ok(
         bounds
