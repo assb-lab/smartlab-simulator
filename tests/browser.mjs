@@ -1,0 +1,110 @@
+// Exercise the shipped HTML in Chromium, including local file access without a server.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { resolve } from "node:path";
+import { chromium, expect } from "@playwright/test";
+
+const url = process.env.SMARTLAB_TEST_URL || pathToFileURL(resolve("dist/index.html")).href;
+const browser = await chromium.launch({
+  executablePath: process.env.CHROMIUM_EXECUTABLE,
+  args: ["--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader"],
+});
+try {
+  const page = await browser.newPage({
+    viewport: { width: 1320, height: 960 },
+    acceptDownloads: true,
+  });
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto(url);
+  await expect(page.getByRole("heading", { name: "測定ワークスペース" })).toBeVisible();
+  await expect(page.locator(".stage canvas")).toBeVisible();
+  await expect(page.locator(".stage-msg")).toHaveCount(0, { timeout: 35000 });
+  const stage = page.locator(".stage canvas");
+  await page.getByLabel("アームの操作座標").selectOption("physical");
+  const thetaD = await page.locator("#θd").inputValue();
+  await page.locator("#θs").fill("15");
+  await page.locator("#θs").press("Enter");
+  await expect(page.locator("#θd")).toHaveValue(thetaD);
+  await page.getByLabel("アームの操作座標").selectOption("scan");
+  await expect(page.locator("#axis-omega")).toHaveValue("15");
+  const before = await stage.screenshot();
+  await page.getByRole("button", { name: "装置全体", exact: true }).click();
+  const after = await stage.screenshot();
+  assert.notDeepEqual(before, after);
+  await page.getByRole("button", { name: "試料台", exact: true }).click();
+  await page.getByLabel("χ 試料傾斜", { exact: true }).fill("25");
+  await page.getByLabel("χ 試料傾斜", { exact: true }).press("Enter");
+  await expect(page.locator(".readouts > div").nth(2)).not.toContainText("23.236");
+  await page.getByLabel("試料", { exact: true }).selectOption("silicon");
+  await page.getByLabel("測定モード").selectOption("inplane");
+  await expect(page.locator("#axis-omega")).toHaveValue("0.3");
+  await expect(page.locator("#axis-twoTheta")).toHaveValue("0.3");
+  await expect(page.locator("#axis-chi")).toHaveValue("0");
+  await page.getByLabel("線源", { exact: true }).selectOption("ka1");
+  await page.getByLabel("点数", { exact: true }).fill("41");
+  await page.getByRole("button", { name: "スキャン実行" }).click();
+  await expect(page.getByRole("button", { name: "スキャン実行" })).toBeVisible({ timeout: 30000 });
+  await expect(page.locator(".plot-note")).toContainText("41 点");
+  const downloaded = page.waitForEvent("download");
+  await page.getByRole("button", { name: "CSV 出力" }).click();
+  const csv = await readFile(await (await downloaded).path(), "utf8");
+  const [header, ...lines] = csv.trim().split("\n");
+  assert.equal(lines.length, 41);
+  const cols = header.split(",");
+  let max = -Infinity,
+    peak = 0;
+  for (const line of lines) {
+    const point = Object.fromEntries(line.split(",").map((v, i) => [cols[i], v]));
+    assert.equal(point.sample, "silicon");
+    assert.equal(point.spectrum, "ka1");
+    assert.ok(Math.abs(+point.phi - Number(point.twoThetaChi) / 2) < 1e-7);
+    assert.ok(Math.abs(+point.beta_deg) < 1e-9);
+    if (+point.model_cps > max) {
+      max = +point.model_cps;
+      peak = +point.scan_coordinate;
+    }
+  }
+  assert.ok(Math.abs(peak - 47.303) < 0.01 && max > 1000);
+  await page.locator(".profile canvas").click({ position: { x: 110, y: 82 } });
+  await expect(page.locator(".plot-note")).toContainText("選択点");
+  await page.getByRole("button", { name: "逆格子", exact: true }).click();
+  await expect(page.locator(".stage-head")).toContainText("試料座標系");
+  await page.getByRole("button", { name: "HKL", exact: true }).click();
+  await page.getByLabel("h", { exact: true }).fill("4");
+  await page.getByRole("button", { name: "等入出射角の反射位置へ" }).click();
+  await expect(page.locator(".readouts")).toContainText("34.564");
+  const save = page.waitForEvent("download");
+  await page.getByRole("button", { name: "保存 ↓" }).click();
+  const session = await readFile(await (await save).path(), "utf8");
+  const saved = JSON.parse(session);
+  assert.equal(saved.scans.at(-1).data.length, 41);
+  await page.getByLabel("測定モード").selectOption("height");
+  await page
+    .locator("input[type=file]")
+    .setInputFiles({
+      name: "session.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(session),
+    });
+  await expect(page.locator(".readouts")).toContainText("34.564");
+  await page.getByLabel("測定モード").selectOption("rsm");
+  await page.getByLabel("点数", { exact: true }).fill("13");
+  await page.getByLabel("行数").fill("7");
+  await page.getByRole("button", { name: "スキャン実行" }).click();
+  await expect(page.locator(".profile h2")).toHaveText("逆格子マップ");
+  await expect(page.locator(".plot-note")).toContainText("91 点");
+  await page.getByRole("button", { name: "モデルと資料" }).click();
+  await expect(page.getByRole("dialog")).toContainText("Parratt");
+  await page.getByRole("button", { name: "閉じる", exact: true }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: "ゴニオ", exact: true }).click();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert.deepEqual(errors, []);
+  console.log(
+    "Chromium verified 3D model, camera views, axes, Si scan, HKL, RSM, CSV, session and mobile layout.",
+  );
+} finally {
+  await browser.close();
+}

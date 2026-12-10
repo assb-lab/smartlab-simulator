@@ -1,0 +1,92 @@
+import { add, dot, geometry, K_ALPHA1, K_ALPHA2, rad, scale, type Pose } from "./geometry.ts";
+import { nearby, crystals, type Sample } from "./crystal.ts";
+export type Spectrum = "doublet" | "ka1";
+type Complex = [number, number];
+const times = ([a, b]: Complex, [c, d]: Complex): Complex => [a * c - b * d, a * d + b * c];
+const plus = ([a, b]: Complex, [c, d]: Complex): Complex => [a + c, b + d];
+const minus = ([a, b]: Complex, [c, d]: Complex): Complex => [a - c, b - d];
+function divide(a: Complex, [c, d]: Complex): Complex {
+  const [x, y] = times(a, [c, -d]),
+    n = c * c + d * d;
+  return [x / n, y / n];
+}
+function exponential([a, b]: Complex): Complex {
+  return [Math.exp(a) * Math.cos(b), Math.exp(a) * Math.sin(b)];
+}
+// Parratt recursion from the upstream film model. Layer thickness, roughness and kz are in Å.
+export function reflectivity(alpha: number, lambda: number, sample: Sample) {
+  if (alpha <= 0) return 0;
+  const densities =
+    sample === "film"
+      ? [0, 138 / crystals.LCO.volume, 106 / crystals.SRO.volume, 84 / crystals.STO.volume]
+      : [0, 112 / crystals.Si.volume];
+  const thickness = sample === "film" ? [0, 800, 250, 0] : [0, 0];
+  const absorption = sample === "film" ? [Infinity, 150000, 100000, 200000] : [Infinity, 650000];
+  const k = (2 * Math.PI) / lambda;
+  const kz: Complex[] = densities.map((rho, i) => {
+    const real = (k * Math.sin(alpha * rad)) ** 2 - 4 * Math.PI * 2.8179403262e-5 * rho,
+      imag = k / absorption[i];
+    const length = Math.hypot(real, imag);
+    return [
+      Math.sqrt(Math.max(0, (length + real) / 2)),
+      Math.sqrt(Math.max(0, (length - real) / 2)),
+    ];
+  });
+  let reflection: Complex = [0, 0];
+  for (let j = kz.length - 2; j >= 0; j--) {
+    const lower = kz[j + 1],
+      product = times(kz[j], lower);
+    const rough = exponential([-32 * product[0], -32 * product[1]]);
+    const fresnel = times(divide(minus(kz[j], lower), plus(kz[j], lower)), rough);
+    const delayed = times(
+      reflection,
+      exponential([-2 * lower[1] * thickness[j + 1], 2 * lower[0] * thickness[j + 1]]),
+    );
+    reflection = divide(plus(fresnel, delayed), plus([1, 0], times(fresnel, delayed)));
+  }
+  return Math.min(1, reflection[0] ** 2 + reflection[1] ** 2);
+}
+const gaussian = (x: number, sigma: number) => Math.exp(-0.5 * (x / sigma) ** 2);
+function rate(p: Pose, sample: Sample, wavelength: number) {
+  const g = geometry(p, wavelength);
+  // A centered 5 mm specimen in a 0.10 mm high beam; Z moves the surface through the beam.
+  const halfProjection = 2.5 * Math.abs(Math.sin(g.alpha * rad));
+  const offCenter = Math.max(0, Math.abs(p.z * Math.cos(g.thetaS * rad)) - halfProjection);
+  const illumination = Math.min(1, (2 * halfProjection) / 0.1) * gaussian(offCenter, 0.1 / 2.355);
+  // Approximate the transmission edge of the opaque substrate near the direct beam.
+  const direct =
+    (2e5 * gaussian(g.scatteringAngle, 0.025)) /
+    (1 + Math.exp(Math.min(700, (p.z + halfProjection) / 0.024)));
+  if (g.alpha <= 0 || g.beta < -0.05 || illumination < 1e-10) return direct;
+  const reflected = add(g.ki, scale(g.normal, -2 * dot(g.ki, g.normal)));
+  const mismatch = Math.hypot(...add(g.kf, scale(reflected, -1)));
+  const specular =
+    2e5 * reflectivity(g.alpha, wavelength, sample) * gaussian(mismatch, 0.024 * rad);
+  let diffracted = 0;
+  const grazing = Math.abs(p.twoThetaChi) > 1 && Math.abs(g.beta) < 1;
+  for (const r of nearby(sample, g.q)) {
+    const dx = g.q[0] - r.q[0],
+      dy = g.q[1] - r.q[1],
+      dz = g.q[2] - r.q[2];
+    const transverse = gaussian(Math.hypot(dx, dy), 0.006);
+    if (transverse < 1e-10) continue;
+    // Open receiving slit in grazing geometry integrates a finite band around Qz.
+    const sigmaZ = grazing ? 0.035 : 0.0025;
+    let axial = gaussian(dz, sigmaZ);
+    if (r.thickness) {
+      const t = r.thickness * 10;
+      const sinc2 = (q: number) => (Math.abs(q) < 1e-8 ? 1 : (Math.sin(q) / q) ** 2);
+      axial =
+        (sinc2(((dz - sigmaZ) * t) / 2) +
+          2 * sinc2((dz * t) / 2) +
+          sinc2(((dz + sigmaZ) * t) / 2)) /
+        4;
+    }
+    diffracted += r.amplitude * axial * transverse;
+  }
+  return direct + illumination * (specular + diffracted);
+}
+export function intensity(p: Pose, sample: Sample, spectrum: Spectrum) {
+  const first = rate(p, sample, K_ALPHA1);
+  return 2 + (spectrum === "ka1" ? first : (2 * first + rate(p, sample, K_ALPHA2)) / 3);
+}
