@@ -215,6 +215,8 @@ export function Instrument(props: {
       detail?: "head" | "lift";
     }[] = [];
     const render = () => {
+      // The compact workspace keeps this scene mounted while another panel is visible.
+      if (!host.clientWidth || !host.clientHeight) return;
       renderer.render(scene, camera);
       for (const c of callouts) {
         const v = c.anchor.localToWorld(c.local.clone()).project(camera);

@@ -161,6 +161,8 @@ export async function checkMapInteractions(page) {
   try {
     const phone = await touchContext.newPage();
     await phone.goto(page.url());
+    await phone.evaluate(() => document.fonts.ready);
+    await expect(phone.locator(".stage-msg")).toHaveCount(0, { timeout: 35000 });
     await phone
       .getByRole("navigation", { name: "ワークスペース表示" })
       .getByRole("button", { name: "Qマップ" })
@@ -182,7 +184,16 @@ export async function checkMapInteractions(page) {
       });
     }
     await expect.poll(() => viewWidth(mobileCanvas)).toBeLessThan(before * 0.6);
-    await phone.getByRole("button", { name: "全範囲に戻す" }).tap();
+    const reset = phone.getByRole("button", { name: "全範囲に戻す" });
+    await expect(reset).toBeInViewport({ ratio: 1 });
+    // Keep the drag and subsequent finger tap on the same emulated input device.
+    const box = await reset.boundingBox();
+    await session.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }],
+    });
+    await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await expect(reset).toHaveCount(0, { timeout: 15000 });
     await expect.poll(() => viewWidth(mobileCanvas)).toBe(before);
     assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   } finally {

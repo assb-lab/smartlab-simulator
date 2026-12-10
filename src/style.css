@@ -1061,3 +1061,13 @@ dialog ul {
     grid-column: span 2;
   }
 }
+
+@media (pointer: coarse) {
+  button {
+    touch-action: manipulation;
+  }
+  .recip-paths .recip-zoom {
+    min-height: 40px;
+    padding-inline: 12px;
+  }
+}

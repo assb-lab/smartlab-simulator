@@ -261,7 +261,13 @@ try {
     mimeType: "application/json",
     buffer: Buffer.from(JSON.stringify(repeat)),
   });
-  await expect(page.locator(".measurement-error")).toContainText("2θχ");
+  // Reading the file starts a coordinated restore. Wait for that restore to finish
+  // before exercising the validation and the next import.
+  await expect(page.getByLabel("範囲指定", { exact: true })).toHaveValue("relative", {
+    timeout: 20000,
+  });
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 30000 });
+  await expect(page.locator(".measurement-error")).toContainText("2θχ", { timeout: 20000 });
   await expect(page.locator(".plot-note")).toContainText("41 点");
   // A version-1 file from before optical trains were saved must still replay in-plane.
   saved.version = 1;
