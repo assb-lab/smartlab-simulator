@@ -13,7 +13,7 @@
 }
 .measurement-grid .fixed-parameter output {
   padding-block: 7px;
-  color: #294445;
+  color: var(--text);
 }
 .measurement-estimate {
   display: flex;
@@ -25,7 +25,7 @@
   color: var(--muted);
 }
 .measurement-estimate strong {
-  color: #235e54;
+  color: var(--science-blue);
   font-variant-numeric: tabular-nums;
 }
 .measurement-estimate small {

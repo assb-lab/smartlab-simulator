@@ -90,3 +90,14 @@ export function geometry(p: Pose, lambda = K_ALPHA1) {
   };
 }
 export type Geometry = ReturnType<typeof geometry>;
+
+// Sample-frame wavevectors in Å⁻¹. The displayed triangle is O→Q→k_f,
+// since Q + kᵢ = k_f. The Ewald sphere for Q retains its centre at −kᵢ.
+export function scatteringTriangle(p: Pose, wavelength: number) {
+  const g = geometry(p, wavelength),
+    k = (2 * Math.PI) / wavelength;
+  const incident = scale(labToSample(g.ki, p), k),
+    outgoing = scale(labToSample(g.kf, p), k);
+  return { incident, outgoing, centre: scale(incident, -1), q: g.q, angle: g.scatteringAngle, k };
+}
+export type ScatteringTriangle = ReturnType<typeof scatteringTriangle>;

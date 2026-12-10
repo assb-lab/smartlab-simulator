@@ -1,28 +1,150 @@
 import { createEffect, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
+import { phaseName, type Sample } from "./stack.ts";
 import { type Reflection } from "./crystal.ts";
-import { type Vec } from "./geometry.ts";
+import { type ScatteringTriangle, type Vec } from "./geometry.ts";
 import {
-  phaseColors,
+  phaseColor,
   projectQ,
   projectionAxes,
+  vectorColors,
+  type MapBounds,
+  type MapZoom,
   type Projection,
   type QRows,
 } from "./reciprocal.ts";
 
+type Pixel = readonly [number, number];
+
+function drawArrow(
+  ctx: CanvasRenderingContext2D,
+  a: Pixel,
+  b: Pixel,
+  color: string,
+  label: string,
+  side: number,
+) {
+  const dx = b[0] - a[0],
+    dy = b[1] - a[1],
+    len = Math.hypot(dx, dy);
+  if (len < 0.7) return;
+  const ux = dx / len,
+    uy = dy / len,
+    tip = Math.min(9, len / 2),
+    wing = tip * 0.5;
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(...a);
+  ctx.lineTo(...b);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(...b);
+  ctx.lineTo(b[0] - ux * tip - uy * wing, b[1] - uy * tip + ux * wing);
+  ctx.lineTo(b[0] - ux * tip + uy * wing, b[1] - uy * tip - ux * wing);
+  ctx.closePath();
+  ctx.fill();
+  if (len < 27) return;
+  const x = a[0] + dx * 0.54 - uy * 8 * side,
+    y = a[1] + dy * 0.54 + ux * 8 * side;
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "italic 600 12px system-ui, sans-serif";
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = "#ffffffec";
+  ctx.strokeText(label, x, y);
+  ctx.fillText(label, x, y);
+  ctx.restore();
+}
+
+// Q∥ is a magnitude. The main radial map can show O→Q, but connecting folded
+// endpoint projections would misrepresent kᵢ and k_f. Resolve both vectors
+// in their actual scattering plane for the separate, angle-preserving diagram.
+function ScatteringPlane(props: { triangle: ScatteringTriangle }) {
+  const scale = 11,
+    origin = [15, 61] as const;
+  const f = () => [origin[0] + props.triangle.k * scale, origin[1]];
+  const q = () => [
+    f()[0] - props.triangle.k * scale * Math.cos((props.triangle.angle * Math.PI) / 180),
+    f()[1] - props.triangle.k * scale * Math.sin((props.triangle.angle * Math.PI) / 180),
+  ];
+  return (
+    <div class="scattering-inset" aria-label="実際の散乱面の散乱三角形">
+      <svg viewBox="0 0 141 77" role="img" aria-label="散乱面内の入射・出射・Qベクトル">
+        <defs>
+          {Object.entries(vectorColors).map(([key, color]) => (
+            <marker
+              id={"scat-head-" + key}
+              markerWidth="5"
+              markerHeight="5"
+              refX="4"
+              refY="2.5"
+              orient="auto"
+            >
+              <path d="M0 0 L5 2.5 L0 5 Z" fill={color} />
+            </marker>
+          ))}
+        </defs>
+        <line
+          x1={q()[0]}
+          y1={q()[1]}
+          x2={f()[0]}
+          y2={f()[1]}
+          stroke={vectorColors.incident}
+          stroke-width="2"
+          marker-end="url(#scat-head-incident)"
+        />
+        <line
+          x1={origin[0]}
+          y1={origin[1]}
+          x2={f()[0]}
+          y2={f()[1]}
+          stroke={vectorColors.outgoing}
+          stroke-width="2"
+          marker-end="url(#scat-head-outgoing)"
+        />
+        {Math.hypot(...props.triangle.q) > 1e-6 && (
+          <line
+            x1={origin[0]}
+            y1={origin[1]}
+            x2={q()[0]}
+            y2={q()[1]}
+            stroke={vectorColors.q}
+            stroke-width="2"
+            marker-end="url(#scat-head-q)"
+          />
+        )}
+      </svg>
+      <span>
+        散乱面 · 散乱角 {props.triangle.angle.toFixed(2)}°
+        <small>Q∥ は面内成分の大きさ。三角形は散乱面に表示。</small>
+      </span>
+    </div>
+  );
+}
+
 export function ReciprocalProjection(props: {
+  sample: Sample;
   plane: Projection;
-  zoomPlan: boolean;
+  zoom: MapZoom;
+  coplanar: boolean;
+  onZoom: (bounds: MapBounds) => void;
   limit: number;
   lattice: Reflection[];
   selected?: Reflection;
   axis: QRows;
   planned: QRows;
   acquired: QRows;
-  current: Vec;
+  triangle: ScatteringTriangle;
+  showTriangle: boolean;
   onPick: (r: Reflection) => void;
 }) {
   let canvas!: HTMLCanvasElement;
   const [size, setSize] = createSignal([640, 330]);
+  const [gesture, setGesture] = createSignal<
+    { id: number; start: Pixel; end: Pixel } | undefined
+  >();
   const viewport = createMemo(() => {
     const [w, h] = size(),
       l = 45,
@@ -33,7 +155,9 @@ export function ReciprocalProjection(props: {
       xmin = props.plane === "radial" ? -0.28 : -xmax;
     let ymin = props.plane === "xy" ? -xmax : -0.28,
       ymax = xmax;
-    if (props.zoomPlan && props.planned.length) {
+    if (typeof props.zoom === "object") {
+      ({ xmin, xmax, ymin, ymax } = props.zoom);
+    } else if (props.zoom === "plan" && props.planned.length) {
       let left = Infinity,
         right = -Infinity,
         lower = Infinity,
@@ -75,6 +199,7 @@ export function ReciprocalProjection(props: {
       ymax,
     };
   });
+  const k = createMemo(() => props.triangle.k);
   const projected = createMemo(() =>
     props.lattice.map((r) => ({ r, xy: projectQ(r.q, props.plane) })),
   );
@@ -90,7 +215,7 @@ export function ReciprocalProjection(props: {
     base.height = Math.round(v.h * d);
     const ctx = base.getContext("2d")!;
     ctx.scale(d, d);
-    ctx.fillStyle = "#f8fbfa";
+    ctx.fillStyle = "#f8f9fc";
     ctx.fillRect(0, 0, v.w, v.h);
     ctx.beginPath();
     ctx.save();
@@ -102,41 +227,61 @@ export function ReciprocalProjection(props: {
     ctx.moveTo(v.ox, v.oy);
     ctx.arc(v.ox, v.oy, props.limit * v.s, start, end);
     ctx.closePath();
-    ctx.fillStyle = "#e6f0eb";
+    ctx.fillStyle = "#f2f4f9";
     ctx.fill();
-    ctx.strokeStyle = "#a1bab0";
+    if (props.coplanar) {
+      // Clip the two k-radius discs to the model angle limit and upper surface.
+      // The radial projection folds the left and right discs onto the positive one.
+      ctx.save();
+      ctx.clip();
+      const kr = k() * v.s;
+      for (const sign of plane === "radial" ? [1] : [-1, 1]) {
+        ctx.beginPath();
+        ctx.arc(v.ox + sign * kr, v.oy, kr, Math.PI, 2 * Math.PI);
+        ctx.closePath();
+        ctx.fillStyle = "#c9cdd5";
+        ctx.fill();
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = "#949ca9";
+        ctx.stroke();
+      }
+      ctx.restore();
+      ctx.beginPath();
+      ctx.moveTo(v.ox, v.oy);
+      ctx.arc(v.ox, v.oy, props.limit * v.s, start, end);
+      ctx.closePath();
+    }
+    ctx.strokeStyle = "#7f96c2";
     ctx.lineWidth = 1;
     ctx.stroke();
     ctx.restore();
     ctx.font = "11px ui-monospace, monospace";
-    ctx.fillStyle = "#4b625e";
+    ctx.fillStyle = "#595959";
     ctx.lineWidth = 0.7;
     const ideal = 52 / v.s,
       decade = 10 ** Math.floor(Math.log10(ideal));
     const step = ([1, 2, 5, 10].find((n) => n * decade >= ideal) ?? 10) * decade;
-    for (
-      let j = Math.ceil(Math.min(v.xmin, v.ymin) / step);
-      j <= Math.floor(Math.max(v.xmax, v.ymax) / step);
-      j++
-    ) {
-      const i = Number((j * step).toPrecision(8));
-      if (i >= v.xmin && i <= v.xmax) {
-        ctx.strokeStyle = i === 0 ? "#78928b" : "#cbdcd4";
+    for (const axis of ["x", "y"] as const) {
+      const horizontal = axis === "x",
+        min = horizontal ? v.xmin : v.ymin,
+        max = horizontal ? v.xmax : v.ymax;
+      for (let j = Math.ceil(min / step); j <= Math.floor(max / step); j++) {
+        const i = Number((j * step).toPrecision(10));
+        ctx.strokeStyle = i === 0 ? "#7f96c2" : "#e8eaf1";
         ctx.beginPath();
-        ctx.moveTo(v.X(i), v.Y(v.ymin));
-        ctx.lineTo(v.X(i), v.Y(v.ymax));
-        ctx.stroke();
-        ctx.textAlign = "center";
-        ctx.fillText(String(i), v.X(i), v.Y(v.ymin) + 15);
-      }
-      if (i >= v.ymin && i <= v.ymax) {
-        ctx.strokeStyle = i === 0 ? "#78928b" : "#cbdcd4";
-        ctx.beginPath();
-        ctx.moveTo(v.X(v.xmin), v.Y(i));
-        ctx.lineTo(v.X(v.xmax), v.Y(i));
-        ctx.stroke();
-        ctx.textAlign = "right";
-        ctx.fillText(String(i), v.X(v.xmin) - 7, v.Y(i) + 4);
+        if (horizontal) {
+          ctx.moveTo(v.X(i), v.Y(v.ymin));
+          ctx.lineTo(v.X(i), v.Y(v.ymax));
+          ctx.stroke();
+          ctx.textAlign = "center";
+          ctx.fillText(String(i), v.X(i), v.Y(v.ymin) + 15);
+        } else {
+          ctx.moveTo(v.X(v.xmin), v.Y(i));
+          ctx.lineTo(v.X(v.xmax), v.Y(i));
+          ctx.stroke();
+          ctx.textAlign = "right";
+          ctx.fillText(String(i), v.X(v.xmin) - 7, v.Y(i) + 4);
+        }
       }
     }
     ctx.font = "600 12px system-ui, sans-serif";
@@ -152,7 +297,7 @@ export function ReciprocalProjection(props: {
     ctx.rect(v.X(v.xmin), v.Y(v.ymax), (v.xmax - v.xmin) * v.s, (v.ymax - v.ymin) * v.s);
     ctx.clip();
     for (const { r, xy } of projected()) {
-      ctx.fillStyle = phaseColors[r.phase];
+      ctx.fillStyle = phaseColor(props.sample, r.phase);
       ctx.globalAlpha = 0.72;
       ctx.beginPath();
       ctx.arc(
@@ -186,9 +331,9 @@ export function ReciprocalProjection(props: {
     ctx.rect(v.X(v.xmin), v.Y(v.ymax), v.s * (v.xmax - v.xmin), v.s * (v.ymax - v.ymin));
     ctx.clip();
     for (const [rows, color, width, dash] of [
-      [props.axis, "#73848a", 1.6, [4, 3]],
-      [props.acquired, "#b54d33", 2.6, []],
-      [props.planned, "#124e96", 3.2, [7, 3]],
+      [props.axis, "#595959", 1.6, [4, 3]],
+      [props.acquired, "#b8480d", 2.6, []],
+      [props.planned, "#1c3177", 3.2, [7, 3]],
     ] as const) {
       ctx.strokeStyle = color;
       ctx.lineWidth = width;
@@ -214,7 +359,7 @@ export function ReciprocalProjection(props: {
           [b, "終了"],
         ] as const) {
           const [x, y] = pos;
-          ctx.strokeStyle = "#124e96";
+          ctx.strokeStyle = "#1c3177";
           ctx.fillStyle = "#fff";
           ctx.lineWidth = 1.8;
           ctx.beginPath();
@@ -224,7 +369,7 @@ export function ReciprocalProjection(props: {
           const tx = x + 32 > v.X(v.xmax) ? x - 30 : x + 7;
           ctx.fillStyle = "#fffffff0";
           ctx.fillRect(tx - 1, y - 8, 24, 14);
-          ctx.fillStyle = "#124e96";
+          ctx.fillStyle = "#1c3177";
           ctx.font = "600 10px system-ui,sans-serif";
           ctx.fillText(label, tx, y + 3);
         }
@@ -237,7 +382,8 @@ export function ReciprocalProjection(props: {
       ctx.beginPath();
       ctx.arc(...p, 7, 0, 2 * Math.PI);
       ctx.stroke();
-      const label = props.selected.phase + " (" + props.selected.hkl.join(" ") + ")";
+      const label =
+        phaseName(props.sample, props.selected.phase) + " (" + props.selected.hkl.join(" ") + ")";
       ctx.font = "600 11px system-ui, sans-serif";
       const width = ctx.measureText(label).width;
       const tx = p[0] + width + 13 > v.X(v.xmax) ? p[0] - width - 10 : p[0] + 10;
@@ -247,7 +393,18 @@ export function ReciprocalProjection(props: {
       ctx.fillStyle = "#263d46";
       ctx.fillText(label, tx, ty);
     }
-    const [x, y] = pixel(props.current);
+    if (props.showTriangle) {
+      const t = props.triangle,
+        o = pixel([0, 0, 0]),
+        tip = pixel(t.q);
+      if (props.plane !== "radial") {
+        const f = pixel(t.outgoing);
+        drawArrow(ctx, tip, f, vectorColors.incident, "kᵢ", -1);
+        drawArrow(ctx, o, f, vectorColors.outgoing, "kf", 1);
+      }
+      drawArrow(ctx, o, tip, vectorColors.q, "Q", -1);
+    }
+    const [x, y] = pixel(props.triangle.q);
     ctx.strokeStyle = "#202e30";
     ctx.lineWidth = 1.6;
     ctx.beginPath();
@@ -256,6 +413,15 @@ export function ReciprocalProjection(props: {
     ctx.moveTo(x, y - 7);
     ctx.lineTo(x, y + 7);
     ctx.stroke();
+    const g = gesture();
+    if (g && Math.hypot(g.end[0] - g.start[0], g.end[1] - g.start[1]) > 5) {
+      ctx.fillStyle = "#435ea528";
+      ctx.strokeStyle = "#1c3177";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([5, 3]);
+      ctx.fillRect(...g.start, g.end[0] - g.start[0], g.end[1] - g.start[1]);
+      ctx.strokeRect(...g.start, g.end[0] - g.start[0], g.end[1] - g.start[1]);
+    }
     ctx.restore();
   }
   onSettled(() => {
@@ -268,35 +434,96 @@ export function ReciprocalProjection(props: {
   });
   onCleanup(() => observer?.disconnect());
   createEffect(
-    () => [background(), props.axis, props.planned, props.acquired, props.current, props.selected],
+    () => [
+      background(),
+      props.axis,
+      props.planned,
+      props.acquired,
+      props.triangle,
+      props.showTriangle,
+      gesture(),
+      props.selected,
+    ],
     () => draw(),
   );
+  function pointerPosition(e: PointerEvent): [number, number] {
+    const rect = canvas.getBoundingClientRect();
+    return [e.clientX - rect.left, e.clientY - rect.top];
+  }
+  function clampPoint([x, y]: Pixel): Pixel {
+    const v = viewport();
+    return [
+      Math.max(v.X(v.xmin), Math.min(v.X(v.xmax), x)),
+      Math.max(v.Y(v.ymax), Math.min(v.Y(v.ymin), y)),
+    ];
+  }
+  function pick([x, y]: Pixel) {
+    const v = viewport();
+    let best: Reflection | undefined,
+      min = 12,
+      depth = Infinity;
+    for (const { r, xy } of projected()) {
+      if (xy[0] < v.xmin || xy[0] > v.xmax || xy[1] < v.ymin || xy[1] > v.ymax) continue;
+      const distance = Math.hypot(v.X(xy[0]) - x, v.Y(xy[1]) - y);
+      const d = Math.hypot(...r.q.map((n, i) => n - props.triangle.q[i]));
+      if (distance < min - 1e-6 || (Math.abs(distance - min) < 1e-6 && d < depth)) {
+        best = r;
+        min = distance;
+        depth = d;
+      }
+    }
+    if (best) props.onPick(best);
+  }
+  function finish(e: PointerEvent) {
+    const g = gesture();
+    if (!g || g.id !== e.pointerId) return;
+    const actual = pointerPosition(e),
+      end = clampPoint(actual),
+      v = viewport();
+    setGesture(undefined);
+    if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+    if (Math.hypot(actual[0] - g.start[0], actual[1] - g.start[1]) <= 5) {
+      pick(actual);
+      return;
+    }
+    if (Math.abs(end[0] - g.start[0]) < 6 || Math.abs(end[1] - g.start[1]) < 6) return;
+    const xmin = (Math.min(end[0], g.start[0]) - v.ox) / v.s,
+      xmax = (Math.max(end[0], g.start[0]) - v.ox) / v.s;
+    const ymin = (v.oy - Math.max(end[1], g.start[1])) / v.s,
+      ymax = (v.oy - Math.min(end[1], g.start[1])) / v.s;
+    if (Math.min(xmax - xmin, ymax - ymin) > 1e-7) props.onZoom({ xmin, xmax, ymin, ymax });
+  }
   return (
-    <canvas
-      class="recip-projection"
-      aria-label="試料座標系の逆格子マップ。反射点を選択"
-      ref={(e) => {
-        canvas = e;
-      }}
-      onClick={(e) => {
-        const v = viewport(),
-          rect = canvas.getBoundingClientRect();
-        const clickX = e.clientX - rect.left,
-          clickY = e.clientY - rect.top;
-        let best: Reflection | undefined,
-          min = 12,
-          depth = Infinity;
-        for (const { r, xy } of projected()) {
-          const distance = Math.hypot(v.X(xy[0]) - clickX, v.Y(xy[1]) - clickY);
-          const d = Math.hypot(...r.q.map((x, i) => x - props.current[i]));
-          if (distance < min - 1e-6 || (Math.abs(distance - min) < 1e-6 && d < depth)) {
-            best = r;
-            min = distance;
-            depth = d;
-          }
-        }
-        if (best) props.onPick(best);
-      }}
-    />
+    <>
+      <canvas
+        class="recip-projection"
+        aria-label="試料座標系の逆格子マップ。クリックで反射点を選択、ドラッグで範囲を拡大"
+        data-view-xmin={viewport().xmin}
+        data-view-xmax={viewport().xmax}
+        data-view-ymin={viewport().ymin}
+        data-view-ymax={viewport().ymax}
+        ref={(e) => {
+          canvas = e;
+        }}
+        onPointerDown={(e) => {
+          if (!e.isPrimary || e.button !== 0 || gesture()) return;
+          const start = pointerPosition(e),
+            inside = clampPoint(start);
+          if (Math.hypot(inside[0] - start[0], inside[1] - start[1]) > 1) return;
+          canvas.setPointerCapture(e.pointerId);
+          setGesture({ id: e.pointerId, start, end: start });
+        }}
+        onPointerMove={(e) => {
+          const g = gesture();
+          if (g?.id === e.pointerId) setGesture({ ...g, end: clampPoint(pointerPosition(e)) });
+        }}
+        onPointerUp={finish}
+        onPointerCancel={() => setGesture(undefined)}
+        onLostPointerCapture={() => setGesture(undefined)}
+      />
+      {props.showTriangle && props.plane === "radial" && (
+        <ScatteringPlane triangle={props.triangle} />
+      )}
+    </>
   );
 }

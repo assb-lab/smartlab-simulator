@@ -52,7 +52,7 @@
   padding: 3px 7px;
   border-radius: 4px;
   background: #ffffffdb;
-  color: #314943;
+  color: var(--text);
   font-size: 10px;
   pointer-events: none;
 }
@@ -69,26 +69,26 @@
 }
 .recip-paths {
   font-size: 11px;
-  color: #314b4e;
+  color: var(--text);
   padding-bottom: 4px;
 }
 .recip-paths input {
-  accent-color: #22695f;
+  accent-color: var(--science-blue);
 }
 .recip-paths i {
   width: 15px;
   border-top: 2px solid;
 }
 .recip-paths .recip-axis {
-  border-color: #73848a;
+  border-color: #595959;
   border-top-style: dashed;
 }
 .recip-paths .recip-plan {
-  border-color: #105593;
+  border-color: var(--science-blue);
   border-top-style: dashed;
 }
 .recip-paths .recip-data {
-  border-color: #b54d33;
+  border-color: #b8480d;
 }
 .recip-selection label,
 .recip-selection select {
@@ -125,4 +125,74 @@
   .recip-projection {
     height: 325px;
   }
+}
+.recip-projection {
+  touch-action: none;
+  user-select: none;
+}
+.map-gesture,
+.scattering-inset small {
+  font-size: 10px;
+  color: var(--muted);
+}
+.scattering-inset {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  border-top: 1px solid var(--edge);
+  background: #fff;
+  color: var(--text);
+  font-size: 11px;
+}
+.scattering-inset svg {
+  width: 132px;
+  height: 66px;
+}
+.scattering-inset small {
+  display: block;
+}
+.scattering-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: #ffffffe6;
+  padding: 2px 5px;
+  border-radius: 3px;
+}
+.scattering-key i {
+  font-style: normal;
+  font-weight: 600;
+}
+@media (max-width: 600px) {
+  .stage-foot:has(.scattering-key) {
+    flex-wrap: wrap;
+    gap: 3px 6px;
+  }
+}
+.recip-legend .blind-key {
+  border-radius: 1px;
+  background: #c9cdd5;
+  border: 1px solid #949ca9;
+  width: 10px;
+  height: 8px;
+}
+.recip-map .recip-plot:has(.scattering-inset) .recip-projection {
+  height: calc(100% - 45px);
+}
+.recip-plot .scattering-inset {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 45px;
+}
+.scattering-inset svg {
+  height: 44px;
+  width: 95px;
+}
+.recip-legend .scattering-key i {
+  width: auto;
+  height: auto;
+  border-radius: 0;
 }

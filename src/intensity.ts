@@ -1,5 +1,6 @@
 import { add, dot, geometry, K_ALPHA1, K_ALPHA2, rad, scale, type Pose } from "./geometry.ts";
-import { nearby, crystals, type Sample } from "./crystal.ts";
+import { compiledLayers } from "./stack.ts";
+import { nearby, type Sample } from "./crystal.ts";
 export type Spectrum = "doublet" | "ka1";
 type Complex = [number, number];
 const times = ([a, b]: Complex, [c, d]: Complex): Complex => [a * c - b * d, a * d + b * c];
@@ -16,12 +17,10 @@ function exponential([a, b]: Complex): Complex {
 // Parratt recursion from the upstream film model. Layer thickness, roughness and kz are in Å.
 export function reflectivity(alpha: number, lambda: number, sample: Sample) {
   if (alpha <= 0) return 0;
-  const densities =
-    sample === "film"
-      ? [0, 138 / crystals.LCO.volume, 106 / crystals.SRO.volume, 84 / crystals.STO.volume]
-      : [0, 112 / crystals.Si.volume];
-  const thickness = sample === "film" ? [0, 800, 250, 0] : [0, 0];
-  const absorption = sample === "film" ? [Infinity, 150000, 100000, 200000] : [Infinity, 650000];
+  const layers = compiledLayers(sample);
+  const densities = [0, ...layers.map((l) => l.density)];
+  const thickness = [0, ...layers.map((l) => 10 * l.thickness)];
+  const absorption = [Infinity, ...layers.map((l) => l.absorption)];
   const k = (2 * Math.PI) / lambda;
   const kz: Complex[] = densities.map((rho, i) => {
     const real = (k * Math.sin(alpha * rad)) ** 2 - 4 * Math.PI * 2.8179403262e-5 * rho,
@@ -37,7 +36,11 @@ export function reflectivity(alpha: number, lambda: number, sample: Sample) {
     const lower = kz[j + 1],
       product = times(kz[j], lower);
     const rough = exponential([-32 * product[0], -32 * product[1]]);
-    const fresnel = times(divide(minus(kz[j], lower), plus(kz[j], lower)), rough);
+    const contrast = minus(kz[j], lower);
+    const fresnel: Complex =
+      contrast[0] === 0 && contrast[1] === 0
+        ? [0, 0]
+        : times(divide(contrast, plus(kz[j], lower)), rough);
     const delayed = times(
       reflection,
       exponential([-2 * lower[1] * thickness[j + 1], 2 * lower[0] * thickness[j + 1]]),

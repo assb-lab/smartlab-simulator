@@ -11,7 +11,8 @@ import {
   type Vec,
   validatePose,
 } from "./geometry.ts";
-import { braggAngle, reciprocalVector, type Phase, type Sample } from "./crystal.ts";
+import { sampleName, type FilmStack } from "./stack.ts";
+import { reflections, braggAngle, reciprocalVector, type Phase, type Sample } from "./crystal.ts";
 import { intensity, type Spectrum } from "./intensity.ts";
 
 export const modes = {
@@ -81,11 +82,43 @@ export interface Scan {
   data: ScanPoint[];
   complete: boolean;
 }
+// Choose an allowed, oriented peak near a convenient scan centre. If the
+// crystal has no peak on the requested line, show a neutral starting range.
+function stackCentres(stack: FilmStack) {
+  let peak = 45,
+    planePeak = 45,
+    azimuth = 0,
+    bestZ = Infinity,
+    bestXY = Infinity;
+  for (const r of reflections(stack)) {
+    const [x, y, z] = r.q;
+    const q = Math.hypot(x, y, z);
+    const angle = (2 * Math.asin(Math.min(1, (q * K_ALPHA1) / (4 * Math.PI)))) / rad;
+    const score = Math.abs(angle - 45);
+    if (angle < 3 || angle > 157) continue;
+    if (z > 0 && Math.hypot(x, y) < 1e-6 && score < bestZ) {
+      peak = angle;
+      bestZ = score;
+    }
+    if (Math.abs(z) < 1e-6 && angle < 108 && score < bestXY) {
+      planePeak = angle;
+      bestXY = score;
+      azimuth = ((Math.atan2(y, x) / rad + 270) % 360) - 180;
+    }
+  }
+  return { peak, planePeak, azimuth };
+}
 export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics?: Optics): Plan {
   const silicon = sample === "silicon",
     phase = silicon ? "Si" : "STO";
-  const peak = braggAngle(phase, silicon ? [4, 0, 0] : [2, 0, 0], K_ALPHA1);
-  const planePeak = braggAngle(phase, silicon ? [0, 2, 2] : [0, 0, 2], K_ALPHA1);
+  const { peak, planePeak, azimuth } =
+    typeof sample === "object"
+      ? stackCentres(sample)
+      : {
+          peak: braggAngle(phase, silicon ? [4, 0, 0] : [2, 0, 0], K_ALPHA1),
+          planePeak: braggAngle(phase, silicon ? [0, 2, 2] : [0, 0, 2], K_ALPHA1),
+          azimuth: 0,
+        };
   let base = { ...flat },
     start = peak - 2.2,
     end = peak + 2.2,
@@ -111,7 +144,13 @@ export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics
     case "inplane":
     case "detector":
     case "azimuth":
-      base = { ...flat, omega: 0.3, twoTheta: 0.3, twoThetaChi: planePeak, phi: planePeak / 2 };
+      base = {
+        ...flat,
+        omega: 0.3,
+        twoTheta: 0.3,
+        twoThetaChi: planePeak,
+        phi: planePeak / 2 + azimuth,
+      };
       start = planePeak - 2;
       end = planePeak + 2;
       if (mode === "inplane") {
@@ -276,9 +315,9 @@ export function measure(
   };
 }
 // Exact flat-mount inverse with equal incident and exit angles. Resolve both detector branches.
-export function bisectReflection(phase: Phase, hkl: Vec): Pose {
-  braggAngle(phase, hkl, K_ALPHA1);
-  return bisectVector(reciprocalVector(phase, hkl));
+export function bisectReflection(phase: Phase, hkl: Vec, sample?: Sample): Pose {
+  braggAngle(phase, hkl, K_ALPHA1, sample);
+  return bisectVector(reciprocalVector(phase, hkl, sample));
 }
 export function bisectVector(q: Vec, wavelength = K_ALPHA1): Pose {
   const length = Math.hypot(...q);
@@ -335,6 +374,10 @@ export function csv(scan: Scan) {
   const plan = normalizePlan(scan.plan);
   const summary = planSummary(plan);
   const parts = opticalTrains[mountedTrain(plan.optics ?? opticsForMode(plan.mode))];
+  // The complete stack is stored once, with embedded newlines JSON-escaped;
+  // use standard CSV quoting for arbitrary CIF text and specimen names.
+  const stack = typeof scan.sample === "object" ? JSON.stringify(scan.sample) : "";
+  const quote = (s: string) => (/[",\r\n]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s);
   return [
     [
       "sample",
@@ -366,6 +409,7 @@ export function csv(scan: Scan) {
       "elapsed_s",
       "exposure_s",
       "model_counts",
+      "stack_json",
     ].join(","),
     ...scan.data.map((d, i) => {
       const col = i % summary.points;
@@ -375,7 +419,7 @@ export function csv(scan: Scan) {
           ? summary.intervalSeconds / 2
           : summary.intervalSeconds;
       return [
-        scan.sample,
+        typeof scan.sample === "string" ? scan.sample : quote(sampleName(scan.sample)),
         scan.spectrum,
         scan.plan.mode,
         scan.complete,
@@ -401,6 +445,7 @@ export function csv(scan: Scan) {
         pointTimeSeconds(plan, summary, i),
         exposure,
         d.rate * exposure,
+        i === 0 ? quote(stack) : "",
       ].join(",");
     }),
   ].join("\n");

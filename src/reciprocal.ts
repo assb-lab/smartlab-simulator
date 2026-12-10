@@ -18,7 +18,18 @@ export function qLimit(wavelength: number) {
   return ((4 * Math.PI) / wavelength) * Math.sin((axes.twoTheta.max * rad) / 2);
 }
 
-export const phaseColors = { Si: "#146f7b", STO: "#197779", SRO: "#b46726", LCO: "#6652a1" };
+const layerColors = ["#435ea5", "#b8480d", "#00798a", "#874b83", "#394b70", "#946b16", "#377a44"];
+const presetColors: Record<string, string> = {
+  Si: "#435ea5",
+  STO: "#435ea5",
+  SRO: "#b8480d",
+  LCO: "#00798a",
+};
+export function phaseColor(sample: Sample, id: string) {
+  if (typeof sample === "string") return presetColors[id] ?? layerColors[0];
+  const index = sample.layers.findIndex((layer) => layer.id === id);
+  return layerColors[Math.max(index, 0) % layerColors.length];
+}
 export function accessibleReflections(sample: Sample, wavelength: number) {
   const limit = qLimit(wavelength);
   const seen = new Set<string>();
@@ -131,4 +142,17 @@ export const projectionAxes = {
 };
 export function projectQ([x, y, z]: Vec, plane: Projection): [number, number] {
   return plane === "radial" ? [Math.hypot(x, y), z] : plane === "xy" ? [x, y] : [x, z];
+}
+
+export type MapBounds = { xmin: number; xmax: number; ymin: number; ymax: number };
+export type MapZoom = "full" | "plan" | MapBounds;
+export const vectorColors = { incident: "#ba5400", outgoing: "#007384", q: "#751d83" } as const;
+
+// In the upper coplanar section Qy = 0, an incident or exit direction runs
+// through the specimen when Q lies inside either circle of radius k centred at ±k.
+export function coplanarBlind(qx: number, qz: number, wavelength: number) {
+  const k = (2 * Math.PI) / wavelength;
+  return (
+    qz >= 0 && Math.hypot(qx, qz) <= qLimit(wavelength) && qx * qx + qz * qz < 2 * k * Math.abs(qx)
+  );
 }

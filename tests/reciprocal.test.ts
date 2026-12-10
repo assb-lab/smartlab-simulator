@@ -1,10 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { flat, geometry, K_ALPHA1, K_ALPHA2, validatePose, type Vec } from "../src/geometry.ts";
+import {
+  add,
+  dot,
+  flat,
+  geometry,
+  K_ALPHA1,
+  K_ALPHA2,
+  labToSample,
+  scale,
+  scatteringTriangle,
+  validatePose,
+  type Vec,
+} from "../src/geometry.ts";
 import { reflections } from "../src/crystal.ts";
 import {
   accessibleReflections,
   axisTrace,
+  coplanarBlind,
   measuredTrace,
   plannedTrace,
   projectQ,
@@ -66,4 +79,52 @@ test("relative scan trajectory, full coupled axis and RSM rows agree with motor 
     }
   assert.deepEqual(projectQ([3, 4, 5], "radial"), [5, 5]);
   assert.deepEqual(projectQ([3, 4, 5], "xz"), [3, 5]);
+});
+
+test("exit wavevector starts at O, incident translates from Q, and Q lies on the Ewald sphere", () => {
+  for (const wave of [K_ALPHA1, K_ALPHA2])
+    for (const pose of [
+      flat,
+      { ...flat, omega: 18, twoTheta: 57, phi: 33, chi: 25, rx: 2, ry: -1 },
+      { ...flat, omega: 0.3, twoTheta: 0.3, twoThetaChi: -72, phi: -36 },
+    ]) {
+      const t = scatteringTriangle(pose, wave),
+        g = geometry(pose, wave);
+      const k = (2 * Math.PI) / wave;
+      near(t.incident, scale(labToSample(g.ki, pose), k));
+      near(t.outgoing, scale(labToSample(g.kf, pose), k));
+      near(add(t.q, t.incident), t.outgoing);
+      near(add(t.centre, t.incident), [0, 0, 0]);
+      near(add(t.centre, t.outgoing), g.q);
+      assert.ok(
+        Math.abs(Math.hypot(...t.incident) - k) < 1e-10 &&
+          Math.abs(Math.hypot(...t.outgoing) - k) < 1e-10,
+      );
+      assert.ok(
+        Math.abs(dot(t.incident, t.outgoing) / k ** 2 - Math.cos((t.angle * Math.PI) / 180)) <
+          1e-10,
+      );
+      for (const plane of ["xz", "xy"] as const) {
+        const i = projectQ(t.incident, plane),
+          v = projectQ(t.outgoing, plane),
+          q = projectQ(t.q, plane);
+        assert.ok(Math.hypot(q[0] + i[0] - v[0], q[1] + i[1] - v[1]) < 1e-9);
+      }
+    }
+});
+test("coplanar blind semicircles follow the wavelength and are clipped to upper reflectance and modeled angle", () => {
+  const k1 = (2 * Math.PI) / K_ALPHA1,
+    k2 = (2 * Math.PI) / K_ALPHA2;
+  for (const wave of [K_ALPHA1, K_ALPHA2]) {
+    const k = (2 * Math.PI) / wave;
+    for (const sign of [-1, 1]) {
+      assert.equal(coplanarBlind(sign * k, k - 1e-4, wave), true);
+      assert.equal(coplanarBlind(sign * k, k, wave), false);
+      assert.equal(coplanarBlind(sign * k, k + 1e-4, wave), false);
+      assert.equal(coplanarBlind(sign * k, -0.2, wave), false);
+      assert.equal(coplanarBlind(sign * (qLimit(wave) + 1e-6), 0, wave), false);
+      assert.equal(coplanarBlind(sign * k2, (k1 + k2) / 2, wave), wave === K_ALPHA1);
+    }
+    assert.equal(coplanarBlind(0, 1, wave), false);
+  }
 });

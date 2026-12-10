@@ -9,7 +9,13 @@ import {
   type Vec,
   validatePose,
 } from "./geometry.ts";
-import { braggAngle, hklAt, type Phase, type Sample } from "./crystal.ts";
+import { braggAngle, hklAt, reflectionInfo, type Phase, type Sample } from "./crystal.ts";
+import { defaultStack, phaseName, sampleName, samplePhases, type FilmStack } from "./stack.ts";
+import { sampleArchive, sampleReader } from "./sample-session.ts";
+import { StackEditor } from "./StackEditor";
+import cifNotice from "./cif-data/NOTICE.txt?raw";
+import hindNotice from "./fonts/Hind-OFL.txt?raw";
+import notoNotice from "./fonts/NotoSansJP-OFL.txt?raw";
 import { intensity, type Spectrum } from "./intensity.ts";
 import {
   bisectReflection,
@@ -34,12 +40,18 @@ import { Profile } from "./Profile";
 
 const axisKeys = Object.keys(axes) as Axis[];
 const modeKeys = Object.keys(modes) as Mode[];
-const samples: Record<Sample, string> = {
+const workspaceViews = {
+  instrument: "装置",
+  map: "Qマップ",
+  controls: "試料・軸",
+  scan: "測定",
+  results: "結果",
+} as const;
+const samples = {
   film: "LiCoO₂ / SrRuO₃ / SrTiO₃ (100)",
   silicon: "Si (100) 単結晶",
 };
 const spectra: Record<Spectrum, string> = { doublet: "Cu Kα₁ + Kα₂", ka1: "Cu Kα₁" };
-const phaseNames: Phase[] = ["STO", "SRO", "LCO", "Si"];
 const format = (n: number, places = 3) =>
   (Math.abs(n) < 0.5 * 10 ** -places ? 0 : n).toFixed(places);
 function saveFile(name: string, text: string, type: string) {
@@ -63,12 +75,19 @@ function initialScan(): Scan {
 
 export function App() {
   const preview = initialScan();
+  const [workspaceView, setWorkspaceView] = createSignal<keyof typeof workspaceViews>("instrument");
   const [pose, setPose] = createSignal<Pose>(preview.plan.base);
   const [destination, setDestination] = createSignal<Pose>(preview.plan.base);
   const [moving, setMoving] = createSignal(false);
   const [plan, setPlan] = createSignal<Plan>(preview.plan);
   const train = createMemo(() => mountedTrain(plan().optics));
   const [sample, setSample] = createSignal<Sample>("film");
+  const [customSample, setCustomSample] = createSignal<FilmStack>();
+  const recordedSample = createMemo(() => {
+    const s = sample();
+    return typeof s === "object" && s !== customSample() ? s : undefined;
+  });
+  const [editing, setEditing] = createSignal<FilmStack>();
   const [spectrum, setSpectrum] = createSignal<Spectrum>("doublet");
   const [scans, setScans] = createSignal<Scan[]>([preview]);
   const [scanIndex, setScanIndex] = createSignal(0);
@@ -80,6 +99,13 @@ export function App() {
     [error, setError] = createSignal("");
   const [phase, setPhase] = createSignal<Phase>("STO"),
     [indices, setIndices] = createSignal<Vec>([2, 0, 0]);
+  const reflection = createMemo(() => {
+    try {
+      return reflectionInfo(sample(), phase(), indices());
+    } catch {
+      return undefined;
+    }
+  });
   const [message, setMessage] = createSignal("wa で現在位置を確認できます。");
   const [command, setCommand] = createSignal("");
   const [jog, setJog] = createSignal(0.1);
@@ -113,13 +139,12 @@ export function App() {
       return;
     }
     setMoving(true);
-    let elapsed = 0,
-      previous = performance.now();
+    const start = performance.now();
+    let progress = 0;
     function tick(now: number) {
       // Keep intermediate poses visible when a 3D frame stalls or the tab resumes.
-      elapsed += Math.max(0, Math.min(80, now - previous));
-      previous = now;
-      const t = Math.min(1, elapsed / duration);
+      const t = Math.min(1, progress + 1 / 3, Math.max(0, (now - start) / duration));
+      progress = t;
       setPose(interpolatePose(from, target, t * t * (3 - 2 * t)));
       if (t < 1) frame = requestAnimationFrame(tick);
       else {
@@ -145,19 +170,45 @@ export function App() {
     setPlan(next);
     move(next.base);
   }
-  function chooseSample(s: Sample) {
+  function activateSample(s: Sample) {
+    const substrate = typeof s === "object" ? s.layers.at(-1) : undefined;
+    const defaultPhase = substrate?.id ?? (s === "silicon" ? "Si" : "STO");
+    if (s !== sample() || !samplePhases(s).includes(phase())) {
+      setPhase(defaultPhase);
+      setIndices(substrate?.normal ?? (s === "silicon" ? [4, 0, 0] : [2, 0, 0]));
+    }
     setSample(s);
-    setPhase(s === "silicon" ? "Si" : "STO");
-    setIndices(s === "silicon" ? [4, 0, 0] : [2, 0, 0]);
+  }
+  function chooseSample(s: Sample) {
     chooseMode(plan().mode, s);
+    if (typeof s === "object") setCustomSample(s);
+    activateSample(s);
+  }
+  function editSample() {
+    const s = sample();
+    if (typeof s === "object") setEditing(s);
+    else if (s === "silicon")
+      setEditing({
+        kind: "stack",
+        name: "Si (100)",
+        layers: [
+          {
+            id: "substrate",
+            name: "Si",
+            source: { builtin: "Si" },
+            normal: [1, 0, 0],
+            incident: [0, 1, -1],
+            thicknessNm: null,
+          },
+        ],
+      });
+    else setEditing(defaultStack());
   }
   function selectPoint(i: number, sc = current()) {
     if (busy() || !sc.data[i]) return;
     setPlan(sc.plan);
-    setSample(sc.sample);
+    activateSample(sc.sample);
     setSpectrum(sc.spectrum);
-    if ((sc.sample === "silicon") !== (phase() === "Si"))
-      setPhase(sc.sample === "silicon" ? "Si" : "STO");
     move(sc.data[i].pose);
     setSelected(i);
   }
@@ -239,17 +290,15 @@ export function App() {
     const sc = scans()[index];
     setScanIndex(index);
     setPlan(sc.plan);
-    setSample(sc.sample);
+    activateSample(sc.sample);
     setSpectrum(sc.spectrum);
-    if ((sc.sample === "silicon") !== (phase() === "Si"))
-      setPhase(sc.sample === "silicon" ? "Si" : "STO");
     move(sc.plan.base);
     setSelected(-1);
   }
   function targetReflection() {
     const hkl = indices();
     if (!hkl.every(Number.isInteger)) throw Error("h k l は整数で指定してください。");
-    move(bisectReflection(phase(), hkl));
+    move(bisectReflection(phase(), hkl, sample()));
     if (view() !== "reciprocal") setView("goniometer");
   }
   function runCommand() {
@@ -305,15 +354,22 @@ export function App() {
   }
   function saveSession() {
     planSummary(draftPlan());
+    const archive = sampleArchive();
+    const selected = archive.reference(sample());
+    const custom = customSample();
+    const lastCustom = custom ? archive.reference(custom) : undefined;
+    const history = scans().map((sc) => ({ ...sc, sample: archive.reference(sc.sample) }));
     saveFile(
       "smartlab-session.json",
       JSON.stringify({
-        version: 1,
-        sample: sample(),
+        version: 2,
+        sample: selected,
+        customSample: lastCustom,
+        stacks: archive.stacks,
         spectrum: spectrum(),
         pose: pose(),
         plan: draftPlan(),
-        scans: scans(),
+        scans: history,
         scanIndex: scanIndex(),
       }),
       "application/json",
@@ -322,7 +378,7 @@ export function App() {
   function loadSession(text: string) {
     if (busy()) return;
     const s = JSON.parse(text);
-    const validSample = (v: unknown) => v === "film" || v === "silicon";
+    const readSample = sampleReader(s.version, s.stacks);
     const validSpectrum = (v: unknown) => v === "ka1" || v === "doublet";
     function checkPlan(p: Plan) {
       if (
@@ -345,8 +401,6 @@ export function App() {
       validatePose(p.base);
     }
     if (
-      s.version !== 1 ||
-      !validSample(s.sample) ||
       !validSpectrum(s.spectrum) ||
       !Array.isArray(s.scans) ||
       !s.scans.length ||
@@ -355,13 +409,16 @@ export function App() {
       !s.scans[s.scanIndex]
     )
       throw Error("SmartLab セッションを読み込めません。");
+    s.sample = readSample(s.sample);
+    const custom = s.customSample === undefined ? undefined : readSample(s.customSample);
+    if (typeof custom === "string") throw Error("カスタム試料を読み込めません。");
     validatePose(s.pose);
     checkPlan(s.plan);
     for (const sc of s.scans) {
+      sc.sample = readSample(sc.sample);
       checkPlan(sc.plan);
       const pts = planPoints(sc.plan);
       if (
-        !validSample(sc.sample) ||
         !validSpectrum(sc.spectrum) ||
         !Array.isArray(sc.data) ||
         !sc.data.length ||
@@ -381,9 +438,9 @@ export function App() {
           throw Error("測定点に不正な値があります。");
       }
     }
-    setSample(s.sample);
+    setCustomSample(custom);
+    activateSample(s.sample);
     setSpectrum(s.spectrum);
-    setPhase(s.sample === "film" ? "STO" : "Si");
     setScans(s.scans);
     setScanIndex(s.scanIndex);
     setPlan(s.plan);
@@ -465,37 +522,39 @@ export function App() {
       <header class="mast">
         <div class="mast-inner flex items-center justify-between gap-4">
           <div class="brand flex items-center gap-3">
-            <div class="brand-mark" aria-hidden="true">
-              <b />
-              <i />
-              <em />
-            </div>
             <div>
               <h1>SmartLab</h1>
               <p>薄膜 XRD シミュレーター</p>
             </div>
           </div>
-          <button class="help" onClick={() => dialog.showModal()}>
-            モデルと資料 <span>↗</span>
-          </button>
+          <h2 class="workspace-title">測定ワークスペース</h2>
+          <div class="header-actions">
+            <div class={"state " + (busy() || moving() ? "running" : "")} role="status">
+              <i />
+              {moving() ? "軸移動中" : busy() ? "走査中" : "操作待機中"}
+              {moving() && !busy() && (
+                <button class="motion-stop" onClick={halt}>
+                  移動を中止
+                </button>
+              )}
+            </div>
+            <button class="help" onClick={() => dialog.showModal()}>
+              モデルと資料 <span>↗</span>
+            </button>
+          </div>
         </div>
       </header>
-      <main>
-        <div class="workspace-head flex flex-wrap items-end justify-between gap-3">
-          <div>
-            <h2>測定ワークスペース</h2>
-            <p>水平試料型 θ–θ ゴニオメーター</p>
-          </div>
-          <div class={"state " + (busy() || moving() ? "running" : "")} role="status">
-            <i />
-            {moving() ? "軸移動中" : busy() ? "走査中" : "操作待機中"}
-            {moving() && !busy() && (
-              <button class="motion-stop" onClick={halt}>
-                移動を中止
-              </button>
-            )}
-          </div>
-        </div>
+      <main class="workspace" data-view={workspaceView()}>
+        <nav class="workspace-nav" aria-label="ワークスペース表示">
+          {(Object.keys(workspaceViews) as (keyof typeof workspaceViews)[]).map((key) => (
+            <button
+              aria-pressed={workspaceView() === key ? "true" : "false"}
+              onClick={() => setWorkspaceView(key)}
+            >
+              {workspaceViews[key]}
+            </button>
+          ))}
+        </nav>
         {error() && (
           <div class="error" role="alert">
             {error()}{" "}
@@ -505,7 +564,7 @@ export function App() {
           </div>
         )}
         <div class="layout">
-          <aside class="space-y-4">
+          <aside class="control-column">
             <section class="card settings">
               <div class="panel-title">
                 <h2>測定条件</h2>
@@ -515,32 +574,39 @@ export function App() {
                   試料
                   <select
                     aria-label="試料"
-                    value={sample()}
-                    onChange={(e) => attempt(() => chooseSample(e.currentTarget.value as Sample))}
+                    value={
+                      recordedSample()
+                        ? "recorded"
+                        : typeof sample() === "object"
+                          ? "custom"
+                          : String(sample())
+                    }
+                    onChange={(e) => {
+                      const value = e.currentTarget.value;
+                      if (value === "recorded") return;
+                      const s =
+                        value === "custom"
+                          ? customSample()
+                          : value === "silicon"
+                            ? "silicon"
+                            : "film";
+                      if (s) attempt(() => chooseSample(s));
+                    }}
                   >
                     {Object.entries(samples).map(([k, v]) => (
                       <option value={k}>{v}</option>
                     ))}
+                    {customSample() && (
+                      <option value="custom">{sampleName(customSample()!)}</option>
+                    )}
+                    {recordedSample() && (
+                      <option value="recorded">測定時 · {sampleName(recordedSample()!)}</option>
+                    )}
                   </select>
                 </label>
-                <div class="optics-condition">
-                  <span id="incident-collimator-label">入射コリメータ</span>
-                  <output aria-labelledby="incident-collimator-label">
-                    {opticalTrains[train()].incident}
-                  </output>
-                </div>
-                <div class="optics-condition">
-                  <span id="receiving-unit-1-label">受光ユニット1（試料側）</span>
-                  <output aria-labelledby="receiving-unit-1-label">
-                    {opticalTrains[train()].receiving[0]}
-                  </output>
-                </div>
-                <div class="optics-condition">
-                  <span id="receiving-unit-2-label">受光ユニット2（検出器側）</span>
-                  <output aria-labelledby="receiving-unit-2-label">
-                    {opticalTrains[train()].receiving[1]}
-                  </output>
-                </div>
+                <button class="secondary stack-open" onClick={editSample}>
+                  薄膜スタックを編集
+                </button>
                 <label>
                   線源
                   <select
@@ -553,6 +619,31 @@ export function App() {
                     ))}
                   </select>
                 </label>
+                <details class="optics-details">
+                  <summary>
+                    装着光学系 <span>{train() === "inPlane" ? "面内" : "面外"}</span>
+                  </summary>
+                  <div class="optics-list">
+                    <div class="optics-condition">
+                      <span id="incident-collimator-label">入射コリメータ</span>
+                      <output aria-labelledby="incident-collimator-label">
+                        {opticalTrains[train()].incident}
+                      </output>
+                    </div>
+                    <div class="optics-condition">
+                      <span id="receiving-unit-1-label">受光ユニット1（試料側）</span>
+                      <output aria-labelledby="receiving-unit-1-label">
+                        {opticalTrains[train()].receiving[0]}
+                      </output>
+                    </div>
+                    <div class="optics-condition">
+                      <span id="receiving-unit-2-label">受光ユニット2（検出器側）</span>
+                      <output aria-labelledby="receiving-unit-2-label">
+                        {opticalTrains[train()].receiving[1]}
+                      </output>
+                    </div>
+                  </div>
+                </details>
               </fieldset>
             </section>
             <section class="card axes-card">
@@ -609,14 +700,13 @@ export function App() {
                     <label>
                       結晶相
                       <select
+                        aria-label="結晶相"
                         value={phase()}
                         onChange={(e) => setPhase(e.currentTarget.value as Phase)}
                       >
-                        {phaseNames
-                          .filter((k) => (sample() === "silicon" ? k === "Si" : k !== "Si"))
-                          .map((k) => (
-                            <option>{k}</option>
-                          ))}
+                        {samplePhases(sample()).map((k) => (
+                          <option value={k}>{phaseName(sample(), k)}</option>
+                        ))}
                       </select>
                     </label>
                     <div class="three-fields">
@@ -637,7 +727,7 @@ export function App() {
                     </div>
                     <p class="hint">
                       現在の HKL　
-                      {hklAt(phase(), g().q)
+                      {hklAt(phase(), g().q, sample())
                         .map((v) => format(v, 2))
                         .join("　")}
                     </p>
@@ -645,12 +735,18 @@ export function App() {
                       Bragg 2θ　
                       {(() => {
                         try {
-                          return format(braggAngle(phase(), indices(), K_ALPHA1)) + "°";
+                          return format(braggAngle(phase(), indices(), K_ALPHA1, sample())) + "°";
                         } catch {
                           return "範囲外";
                         }
                       })()}
                     </p>
+                    {reflection() && (
+                      <output class="hint" aria-label="指定反射の面間隔と構造因子">
+                        d = {format(reflection()!.d, 4)} Å　|F(hkl)|² ={" "}
+                        {Number(reflection()!.fSquared.toPrecision(6))} e²
+                      </output>
+                    )}
                     <button class="secondary" onClick={() => attempt(targetReflection)}>
                       等入出射角の反射位置へ
                     </button>
@@ -713,7 +809,7 @@ export function App() {
               />
             </section>
           </aside>
-          <div class="main-col space-y-4">
+          <div class="main-col">
             <Instrument
               pose={pose()}
               plan={draftPlan()}
@@ -785,35 +881,47 @@ export function App() {
                 )}
               </div>
             </section>
-            <Profile scan={current()} selected={selected()} choose={selectPoint} />
-            <div class="history flex flex-wrap items-center justify-between gap-3">
-              <label>
-                測定履歴{" "}
-                <select
-                  disabled={busy()}
-                  value={scanIndex()}
-                  onChange={(e) => chooseScan(+e.currentTarget.value)}
+            <div class="results-group">
+              <Profile scan={current()} selected={selected()} choose={selectPoint} />
+              <div class="history flex flex-wrap items-center justify-between gap-3">
+                <label>
+                  測定履歴{" "}
+                  <select
+                    disabled={busy()}
+                    value={scanIndex()}
+                    onChange={(e) => chooseScan(+e.currentTarget.value)}
+                  >
+                    {scans().map((s, i) => (
+                      <option value={i}>
+                        {i + 1} · {modes[s.plan.mode].name} · {s.data.length} 点
+                        {s.complete ? "" : "（途中）"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  disabled={!current().data.length}
+                  onClick={() =>
+                    saveFile("smartlab-scan.csv", csv(current()), "text/csv;charset=utf-8")
+                  }
                 >
-                  {scans().map((s, i) => (
-                    <option value={i}>
-                      {i + 1} · {modes[s.plan.mode].name} · {s.data.length} 点
-                      {s.complete ? "" : "（途中）"}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <button
-                disabled={!current().data.length}
-                onClick={() =>
-                  saveFile("smartlab-scan.csv", csv(current()), "text/csv;charset=utf-8")
-                }
-              >
-                CSV 出力 ↓
-              </button>
+                  CSV 出力 ↓
+                </button>
+              </div>
             </div>
           </div>
         </div>
       </main>
+      {editing() && (
+        <StackEditor
+          initial={editing()!}
+          onApply={(stack) => {
+            chooseSample(stack);
+            setEditing(undefined);
+          }}
+          onCancel={() => setEditing(undefined)}
+        />
+      )}
       <dialog
         ref={(el) => {
           dialog = el;
@@ -842,7 +950,26 @@ export function App() {
             Cu Kα₁ は 1.540593 Å、Kα₂ は 1.544427 Å。二重線は強度比 2:1、Q と HKL は Kα₁
             基準です。回折は運動学的モデル、反射率は Parratt 法、計数は相対的な模擬 cps です。
           </p>
+          <h3>薄膜スタックと CIF</h3>
+          <p>
+            各層の面法線を (hkl)、面内の入射方向を [uvw] で指定します。CIF
+            の占有率と等方性変位を含む
+            構造因子から層ごとの回折強度を求め、層間は非干渉和で合成します。XRR
+            は界面の多重反射を含み、 CIF から追加した層の吸収係数は 0 として計算します。
+          </p>
           <h3>参照資料</h3>
+          <details>
+            <summary>CIF・散乱因子の出典とライセンス</summary>
+            <pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>
+              {cifNotice}
+            </pre>
+          </details>
+          <details>
+            <summary>フォントの出典とライセンス</summary>
+            <pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>
+              {notoNotice + "\n\n" + hindNotice}
+            </pre>
+          </details>
           <ul>
             <li>
               SmartLab

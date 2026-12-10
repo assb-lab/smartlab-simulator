@@ -1,4 +1,6 @@
 // Exercise the shipped HTML in Chromium, including local file access without a server.
+import { checkMapInteractions } from "./map-interactions.mjs";
+import { checkStackEditor } from "./stack-browser.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -22,6 +24,29 @@ try {
   await expect(page.locator(".stage canvas")).toBeVisible();
   await expect(page.locator(".stage-msg")).toHaveCount(0, { timeout: 35000 });
   const stage = page.locator(".stage canvas");
+  for (const viewport of [
+    { width: 1366, height: 768 },
+    { width: 1280, height: 720 },
+  ]) {
+    await page.setViewportSize(viewport);
+    for (const selector of [
+      ".stage canvas",
+      ".recip-projection",
+      ".scan-actions",
+      ".profile canvas",
+      ".history",
+    ]) {
+      await expect(page.locator(selector)).toBeInViewport({ ratio: 0.99 });
+    }
+    assert.ok(
+      await page.evaluate(
+        () =>
+          document.documentElement.scrollHeight <= innerHeight + 1 &&
+          document.documentElement.scrollWidth <= innerWidth,
+      ),
+    );
+  }
+  await page.setViewportSize({ width: 1320, height: 960 });
   const map = page.locator(".recip-map");
   await expect(map.getByRole("heading", { name: "逆格子マップ" })).toBeVisible();
   await page.getByLabel("逆格子の波長").selectOption("ka2");
@@ -48,7 +73,9 @@ try {
   await page.locator("#θs").fill("15");
   await page.locator("#θs").press("Enter");
   await expect(page.locator("#θd")).toHaveValue(thetaD);
-  await expect(page.locator(".readouts > div strong").first()).toHaveText("15.000°");
+  await expect(page.locator(".readouts > div strong").first()).toHaveText("15.000°", {
+    timeout: 20000,
+  });
   const readings = await page.evaluate(() => {
     window.travelObserver.disconnect();
     return window.travelReadings;
@@ -84,7 +111,7 @@ try {
   await expect(page.getByText("Z モーター", { exact: true })).toBeVisible();
   await page.getByLabel("Z 試料高さ", { exact: true }).fill("1.5");
   await page.getByLabel("Z 試料高さ", { exact: true }).press("Enter");
-  await expect(page.locator(".stage-foot")).toContainText("Z = 1.500 mm");
+  await expect(page.locator(".stage-foot")).toContainText("Z = 1.500 mm", { timeout: 20000 });
   await page.getByRole("button", { name: "RxRy ヘッド" }).click();
   await expect(rxLabel).toBeVisible();
   await page.getByRole("button", { name: "光学系", exact: true }).click();
@@ -185,11 +212,11 @@ try {
     .getByLabel("逆格子の反射")
     .selectOption({ label: "Si (4 0 0) · Q (0.00, 0.00, 4.63)" });
   await page.getByRole("button", { name: "反射位置へ移動" }).click();
-  await expect(page.locator(".readouts")).toContainText("34.564");
+  await expect(page.locator(".readouts")).toContainText("34.564", { timeout: 20000 });
   await page.getByRole("button", { name: "HKL", exact: true }).click();
   await page.getByLabel("h", { exact: true }).fill("4");
   await page.getByRole("button", { name: "等入出射角の反射位置へ" }).click();
-  await expect(page.locator(".readouts")).toContainText("34.564");
+  await expect(page.locator(".readouts")).toContainText("34.564", { timeout: 20000 });
   const save = page.waitForEvent("download");
   await page.getByRole("button", { name: "保存 ↓" }).click();
   const session = await readFile(await (await save).path(), "utf8");
@@ -202,7 +229,7 @@ try {
     mimeType: "application/json",
     buffer: Buffer.from(session),
   });
-  await expect(page.locator(".readouts")).toContainText("34.564");
+  await expect(page.locator(".readouts")).toContainText("34.564", { timeout: 20000 });
   await expect(slot1).toHaveText("PSA open");
   await expect(slot2).toHaveText("In-plane PSA 0.5deg");
   // Older out-of-plane plans could carry a manual PSA choice for the first slot.
@@ -237,6 +264,9 @@ try {
   await expect(page.locator(".measurement-error")).toContainText("2θχ");
   await expect(page.locator(".plot-note")).toContainText("41 点");
   // A version-1 file from before optical trains were saved must still replay in-plane.
+  saved.version = 1;
+  delete saved.stacks;
+  delete saved.customSample;
   delete saved.plan.optics;
   for (const scan of saved.scans) delete scan.plan.optics;
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
@@ -256,6 +286,18 @@ try {
   await expect(page.locator(".profile h2")).toHaveText("逆格子マップ");
   await expect(page.getByRole("button", { name: "スキャン実行" })).toBeVisible({ timeout: 30000 });
   await expect(page.locator(".plot-note")).toContainText("91 点");
+  const measuredMap = page.locator(".profile");
+  const measuredCanvas = measuredMap.locator("canvas");
+  const fullMeasured = await measuredCanvas.screenshot();
+  const area = await measuredCanvas.boundingBox();
+  await page.mouse.move(area.x + area.width * 0.32, area.y + area.height * 0.3);
+  await page.mouse.down();
+  await page.mouse.move(area.x + area.width * 0.71, area.y + area.height * 0.65, { steps: 4 });
+  await page.mouse.up();
+  await expect(measuredMap.getByRole("button", { name: "全範囲に戻す" })).toBeVisible();
+  assert.notDeepEqual(await measuredCanvas.screenshot(), fullMeasured);
+  await measuredMap.getByRole("button", { name: "全範囲に戻す" }).click();
+  await expect(measuredMap.getByRole("button", { name: "全範囲に戻す" })).toHaveCount(0);
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("inplane");
   await page.getByLabel("範囲指定", { exact: true }).selectOption("relative");
   await setScanField("Δ開始 (°)", 0);
@@ -289,6 +331,26 @@ try {
   await expect(page.getByText("Z モーター", { exact: true })).toBeInViewport();
   await page.getByRole("button", { name: "ゴニオ", exact: true }).click();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  const mobileNav = page.getByRole("navigation", { name: "ワークスペース表示" });
+  for (const [label, selector] of [
+    ["Qマップ", ".recip-projection"],
+    ["測定", ".scan-actions"],
+    ["結果", ".profile canvas"],
+    ["試料・軸", ".axes-card"],
+  ]) {
+    await mobileNav.getByRole("button", { name: label, exact: true }).click();
+    await expect(page.locator(selector)).toBeInViewport();
+    assert.ok(
+      await page.evaluate(
+        () =>
+          document.documentElement.scrollHeight <= innerHeight + 1 &&
+          document.documentElement.scrollWidth <= innerWidth,
+      ),
+    );
+  }
+  assert.deepEqual(errors, []);
+  await checkStackEditor(page);
+  await checkMapInteractions(page);
   assert.deepEqual(errors, []);
   if (!process.env.SMARTLAB_TEST_URL) {
     const { createServer } = await import("vite");

@@ -1,3 +1,4 @@
+import { phaseName, samplePhases } from "./stack.ts";
 import { bindRig } from "./rig.ts";
 import modelUrl from "../models/smartlab.glb.gz?url";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
@@ -10,7 +11,7 @@ import {
   geometry,
   K_ALPHA1,
   K_ALPHA2,
-  labToSample,
+  scatteringTriangle,
   type Pose,
   type Vec,
 } from "./geometry.ts";
@@ -22,11 +23,13 @@ import {
   accessibleReflections,
   axisTrace,
   measuredTrace,
-  phaseColors,
+  phaseColor,
   plannedTrace,
   qLimit,
   reflectionPose,
   type Projection,
+  type MapZoom,
+  vectorColors,
   type QRows,
 } from "./reciprocal.ts";
 import { ReciprocalProjection } from "./reciprocal-map";
@@ -89,7 +92,14 @@ export function Instrument(props: {
       setProjection(train === "inPlane" ? "xy" : "xz");
     },
   );
-  const [zoomPlan, setZoomPlan] = createSignal(false);
+  const [zoom, setZoom] = createSignal<MapZoom>("full");
+  const [showTriangle, setShowTriangle] = createSignal(true);
+  createEffect(
+    () => projection(),
+    () => {
+      setZoom("full");
+    },
+  );
   const [line, setLine] = createSignal<"ka1" | "ka2">("ka1");
   const wavelength = createMemo(() =>
     props.spectrum === "doublet" && line() === "ka2" ? K_ALPHA2 : K_ALPHA1,
@@ -99,9 +109,7 @@ export function Instrument(props: {
     [dataVisible, setDataVisible] = createSignal(true);
   const [expanded, setExpanded] = createSignal(true);
   const [phase, setPhase] = createSignal<Phase | "all">("all");
-  const phases = createMemo<Phase[]>(() =>
-    props.sample === "film" ? ["STO", "SRO", "LCO"] : ["Si"],
-  );
+  const phases = createMemo<Phase[]>(() => samplePhases(props.sample));
   const shownPhase = () => (phases().includes(phase() as Phase) ? phase() : "all");
   const points = createMemo(() =>
     accessibleReflections(props.sample, wavelength())
@@ -134,7 +142,7 @@ export function Instrument(props: {
       ? measuredTrace(props.path, wavelength())
       : [],
   );
-  const currentQ = createMemo(() => geometry(props.pose, wavelength()).q);
+  const triangle = createMemo(() => scatteringTriangle(props.pose, wavelength()));
   const axisLabel = () =>
     props.plan.mode === "single" ? axes[props.plan.axis].symbol : modes[props.plan.mode].label;
   const target = createMemo(() => {
@@ -149,6 +157,7 @@ export function Instrument(props: {
   });
   let refresh = () => {},
     home = () => {},
+    zoomCamera: (factor: number) => void = () => {},
     dispose = () => {};
   onCleanup(() => dispose());
   onSettled(() => {
@@ -180,6 +189,14 @@ export function Instrument(props: {
     controls.enablePan = true;
     controls.minDistance = 0.055;
     controls.maxDistance = 18;
+    zoomCamera = (factor) => {
+      camera.position
+        .sub(controls.target)
+        .multiplyScalar(factor)
+        .clampLength(controls.minDistance, controls.maxDistance)
+        .add(controls.target);
+      controls.update();
+    };
     const callouts: {
       element: HTMLSpanElement;
       anchor: THREE.Object3D;
@@ -246,15 +263,20 @@ export function Instrument(props: {
     qscene.add(sphere);
     const axesHelper = new THREE.AxesHelper(qLimit(K_ALPHA1));
     qscene.add(axesHelper);
-    const qArrow = new THREE.ArrowHelper(
-      new THREE.Vector3(0, 1, 0),
-      new THREE.Vector3(),
-      1,
-      0xd77c08,
-      0.12,
-      0.08,
+    const triangleArrows = [vectorColors.incident, vectorColors.outgoing, vectorColors.q].map(
+      (color) => {
+        const arrow = new THREE.ArrowHelper(
+          new THREE.Vector3(1, 0, 0),
+          new THREE.Vector3(),
+          1,
+          new THREE.Color(color),
+          0.24,
+          0.12,
+        );
+        qscene.add(arrow);
+        return arrow;
+      },
     );
-    qscene.add(qArrow);
     const pointMaterial = new THREE.PointsMaterial({
       size: 3.1,
       sizeAttenuation: false,
@@ -290,7 +312,7 @@ export function Instrument(props: {
       }
       if (nearest) setClicked(nearest);
     });
-    const lines = [0x697d84, 0xb54d33, 0x105593].map(
+    const lines = [0x595959, 0xb8480d, 0x1c3177].map(
       (color) =>
         new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color })),
     );
@@ -313,6 +335,8 @@ export function Instrument(props: {
     let previousView: View | undefined,
       previousPoints: Reflection[] | undefined,
       alive = true;
+    const cameraFit = (view: View, aspect: number) =>
+      Math.max(1, (view === "optics" ? 1.85 : 1.45) / aspect);
     home = () => {
       const v = props.view;
       const configurations: Record<View, [number[], number[]]> = {
@@ -349,8 +373,7 @@ export function Instrument(props: {
         frame.localToWorld(target);
         previousArmMatrix.copy(frame.matrixWorld);
       }
-      const aspect = camera.aspect;
-      const fit = Math.max(1, (v === "optics" ? 1.85 : 1.45) / aspect);
+      const fit = cameraFit(v, camera.aspect);
       controls.maxDistance = v === "reciprocal" ? 100 : 18;
       controls.target.copy(target);
       camera.position.copy(eye).sub(controls.target).multiplyScalar(fit).add(controls.target);
@@ -412,14 +435,14 @@ export function Instrument(props: {
         sphere.visible = ewald();
         const k = (2 * Math.PI) / wavelength();
         sphere.scale.setScalar(k / radius);
-        sphere.position.copy(toThree(labToSample(g.ki, p))).multiplyScalar(-k);
+        sphere.position.copy(toThree(triangle().centre));
         if (points() !== previousPoints) {
           previousPoints = points();
           const positions: number[] = [],
             colors: number[] = [];
           for (const r of points()) {
             positions.push(...toThree(r.q).toArray());
-            colors.push(...new THREE.Color(phaseColors[r.phase]).toArray());
+            colors.push(...new THREE.Color(phaseColor(props.sample, r.phase)).toArray());
           }
           lattice.geometry.dispose();
           lattice.geometry = new THREE.BufferGeometry();
@@ -438,11 +461,17 @@ export function Instrument(props: {
         });
         marker.visible = !!selection();
         if (selection()) marker.position.copy(toThree(selection()!.q));
-        const q = toThree(currentQ());
-        qArrow.visible = q.length() > 1e-7;
-        if (qArrow.visible) {
-          qArrow.setLength(q.length(), 0.14, 0.07);
-          qArrow.setDirection(q.normalize());
+        const t = triangle();
+        for (const [i, v] of [t.incident, t.outgoing, t.q].entries()) {
+          const arrow = triangleArrows[i],
+            direction = toThree(v),
+            len = direction.length();
+          arrow.visible = showTriangle() && len > 1e-7;
+          if (!arrow.visible) continue;
+          if (i === 0) arrow.position.copy(toThree(t.q));
+          else arrow.position.set(0, 0, 0);
+          arrow.setDirection(direction.normalize());
+          arrow.setLength(len, Math.min(0.3, len * 0.25), Math.min(0.17, len * 0.13));
         }
       }
       render();
@@ -451,7 +480,13 @@ export function Instrument(props: {
       const { width, height } = host.getBoundingClientRect();
       if (width > 0 && height > 0) {
         renderer.setSize(width, height);
-        camera.aspect = width / height;
+        const aspect = width / height;
+        if (previousView && aspect !== camera.aspect) {
+          const ratio = cameraFit(previousView, aspect) / cameraFit(previousView, camera.aspect);
+          camera.position.sub(controls.target).multiplyScalar(ratio).add(controls.target);
+          controls.update();
+        }
+        camera.aspect = aspect;
         camera.updateProjectionMatrix();
         render();
       }
@@ -556,6 +591,7 @@ export function Instrument(props: {
       props.view,
       beam(),
       ewald(),
+      showTriangle(),
       labels(),
       stageFocus(),
       opticFocus(),
@@ -643,6 +679,24 @@ export function Instrument(props: {
                 軸名
               </button>
             )}
+            {props.view === "reciprocal" && (
+              <>
+                <button
+                  aria-label="逆格子3Dを拡大"
+                  title="逆格子3Dを拡大"
+                  onClick={() => zoomCamera(0.75)}
+                >
+                  ＋
+                </button>
+                <button
+                  aria-label="逆格子3Dを縮小"
+                  title="逆格子3Dを縮小"
+                  onClick={() => zoomCamera(1 / 0.75)}
+                >
+                  −
+                </button>
+              </>
+            )}
             <button aria-label="視点リセット" title="視点リセット" onClick={() => home()}>
               ⌂
             </button>
@@ -672,7 +726,20 @@ export function Instrument(props: {
                 回折線
               </button>
             )}
-            <span>ドラッグで回転</span>
+            {props.view === "reciprocal" && showTriangle() && (
+              <span class="scattering-key">
+                <i style={{ color: vectorColors.incident }}>kᵢ 入射</i>
+                <i style={{ color: vectorColors.outgoing }}>
+                  k<sub>f</sub> 出射
+                </i>
+                <i style={{ color: vectorColors.q }}>Q</i>
+              </span>
+            )}
+            <span>
+              {props.view === "reciprocal"
+                ? "ドラッグで回転 · ホイール／ピンチで拡大"
+                : "ドラッグで回転"}
+            </span>
           </div>
         </div>
       </section>
@@ -722,7 +789,7 @@ export function Instrument(props: {
                 >
                   <option value="all">全相</option>
                   {phases().map((p) => (
-                    <option value={p}>{p}</option>
+                    <option value={p}>{phaseName(props.sample, p)}</option>
                   ))}
                 </select>
               </label>
@@ -732,7 +799,10 @@ export function Instrument(props: {
             </div>
             <div class="recip-plot">
               <ReciprocalProjection
-                zoomPlan={zoomPlan()}
+                sample={props.sample}
+                coplanar={!props.plan.optics.inPlane && projection() !== "xy"}
+                zoom={zoom()}
+                onZoom={setZoom}
                 plane={projection()}
                 limit={qLimit(wavelength())}
                 lattice={points()}
@@ -740,7 +810,8 @@ export function Instrument(props: {
                 axis={axisPath()}
                 planned={scanPath().rows}
                 acquired={dataPath()}
-                current={currentQ()}
+                triangle={triangle()}
+                showTriangle={showTriangle()}
                 onPick={setClicked}
               />
               <div class="recip-legend">
@@ -748,22 +819,46 @@ export function Instrument(props: {
                   .filter((p) => shownPhase() === "all" || shownPhase() === p)
                   .map((p) => (
                     <span>
-                      <i style={{ background: phaseColors[p] }} />
-                      {p}
+                      <i style={{ background: phaseColor(props.sample, p) }} />
+                      {phaseName(props.sample, p)}
                     </span>
                   ))}
                 <span>＋ 現在Q</span>
+                {showTriangle() && (
+                  <span class="scattering-key">
+                    <i style={{ color: vectorColors.incident }}>kᵢ 入射</i>
+                    <i style={{ color: vectorColors.outgoing }}>
+                      k<sub>f</sub> 出射
+                    </i>
+                    <i style={{ color: vectorColors.q }}>Q</i>
+                  </span>
+                )}
+                {!props.plan.optics.inPlane && projection() !== "xy" && (
+                  <span>
+                    <i class="blind-key" />
+                    面外共面のブラインド領域
+                  </span>
+                )}
               </div>
             </div>
             <div class="recip-paths">
               <button
                 class="recip-zoom"
-                aria-pressed={zoomPlan() ? "true" : "false"}
-                disabled={!scanPath().rows.length}
-                onClick={() => setZoomPlan(!zoomPlan())}
+                aria-pressed={zoom() === "full" ? "false" : "true"}
+                disabled={zoom() === "full" && !scanPath().rows.length}
+                onClick={() => setZoom(zoom() === "full" ? "plan" : "full")}
               >
-                {zoomPlan() ? "全範囲に戻す" : "予定範囲を拡大"}
+                {zoom() === "full" ? "予定範囲を拡大" : "全範囲に戻す"}
               </button>
+              <span class="map-gesture">図内をドラッグして範囲拡大</span>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={showTriangle()}
+                  onChange={(e) => setShowTriangle(e.currentTarget.checked)}
+                />
+                散乱三角形
+              </label>
               <label>
                 <input
                   type="checkbox"
@@ -805,7 +900,7 @@ export function Instrument(props: {
                 >
                   {points().map((r, i) => (
                     <option value={i}>
-                      {r.phase} ({r.hkl.join(" ")}) · Q (
+                      {phaseName(props.sample, r.phase)} ({r.hkl.join(" ")}) · Q (
                       {r.q.map((x) => (Math.abs(x) < 0.0005 ? 0 : x).toFixed(2)).join(", ")})
                     </option>
                   ))}
