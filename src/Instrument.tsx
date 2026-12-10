@@ -3,16 +3,18 @@ import modelUrl from "../models/smartlab.glb.gz?url";
 import { createEffect, createSignal, onCleanup, onSettled } from "solid-js";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { geometry, K_ALPHA1, labToSample, type Pose, type Vec } from "./geometry.ts";
 import { reflections, type Sample } from "./crystal.ts";
 import { type ScanPoint } from "./scans.ts";
 
-export type View = "goniometer" | "instrument" | "sample" | "reciprocal";
+export type View = "goniometer" | "instrument" | "sample" | "optics" | "reciprocal";
 const views: Record<View, string> = {
   goniometer: "ゴニオ",
   instrument: "装置全体",
   sample: "試料台",
+  optics: "光学系",
   reciprocal: "逆格子",
 };
 const toThree = ([x, y, z]: Vec) => new THREE.Vector3(x, z, -y);
@@ -26,6 +28,8 @@ export function Instrument(props: {
   let host!: HTMLDivElement;
   const [message, setMessage] = createSignal("3Dモデルを読み込み中…");
   const [labels, setLabels] = createSignal(true);
+  const [stageFocus, setStageFocus] = createSignal<"head" | "lift">("head");
+  const [opticFocus, setOpticFocus] = createSignal<"incident" | "receiving">("incident");
   const [beam, setBeam] = createSignal(true);
   const [ewald, setEwald] = createSignal(false);
   let refresh = () => {},
@@ -45,6 +49,7 @@ export function Instrument(props: {
       return;
     }
     renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.toneMapping = THREE.NeutralToneMapping;
     renderer.domElement.setAttribute(
       "aria-label",
       "SmartLab 3Dモデル。ドラッグで回転、ホイールで拡大",
@@ -52,6 +57,13 @@ export function Instrument(props: {
     host.prepend(renderer.domElement);
     const scene = new THREE.Scene(),
       camera = new THREE.PerspectiveCamera(31, 1, 0.001, 100);
+    const room = new RoomEnvironment();
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const reflectionsMap = pmrem.fromScene(room, 0.04);
+    scene.environment = reflectionsMap.texture;
+    scene.environmentIntensity = 0.55;
+    room.dispose();
+    pmrem.dispose();
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enablePan = true;
     controls.minDistance = 0.055;
@@ -61,6 +73,7 @@ export function Instrument(props: {
       anchor: THREE.Object3D;
       local: THREE.Vector3;
       view: View;
+      detail?: "head" | "lift";
     }[] = [];
     const render = () => {
       renderer.render(scene, camera);
@@ -69,6 +82,7 @@ export function Instrument(props: {
         c.element.hidden =
           !labels() ||
           props.view !== c.view ||
+          (c.detail !== undefined && stageFocus() !== c.detail) ||
           Math.abs(v.x) > 0.95 ||
           Math.abs(v.y) > 0.82 ||
           Math.abs(v.z) > 1;
@@ -104,7 +118,7 @@ export function Instrument(props: {
     const receiver = new THREE.ArrowHelper(
       new THREE.Vector3(1, 0, 0),
       new THREE.Vector3(),
-      0.275,
+      0.3,
       0x007a76,
       0.015,
       0.009,
@@ -143,6 +157,9 @@ export function Instrument(props: {
       original: THREE.Material | THREE.Material[];
       tint: THREE.Material;
     }[] = [];
+    let previousFocus: string | undefined;
+    let trackedArm: THREE.Object3D | undefined;
+    const previousArmMatrix = new THREE.Matrix4();
     let previousView: View | undefined,
       previousSample: Sample | undefined,
       previousPath: ScanPoint[] | undefined,
@@ -158,22 +175,42 @@ export function Instrument(props: {
           [1.15, 0.39, 3.9],
           [0, -0.28, 0],
         ],
-        sample: [
-          [0.185, 0.168, -0.187],
-          [0.012, -0.038, -0.014],
-        ],
+        sample:
+          stageFocus() === "head"
+            ? [
+                [0.185, 0.168, -0.187],
+                [0.012, -0.038, -0.014],
+              ]
+            : [
+                [0.01, 0.08, 0.38],
+                [0, -0.065, 0],
+              ],
+        optics:
+          opticFocus() === "incident"
+            ? [
+                [-0.053, 0.152, 0.245],
+                [-0.175, 0, 0.012],
+              ]
+            : [
+                [0.045, 0.135, 0.247],
+                [0.245, -0.005, 0.01],
+              ],
         reciprocal: [
           [7.8, 7, 12],
           [0, 0, 0],
         ],
       };
       const [eye, target] = configurations[v].map((x) => new THREE.Vector3().fromArray(x));
-      if (v === "sample" && rig) {
-        rig.phi.localToWorld(eye);
-        rig.phi.localToWorld(target);
+      trackedArm =
+        v === "optics" ? (opticFocus() === "incident" ? rig?.source : rig?.inplane) : undefined;
+      const frame = v === "sample" && stageFocus() === "head" ? rig?.phi : trackedArm;
+      if (frame) {
+        frame.localToWorld(eye);
+        frame.localToWorld(target);
+        previousArmMatrix.copy(frame.matrixWorld);
       }
       const aspect = camera.aspect;
-      const fit = Math.max(1, 1.45 / aspect);
+      const fit = Math.max(1, (v === "optics" ? 1.85 : 1.45) / aspect);
       controls.target.copy(target);
       camera.position.copy(eye).sub(controls.target).multiplyScalar(fit).add(controls.target);
       controls.update();
@@ -186,18 +223,30 @@ export function Instrument(props: {
       if (instrument) instrument.visible = v !== "reciprocal";
       if (rig) {
         rig.enclosure.visible = v === "instrument";
-        const isolated = v === "sample";
+        const isolated = v === "sample" && stageFocus() === "head";
+        rig.zBase.visible = !isolated;
         rig.fixedBase.visible = rig.source.visible = rig.receiver.visible = !isolated;
         for (const part of motorFinishes)
           part.mesh.material = isolated && labels() ? part.tint : part.original;
         rig.apply(p);
       }
-      if (previousView !== v) {
+      const focus = v === "sample" ? stageFocus() : v === "optics" ? opticFocus() : undefined;
+      if (previousView !== v || previousFocus !== focus) {
+        previousFocus = focus;
         previousView = v;
         home();
+      } else if (trackedArm) {
+        trackedArm.updateWorldMatrix(true, false);
+        if (!trackedArm.matrixWorld.equals(previousArmMatrix)) {
+          const delta = previousArmMatrix.invert().premultiply(trackedArm.matrixWorld);
+          controls.target.applyMatrix4(delta);
+          camera.position.applyMatrix4(delta);
+          previousArmMatrix.copy(trackedArm.matrixWorld);
+          controls.update();
+        }
       }
       qscene.visible = v === "reciprocal";
-      vectors.visible = beam() && (v === "goniometer" || v === "instrument");
+      vectors.visible = beam() && (v === "goniometer" || v === "instrument" || v === "optics");
       grid.visible = v === "goniometer";
       source.position.copy(toThree(g.ki).multiplyScalar(-0.3));
       source.setDirection(toThree(g.ki));
@@ -265,13 +314,21 @@ export function Instrument(props: {
       const gltf = await new GLTFLoader().parseAsync(bytes, "");
       if (!alive) return;
       rig = bindRig(gltf.scene);
-      function label(view: View, anchor: THREE.Object3D, xyz: Vec, text: string, style = "") {
+      function label(
+        view: View,
+        anchor: THREE.Object3D,
+        xyz: Vec,
+        text: string,
+        style = "",
+        detail?: "head" | "lift",
+      ) {
         const element = document.createElement("span");
         element.className = "rig-label " + style;
         element.textContent = text;
         host.appendChild(element);
-        callouts.push({ view, element, anchor, local: toThree(xyz) });
+        callouts.push({ view, element, anchor, local: toThree(xyz), detail });
       }
+      label("sample", rig.zMotor, [0, 0, 0], "Z モーター", "motor-label z", "lift");
       label("goniometer", rig.source, [-0.32, -0.07, 0.02], "θs · 線源");
       label("goniometer", rig.inplane, [0.34, -0.06, 0.02], "θd · 受光");
       label("goniometer", rig.inplane, [0.04, -0.05, -0.2], "2θχ · 面内");
@@ -284,10 +341,18 @@ export function Instrument(props: {
           if (part instanceof THREE.Mesh)
             motorFinishes.push({ mesh: part, original: part.material, tint });
         });
-        label("sample", anchor, [0, 0, 0], name + " モーター", "motor-label " + name.toLowerCase());
+        label(
+          "sample",
+          anchor,
+          [0, 0, 0],
+          name + " モーター",
+          "motor-label " + name.toLowerCase(),
+          "head",
+        );
       }
       instrument = gltf.scene;
       scene.add(instrument);
+      previousView = undefined;
       refresh();
       setMessage("");
     }
@@ -308,12 +373,23 @@ export function Instrument(props: {
         if (m.geometry) m.geometry.dispose();
         if (m.material) for (const mat of [m.material].flat()) mat.dispose();
       });
+      reflectionsMap.dispose();
       renderer.dispose();
       renderer.domElement.remove();
     };
   });
   createEffect(
-    () => [props.pose, props.sample, props.path, props.view, beam(), ewald(), labels()],
+    () => [
+      props.pose,
+      props.sample,
+      props.path,
+      props.view,
+      beam(),
+      ewald(),
+      labels(),
+      stageFocus(),
+      opticFocus(),
+    ],
     () => refresh(),
   );
   return (
@@ -339,12 +415,41 @@ export function Instrument(props: {
         }}
       >
         <div class="stage-head">
-          <span class="crosshair">⌖</span>{" "}
-          {props.view === "reciprocal"
-            ? "試料座標系 · Å⁻¹"
-            : props.view === "sample"
-              ? "χΦZ ゴニオ / RxRy ステージ"
-              : "SmartLab / 薄膜仕様"}
+          {props.view === "sample" ? (
+            <div class="segmented stage-presets" role="group" aria-label="試料台の表示部位">
+              <button
+                class={stageFocus() === "head" ? "active" : ""}
+                aria-pressed={stageFocus() === "head" ? "true" : "false"}
+                onClick={() => setStageFocus("head")}
+              >
+                RxRy ヘッド
+              </button>
+              <button
+                class={stageFocus() === "lift" ? "active" : ""}
+                aria-pressed={stageFocus() === "lift" ? "true" : "false"}
+                onClick={() => setStageFocus("lift")}
+              >
+                Z 昇降部
+              </button>
+            </div>
+          ) : props.view === "optics" ? (
+            <div class="segmented stage-presets" role="group" aria-label="光学系の表示部位">
+              {(["incident", "receiving"] as const).map((side) => (
+                <button
+                  class={opticFocus() === side ? "active" : ""}
+                  aria-pressed={opticFocus() === side ? "true" : "false"}
+                  onClick={() => setOpticFocus(side)}
+                >
+                  {side === "incident" ? "入射光学系" : "受光光学系"}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <>
+              <span class="crosshair">⌖</span>{" "}
+              {props.view === "reciprocal" ? "試料座標系 · Å⁻¹" : "SmartLab / 薄膜仕様"}
+            </>
+          )}
         </div>
         <div class="view-tools">
           {(props.view === "goniometer" || props.view === "sample") && (
@@ -371,7 +476,13 @@ export function Instrument(props: {
               {ewald() ? "☑" : "☐"} Ewald 球
             </button>
           ) : props.view === "sample" ? (
-            <span>{labels() ? "モーター識別色" : "試料台単体"}</span>
+            <span>
+              {stageFocus() === "lift"
+                ? "Z = " + props.pose.z.toFixed(3) + " mm"
+                : labels()
+                  ? "モーター識別色"
+                  : "試料台単体"}
+            </span>
           ) : (
             <button onClick={() => setBeam(!beam())} aria-pressed={beam() ? "true" : "false"}>
               <i class="swatch incident" />

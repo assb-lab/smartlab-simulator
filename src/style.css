@@ -716,3 +716,10 @@ dialog ul {
   background: #ffffffda;
   border-radius: 3px;
 }
+.stage-presets {
+  pointer-events: auto;
+  background: #ecf1eaf2;
+}
+.motor-label.z {
+  background: #65428a;
+}

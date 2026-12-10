@@ -194,20 +194,98 @@ def chi_arc(name, inner, outer, left, right, a0, a1, parent, finish, bevel=0.000
     return piece(name, verts, [tuple(reversed(f)) for f in faces], parent, finish, bevel)
 
 
+def make_z_platform():
+    base, lift, motor = "SL_Z_BASE", "SL_Z", "SL_Z_MOTOR"
+    axis(motor, base, (0.049, -0.054, -0.089))
+    # The front reference shows an enclosed, low lift with an outboard drive.
+    # Only the visible casing and the vertical displacement of the table are modeled.
+    plate = [
+        (-0.091, -0.067),
+        (-0.070, -0.077),
+        (0.057, -0.077),
+        (0.064, -0.066),
+        (0.059, 0.043),
+        (0.039, 0.056),
+        (-0.046, 0.056),
+        (-0.087, 0.037),
+    ]
+    prism("Z base | low support plate", plate, -0.112, -0.103, "XY", base, "silver", 0.0015)
+    block(
+        "Z base | stationary lower shoe", (0, -0.004, -0.102), (0.084, 0.088, 0.008), base, "gun", 0.002
+    )
+    block("Z base | contact ledge", (0.043, -0.045, -0.101), (0.037, 0.060, 0.007), base, "alloy", 0.001)
+    for x in (-0.061, 0.050):
+        screw("Z base | plate fixing", (x, -0.071, -0.1026), base, radius=0.002)
+    # Low silver rectangular body and circular shoulder immediately underneath
+    # the sample holder. The overlap at the lower seam accommodates +/-2 mm.
+    block("Z lift | rectangular body", (0, 0, -0.0835), (0.083, 0.082, 0.029), lift, "silver", 0.003)
+    block("Z lift | lower lip", (0, -0.001, -0.098), (0.084, 0.084, 0.004), lift, "alloy", 0.001)
+    lathe(
+        "Z lift | circular shoulder",
+        (0, 0, -0.066),
+        [
+            (0.037, -0.006),
+            (0.050, -0.006),
+            (0.056, -0.003),
+            (0.056, 0.003),
+            (0.052, 0.006),
+            (0.039, 0.006),
+            (0.037, 0.004),
+        ],
+        (0, 0, 1),
+        lift,
+        "silver",
+    )
+    block(
+        "Z base | motor mounting tab",
+        (0.048, -0.023, -0.093),
+        (0.027, 0.020, 0.020),
+        base,
+        "silver",
+        0.001,
+    )
+    block("Z motor | low silver case", (0, 0, 0), (0.021, 0.055, 0.022), motor, "silver", 0.002)
+    block("Z motor | dark upper strip", (0, -0.003, 0.011), (0.016, 0.040, 0.0007), motor, "gun", 0.0003)
+    block("Z motor | front bezel", (0, -0.0278, 0), (0.0215, 0.0020, 0.0222), motor, "alloy", 0.001)
+    drum(
+        "Z motor | yellow end label",
+        (0, -0.029, 0),
+        0.0099,
+        0.00035,
+        motor,
+        "yellow",
+        (0, -1, 0),
+        segments=40,
+    )
+    block(
+        "Z motor | dark band", (-0.0040, -0.02926, 0.0004), (0.0090, 0.00017, 0.0046), motor, "seal", 0
+    )
+    block("Z motor | red band", (0.0045, -0.02927, 0.0004), (0.0080, 0.00017, 0.0046), motor, "red", 0)
+
+
 def make_stage():
-    base, lift, chi, phi, ry, rx = "SL_GONIO_BASE", "SL_Z", "SL_CHI", "SL_PHI", "SL_RY", "SL_RX"
-    # The coaxial drive face is 209 mm behind the beam centre in the original.
-    drum("Stage adapter | rear register", (0, 0.201, 0), 0.077, 0.016, base, "silver", (0, 1, 0))
-    block("Z | fixed slide body", (0, 0.172, -0.003), (0.125, 0.046, 0.095), base, "alloy", 0.007)
-    for x in (-0.046, 0.046):
-        block("Z | hardened guide", (x, 0.145, -0.004), (0.011, 0.014, 0.085), base, "steel")
-        block("Z | carriage shoe", (x, 0.140, -0.005), (0.020, 0.021, 0.045), lift, "gun")
-    block("Z | moving apron", (0, 0.133, -0.006), (0.126, 0.019, 0.077), lift, "warm", 0.004)
-    for x in (-0.047, 0.047):
-        for z in (-0.027, 0.015):
-            screw("Z | mount", (x, 0.123, z), lift, (0, -1, 0))
-    block("Z | leadscrew housing", (0.073, 0.157, -0.006), (0.021, 0.033, 0.071), base, "indigo", 0.003)
-    drum("Z | drive cap", (0.073, 0.157, 0.030), 0.009, 0.003, base, "steel")
+    lift, chi, phi, ry, rx = "SL_Z", "SL_CHI", "SL_PHI", "SL_RY", "SL_RX"
+    drum(
+        "Stage adapter | rear register",
+        (0, 0.201, 0),
+        0.077,
+        0.016,
+        "SL_GONIO_BASE",
+        "silver",
+        (0, 1, 0),
+    )
+    # Offset the cradle along its own rotation axis. From the front, its guide
+    # runs to the left of the enclosed lift and leaves the marked Z case visible.
+    block(
+        "Stage adapter | mounting bridge",
+        (-0.045, 0.156, 0.004),
+        (0.053, 0.079, 0.045),
+        "SL_GONIO_BASE",
+        "warm",
+        0.004,
+    )
+    make_z_platform()
+    before_cradle = set(NEW_PARTS.objects)
     # A half cradle leaves both ends of the beam path clear. Its two curved races
     # are concentric with the surface, as is the moving saddle between them.
     chi_arc("Chi | half-cradle casting", 0.107, 0.130, -0.029, 0.029, -28, 142, lift, "warm", 0.0016)
@@ -242,6 +320,16 @@ def make_stage():
     drum("Chi | motor", (0.066, 0.003, -0.091), 0.013, 0.024, chi, "gun", (1, 0, 0), segments=32)
     drum("Chi | motor cap", (0.079, 0.003, -0.091), 0.012, 0.003, chi, "seal", (1, 0, 0), segments=32)
 
+    for part in set(NEW_PARTS.objects) - before_cradle:
+        part.location.x -= 0.058
+    block(
+        "Chi carriage | platen bridge",
+        (-0.030, 0.009, -0.075),
+        (0.067, 0.049, 0.012),
+        chi,
+        "alloy",
+        0.002,
+    )
     drum("Phi | bearing housing", (0, 0, -0.073), 0.048, 0.017, chi, "alloy")
     drum("Phi | race seal", (0, 0, -0.064), 0.0465, 0.003, chi, "seal")
     drum("Phi | stationary index collar", (0, 0, -0.063), 0.0485, 0.003, chi, "silver", hole=0.043)
@@ -285,16 +373,16 @@ def make_stage():
     )
     block("Rx | connector cap", (0, 0.025, 0), (0.021, 0.006, 0.018), "SL_RX_MOTOR", "seal")
     block("Rx | tilting saddle", (0, 0, -0.026), (0.052, 0.055, 0.010), rx, "alloy", 0.002)
-    drum("RxRy | upper platen", (0, 0, -0.018), 0.041, 0.009, rx, "silver", hole=0.010)
+    drum("RxRy | upper platen", (0, 0, -0.018), 0.034, 0.009, rx, "silver", hole=0.010)
     drum("Wafer plate | removable spacer", (0, 0, -0.011), 0.031, 0.006, rx, "gun")
-    drum("Wafer plate | turned rim", (0, 0, -0.0074), 0.047, 0.0032, rx, "steel")
-    drum("Wafer plate | face", (0, 0, -0.0042), 0.047, 0.0032, rx, "alloy")
-    drum("Wafer plate | recessed chuck", (0, 0, -0.0023), 0.035, 0.0008, rx, "gun")
+    drum("Wafer plate | turned rim", (0, 0, -0.0074), 0.038, 0.0032, rx, "steel")
+    drum("Wafer plate | face", (0, 0, -0.0042), 0.038, 0.0032, rx, "alloy")
+    drum("Wafer plate | recessed chuck", (0, 0, -0.0023), 0.028, 0.0008, rx, "gun")
     for a in (35, 145, 225, 315):
         t = math.radians(a)
         screw(
             "Wafer plate | countersunk screw",
-            (0.040 * math.cos(t), 0.040 * math.sin(t), -0.00265),
+            (0.033 * math.cos(t), 0.033 * math.sin(t), -0.00265),
             rx,
             radius=0.00165,
         )
@@ -465,16 +553,479 @@ def make_inplane():
     )
 
 
+def aperture(name, x0, x1, outer, clear, group, finish, bevel=0.0006):
+    """Rectangular extrusion with four walls and a continuous X-directed bore."""
+
+    def rim(bounds):
+        a, b, c, d = bounds
+        return [(a, c), (b, c), (b, d), (a, d)]
+
+    profile = rim(outer) + rim(clear)
+    points = [(x, y, z) for x in (x0, x1) for y, z in profile]
+    faces = []
+    for i in range(4):
+        j = (i + 1) % 4
+        faces.extend(
+            [
+                (i, i + 4, j + 4, j),
+                (i + 8, j + 8, j + 12, i + 12),
+                (i, j, j + 8, i + 8),
+                (i + 4, i + 12, j + 12, j + 4),
+            ]
+        )
+    return piece(name, points, faces, group, finish, bevel)
+
+
+def side_print(name, caption, xyz, size, group, finish):
+    font = bpy.data.curves.new(name, "FONT")
+    font.body = caption
+    font.size = size
+    font.align_x, font.align_y = "CENTER", "CENTER"
+    font.resolution_u = 3
+    obj = bpy.data.objects.new(name, font)
+    NEW_PARTS.objects.link(obj)
+    obj.parent = RIG[group]
+    obj.location = xyz
+    obj.rotation_euler.x = math.pi / 2
+    font.materials.append(PAINT[finish])
+
+
+def signal_harness(name, points, group):
+    cable = bpy.data.curves.new(name, "CURVE")
+    cable.dimensions = "3D"
+    cable.resolution_u = 9
+    cable.bevel_depth = 0.003
+    cable.bevel_resolution = 2
+    path = cable.splines.new("BEZIER")
+    path.bezier_points.add(len(points) - 1)
+    for control, p in zip(path.bezier_points, points):
+        control.co = p
+        control.handle_left_type = control.handle_right_type = "AUTO"
+    obj = bpy.data.objects.new(name, cable)
+    NEW_PARTS.objects.link(obj)
+    obj.parent = RIG[group]
+    cable.materials.append(PAINT["wire"])
+
+
+def optical_rail(name, start, end, group):
+    length = end - start
+    center = (start + end) / 2
+    block(name + " | track", (center, 0, -0.051), (length, 0.093, 0.009), group, "silver", 0.001)
+    for y in (-0.031, 0.031):
+        # Raised shoulders accept the matching feet of the removable modules.
+        block(
+            name + " | guide lip",
+            (center, y, -0.0445),
+            (length - 0.005, 0.006, 0.006),
+            group,
+            "steel",
+            0.0006,
+        )
+    for i in range(4):
+        x = start + 0.011 + i * (length - 0.022) / 3
+        for y in (-0.041, 0.041):
+            screw(name + " | rail fixing", (x, y, -0.0465), group, radius=0.0018)
+
+
+def optical_connector_box(name, group, x, z, upper_sockets):
+    block(name + " | patch enclosure", (x, -0.019, z), (0.091, 0.056, 0.033), group, "indigo", 0.0025)
+    block(name + " | panel", (x, -0.0476, z), (0.085, 0.0025, 0.025), group, "silver", 0.0008)
+    for i, end in enumerate(upper_sockets):
+        px = x - 0.021 + i * 0.022
+        drum(
+            name + " | socket nut", (px, -0.050, z), 0.007, 0.003, group, "steel", (0, -1, 0), segments=6
+        )
+        drum(
+            name + " | connector boot",
+            (px, -0.057, z),
+            0.0052,
+            0.012,
+            group,
+            "seal",
+            (0, -1, 0),
+            segments=24,
+        )
+        sx, sy, sz = end
+        drum(
+            name + " | module jack", (sx, sy, sz), 0.0056, 0.006, group, "brass", (0, -1, 0), segments=6
+        )
+        drum(
+            name + " | module plug",
+            (sx, sy - 0.005, sz),
+            0.0048,
+            0.009,
+            group,
+            "seal",
+            (0, -1, 0),
+            segments=24,
+        )
+        signal_harness(
+            name + " | plug lead",
+            [
+                (px, -0.063, z),
+                (px, -0.073, z - 0.010),
+                ((px + sx) / 2, -0.080 - i * 0.008, min(z, sz) - 0.027 - i * 0.005),
+                (sx, sy - 0.021, sz - 0.018),
+                (sx, sy - 0.010, sz),
+            ],
+            group,
+        )
+    # Unoccupied auxiliary circular connector, with a visible patterned insert.
+    px = x + 0.027
+    drum(name + " | spare port", (px, -0.051, z), 0.0065, 0.004, group, "gun", (0, -1, 0))
+    for i in range(5):
+        a = i * math.tau / 5
+        drum(
+            name + " | contact",
+            (px + 0.003 * math.cos(a), -0.0532, z + 0.003 * math.sin(a)),
+            0.00065,
+            0.0004,
+            group,
+            "brass",
+            (0, -1, 0),
+            segments=10,
+        )
+
+
+def make_incident_optics():
+    group = "SL_INCIDENT_OPTICS"
+    axis(group, "SL_OMEGA")
+    optical_rail("Incident | exchange rail", -0.280, -0.098, group)
+    # Photo of the installed configuration: CBO, a top-loading Ge(220)x2
+    # module, a short open Soller and the length-limiting slit with its blue tab.
+    clear = (-0.015, 0.015, -0.004, 0.004)
+    block(
+        "CBO | indigo lower casing",
+        (-0.2325, -0.002, -0.028),
+        (0.079, 0.103, 0.037),
+        group,
+        "indigo",
+        0.0025,
+    )
+    aperture(
+        "CBO | exchange body",
+        -0.272,
+        -0.193,
+        (-0.054, 0.049, -0.010, 0.036),
+        clear,
+        group,
+        "silver",
+        0.0015,
+    )
+    block("CBO | seated lid", (-0.233, -0.002, 0.0375), (0.074, 0.096, 0.003), group, "alloy", 0.0008)
+    for x in (-0.263, -0.203):
+        for y in (-0.042, 0.038):
+            screw("CBO | lid fixing", (x, y, 0.0393), group, radius=0.0021)
+    side_print("CBO | device legend", "CBO", (-0.245, -0.0541, 0.013), 0.010, group, "seal")
+    block(
+        "CBO | blue selector tab",
+        (-0.206, -0.054, 0.007),
+        (0.008, 0.034, 0.038),
+        group,
+        "indigo",
+        0.0009,
+    )
+    for z in (-0.004, 0.019):
+        screw("CBO | tab fixing", (-0.206, -0.071, z), group, (0, -1, 0), 0.0017)
+
+    block(
+        "Ge module | lower carrier", (-0.164, 0, -0.027), (0.058, 0.089, 0.038), group, "indigo", 0.0016
+    )
+    aperture(
+        "Ge module | upright cartridge",
+        -0.192,
+        -0.164,
+        (-0.048, 0.045, -0.010, 0.036),
+        clear,
+        group,
+        "silver",
+    )
+    aperture(
+        "Soller | open short cassette",
+        -0.162,
+        -0.135,
+        (-0.044, 0.042, -0.010, 0.028),
+        (-0.014, 0.014, -0.004, 0.004),
+        group,
+        "alloy",
+    )
+    block("Ge module | lower seat", (-0.161, -0.040, -0.011), (0.061, 0.015, 0.005), group, "steel")
+    for x in (-0.1905, -0.165):
+        for y in (-0.045, 0.042):
+            block(
+                "Ge module | vertical slide shoulder",
+                (x, y, 0.010),
+                (0.003, 0.007, 0.042),
+                group,
+                "silver",
+                0.0005,
+            )
+    side_print(
+        "Ge module | cartridge legend", "Ge(220) x 2", (-0.178, -0.0481, 0.013), 0.0038, group, "seal"
+    )
+    side_print(
+        "Soller | cassette legend", "Soller  open", (-0.148, -0.0441, 0.010), 0.0034, group, "gun"
+    )
+    screw("Ge module | captive lock", (-0.178, -0.049, 0.030), group, (0, -1, 0), 0.0024)
+    drum("Ge module | top locator", (-0.174, 0.023, 0.0362), 0.0053, 0.0005, group, "gun")
+
+    aperture(
+        "Incident slit | ivory housing",
+        -0.133,
+        -0.107,
+        (-0.051, 0.048, -0.039, 0.034),
+        (-0.019, 0.019, -0.010, 0.010),
+        group,
+        "warm",
+        0.0015,
+    )
+    aperture(
+        "Incident slit | outlet lip",
+        -0.108,
+        -0.106,
+        (-0.022, 0.022, -0.013, 0.013),
+        (-0.017, 0.017, -0.007, 0.007),
+        group,
+        "brass",
+        0.0004,
+    )
+    aperture(
+        "Incident slit | slit blades",
+        -0.112,
+        -0.108,
+        (-0.019, 0.019, -0.010, 0.010),
+        (-0.012, 0.012, -0.0015, 0.0015),
+        group,
+        "gun",
+        0.00015,
+    )
+    block(
+        "Incident slit | lower apron",
+        (-0.120, -0.039, -0.028),
+        (0.029, 0.030, 0.032),
+        group,
+        "warm",
+        0.0016,
+    )
+    block(
+        "Incident slit | selector tab",
+        (-0.118, -0.051, 0.008),
+        (0.009, 0.033, 0.034),
+        group,
+        "indigo",
+        0.0007,
+    )
+    side_print("Incident slit | selector 5", "5", (-0.118, -0.0677, 0.006), 0.006, group, "silver")
+    for y in (-0.041, 0.038):
+        screw("Incident slit | lid retainer", (-0.121, y, 0.0343), group, radius=0.0018)
+    optical_connector_box(
+        "IPS", group, -0.238, -0.076, [(-0.179, -0.044, -0.028), (-0.123, -0.051, -0.026)]
+    )
+
+    # The inherited simplified shutter hood was solid along its exit path.
+    # Machine a bore in the original hood while keeping its external casting.
+    hood = bpy.data.objects["Shutter | enamel hood"]
+    cutter = block("Temporary shutter bore", (-0.296, 0, 0), (0.059, 0.027, 0.010), group, "gun", 0)
+    bpy.context.view_layer.update()
+    op = hood.modifiers.new("Beam outlet", "BOOLEAN")
+    op.operation = "DIFFERENCE"
+    op.solver = "EXACT"
+    op.object = cutter
+    bpy.context.view_layer.objects.active = hood
+    bpy.ops.object.modifier_move_to_index(modifier=op.name, index=0)
+    bpy.ops.object.modifier_apply(modifier=op.name)
+    bpy.data.objects.remove(cutter, do_unlink=True)
+
+
+def make_receiving_optics():
+    group = "SL_RECEIVING_OPTICS"
+    axis(group, "SL_TWO_THETA_CHI")
+    optical_rail("Receiver | exchange rail", 0.096, 0.291, group)
+    # Fixed slit-box nose seen from the sample. Its pale front plate and metallic
+    # aperture stand above the continuous lower indigo enclosure.
+    block(
+        "Receiving slit | fixed lower housing",
+        (0.143, 0, -0.030),
+        (0.089, 0.091, 0.034),
+        group,
+        "indigo",
+        0.0025,
+    )
+    aperture(
+        "Receiving slit | front wall",
+        0.100,
+        0.118,
+        (-0.047, 0.046, -0.015, 0.034),
+        (-0.014, 0.014, -0.009, 0.009),
+        group,
+        "warm",
+        0.0014,
+    )
+    aperture(
+        "Receiving slit | gold inlet throat",
+        0.102,
+        0.109,
+        (-0.014, 0.014, -0.009, 0.009),
+        (-0.010, 0.010, -0.006, 0.006),
+        group,
+        "brass",
+        0.0003,
+    )
+    aperture(
+        "Receiving slit | blade edges",
+        0.112,
+        0.116,
+        (-0.014, 0.014, -0.009, 0.009),
+        (-0.009, 0.009, -0.0015, 0.0015),
+        group,
+        "gun",
+        0.00015,
+    )
+    block(
+        "Receiving slit | lower white step",
+        (0.114, -0.040, -0.012),
+        (0.031, 0.020, 0.010),
+        group,
+        "warm",
+        0.001,
+    )
+    aperture(
+        "Receiving slit | upper housing",
+        0.1185,
+        0.155,
+        (-0.036, 0.036, -0.014, 0.023),
+        (-0.014, 0.014, -0.007, 0.007),
+        group,
+        "silver",
+    )
+
+    block("ROD | adapter foot", (0.180, 0, -0.038), (0.036, 0.079, 0.013), group, "alloy", 0.0015)
+    for y in (-0.030, 0.030):
+        block(
+            "ROD | adapter upright", (0.181, y, -0.017), (0.025, 0.009, 0.032), group, "silver", 0.0008
+        )
+    aperture(
+        "ROD | receiving optical cartridge",
+        0.1565,
+        0.202,
+        (-0.036, 0.036, -0.012, 0.024),
+        (-0.014, 0.014, -0.007, 0.007),
+        group,
+        "silver",
+    )
+    for x, z in ((0.164, 0.019), (0.195, -0.008)):
+        screw("ROD | captive clamp", (x, -0.0366, z), group, (0, -1, 0), 0.0019)
+    aperture(
+        "Receiver | second cartridge",
+        0.2035,
+        0.235,
+        (-0.035, 0.035, -0.012, 0.023),
+        (-0.014, 0.014, -0.007, 0.007),
+        group,
+        "alloy",
+    )
+    for x in (0.133, 0.176, 0.218):
+        block(
+            "Receiver | red index line",
+            (x, -0.0366, 0.009),
+            (0.015, 0.00035, 0.0013),
+            group,
+            "red",
+            0.00015,
+        )
+    for x in (0.154, 0.203):
+        block(
+            "Receiver | lower clamp shoe",
+            (x, -0.037, -0.033),
+            (0.018, 0.014, 0.016),
+            group,
+            "gun",
+            0.001,
+        )
+        screw("Receiver | clamp socket", (x, -0.0444, -0.033), group, (0, -1, 0), 0.0023)
+
+    # The fixed adapter and its two open side guides remain in place when the
+    # protective detector cover is removed. The original active window is at R300.
+    aperture(
+        "Detector holder | mounting portal",
+        0.275,
+        0.285,
+        (-0.051, 0.051, -0.028, 0.032),
+        (-0.041, 0.041, -0.021, 0.021),
+        group,
+        "silver",
+        0.0012,
+    )
+    for y in (-0.047, 0.047):
+        block(
+            "Detector holder | guide cheek",
+            (0.290, y, 0.002),
+            (0.014, 0.007, 0.052),
+            group,
+            "warm",
+            0.0008,
+        )
+        block(
+            "Detector holder | open guide lip",
+            (0.289, y * 0.924, 0.002),
+            (0.003, 0.002, 0.050),
+            group,
+            "gun",
+            0.0004,
+        )
+        block(
+            "Detector holder | horizontal mount foot",
+            (0.308, y, -0.031),
+            (0.071, 0.013, 0.010),
+            group,
+            "silver",
+            0.001,
+        )
+        for z in (-0.022, 0.025):
+            screw("Detector holder | portal fixing", (0.2745, y, z), group, (-1, 0, 0), 0.002)
+    optical_connector_box(
+        "Receiving I/O", group, 0.258, -0.087, [(0.130, -0.045, -0.028), (0.204, -0.044, -0.033)]
+    )
+
+
 def assigned_axis(section, name):
     if section in ("01", "02", "03"):
         return "SL_ENCLOSURE"
     if section == "05":
+        if name.startswith(
+            (
+                "CBO |",
+                "DS |",
+                "SS |",
+                "Incident | lower socket box",
+                "Incident | plugged cable",
+                "Incident | front plug ferrule",
+                "Incident | return patch plate",
+                "Incident | return socket",
+                "Incident | patch box",
+                "Incident | patch legend",
+            )
+        ):
+            return None
         if name.startswith(
             ("Source | rear harness gland", "Source | cable landing", "Source | wall flange")
         ):
             return "SL_ENCLOSURE"
         return "SL_OMEGA"
     if section == "06":
+        if name.startswith(
+            (
+                "RS1 |",
+                "RS2 |",
+                "Receiver | lower socket box",
+                "Receiver | plugged cable",
+                "Receiver | front plug ferrule",
+                "Receiver | return patch plate",
+                "Receiver | return socket",
+                "Receiver | patch legend",
+            )
+        ):
+            return None
         return "SL_TWO_THETA_CHI"
     if section == "04":
         if name.startswith(
@@ -517,6 +1068,7 @@ def adapt_original():
     NEW_PARTS = collection("07 | Thin-film mechanisms")
     axis("SL_ENCLOSURE")
     axis("SL_GONIO_BASE")
+    axis("SL_Z_BASE")
     axis("SL_OMEGA")
     axis("SL_THETA_D")
     axis("SL_TWO_THETA_CHI", "SL_THETA_D")
@@ -581,11 +1133,14 @@ def prepare_materials():
         "seal": "Optics | molded elastomer",
         "brass": "Optics | nickel brass",
         "cyan": "SmartLab cyan.001",
+        "yellow": "Safety yellow.001",
+        "red": "EMO red.001",
     }
     PAINT.update({key: bpy.data.materials[name] for key, name in names.items()})
     PAINT["alloy"] = material("Stage | bead-blasted alloy", (0.39, 0.43, 0.46), 0.60, 0.35)
     PAINT["silicon"] = material("Sample | substrate edge", (0.20, 0.24, 0.30), 0.55, 0.28)
     PAINT["film"] = material("Sample | thin-film face", (0.065, 0.29, 0.37), 0.48, 0.22)
+    PAINT["wire"] = material("Optics | violet control cable", (0.13, 0.14, 0.34), 0.08, 0.44)
 
 
 def route_source_services():
@@ -634,7 +1189,12 @@ def setup_native():
     scene["Thin-film geometry"] = (
         "Illustrative chi/phi/Z platform, crossed tip/tilt head and in-plane arm."
     )
-    scene["Mechanism basis"] = "SmartLab Instruction Manual, printed pp. 12, 83 and 101."
+    scene["Mechanism basis"] = (
+        "SmartLab Instruction Manual, printed pp. 12, 16, 83 and 101; stage front photo."
+    )
+    scene["Optics basis"] = (
+        "Supplied incident/receiver photos and SmartLab Instruction Manual, pp. 13, 15, 40–42, 50–51, 55–57, 70, 79–81."
+    )
     scene["Dimensional scope"] = (
         "Attachment envelopes, surface finishes and service routing are schematic."
     )
@@ -650,18 +1210,42 @@ def setup_native():
     target = Vector((0, 0.055, -0.080))
     view.rotation_euler = (target - view.location).to_track_quat("-Z", "Y").to_euler()
     scene.camera = view
-    head_camera = bpy.data.cameras.new("Crossed motors camera")
-    head_view = bpy.data.objects.new("RxRy head | both motor cases", head_camera)
-    studio.objects.link(head_view)
-    head_view.parent = RIG["SL_PHI"]
-    head_view.location = (0.185, 0.187, 0.168)
-    head_view.rotation_euler = (
-        (Vector((0.012, 0.014, -0.038)) - head_view.location).to_track_quat("-Z", "Y").to_euler()
-    )
-    head_camera.sensor_fit = "VERTICAL"
-    head_camera.sensor_height = 32
-    head_camera.lens = head_camera.sensor_height / (2 * math.tan(math.radians(31 / 2)))
-    head_camera.clip_start = 0.001
+    for title, parent, eye, subject, fov in (
+        ("RxRy head | both motor cases", "SL_PHI", (0.185, 0.187, 0.168), (0.012, 0.014, -0.038), 31),
+        (
+            "Z drive | front of sample holder",
+            "SL_Z_BASE",
+            (0.015, -0.480, 0.135),
+            (0, -0.012, -0.045),
+            27,
+        ),
+        (
+            "Incident optics | installed cartridge",
+            "SL_OMEGA",
+            (0.018, -0.345, 0.180),
+            (-0.180, -0.011, -0.009),
+            31,
+        ),
+        (
+            "Receiving optics | open detector port",
+            "SL_TWO_THETA_CHI",
+            (-0.070, -0.320, 0.190),
+            (0.217, -0.006, -0.010),
+            31,
+        ),
+    ):
+        camera_data = bpy.data.cameras.new(title)
+        detail_camera = bpy.data.objects.new(title, camera_data)
+        studio.objects.link(detail_camera)
+        detail_camera.parent = RIG[parent]
+        detail_camera.location = eye
+        detail_camera.rotation_euler = (
+            (Vector(subject) - Vector(eye)).to_track_quat("-Z", "Y").to_euler()
+        )
+        camera_data.sensor_fit = "VERTICAL"
+        camera_data.sensor_height = 32
+        camera_data.lens = camera_data.sensor_height / (2 * math.tan(math.radians(fov / 2)))
+        camera_data.clip_start = 0.001
     for label, where, energy, size in (
         ("Front softbox", (0.1, -1.4, 1.6), 130, 1.25),
         ("Left fill", (-1.4, -0.3, 0.62), 65, 1.1),
@@ -832,6 +1416,8 @@ def main():
         prepare_materials()
         make_stage()
         make_inplane()
+        make_incident_optics()
+        make_receiving_optics()
         route_source_services()
         setup_native()
         blend = stage / "smartlab-thin-film.blend"
