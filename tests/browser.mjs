@@ -2,6 +2,7 @@ import { canvasFrame } from "./canvas-frame.mjs";
 // Exercise the shipped HTML in Chromium, including local file access without a server.
 import { checkMapInteractions } from "./map-interactions.mjs";
 import { checkStackEditor } from "./stack-browser.mjs";
+import { checkWebMcp } from "./webmcp-browser.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -31,6 +32,7 @@ try {
   page.on("crash", () => console.error("Chromium renderer crashed"));
   await page.goto(url);
   await expect(page.getByRole("heading", { name: "測定ワークスペース" })).toBeVisible();
+  await expect(page.locator(".webmcp-badge")).toHaveCount(0);
   await expect(page.locator(".stage canvas")).toBeVisible();
   await expect(page.locator(".stage-msg")).toHaveCount(0, { timeout: 35000 });
   const stage = page.locator(".stage canvas");
@@ -371,6 +373,7 @@ try {
   assert.deepEqual(errors, []);
   await checkStackEditor(page);
   await checkMapInteractions(page);
+  await checkWebMcp(browser, url);
   assert.deepEqual(errors, []);
   if (!process.env.SMARTLAB_TEST_URL) {
     const { createServer } = await import("vite");

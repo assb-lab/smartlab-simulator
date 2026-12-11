@@ -107,6 +107,27 @@ main {
 .help:hover:enabled {
   color: var(--science-blue);
 }
+.webmcp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--brand-secondary);
+  background: color-mix(in srgb, var(--science-blue) 78%, var(--navy));
+  color: var(--edge);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.webmcp-badge::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #6ee7b7;
+}
 .state {
   font-size: 12px;
   font-weight: 600;
@@ -1074,6 +1095,9 @@ dialog ul {
   }
   .header-actions {
     gap: 9px;
+  }
+  .webmcp-badge {
+    display: none;
   }
   .header-actions .help {
     font-size: 11px;
