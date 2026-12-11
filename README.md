@@ -118,6 +118,23 @@ Qsample = Rsampleᵀ (kf − ki) 2π / λ
 
 結晶と原子散乱因子、配向、膜厚に伴う強度分布、および多層膜の Parratt 再帰は [HUBER 薄膜版](https://github.com/assb-lab/huber-thin-film-xrd-simulator/tree/cfac7868300319c167d7112c020f865e14e844db) を基に TypeScript で実装しました。新たに Si ダイヤモンド構造を加えています。強度は運動学的回折、有限厚さ、近似的な装置分解能・照射率から計算した期待値です。面内測定では受光スリットの有限な受容幅を Qz 幅で近似しています。分解能、絶対計数、モーター符号・制限、追加部品の寸法と干渉は実機未校正です。原版の SPEC マクロによる擬似面内走査は、SmartLab の面内軸を用いた走査に置き換えました。コマンド欄は wa、ct、mv、mvr、ascan（軸・開始・終了・点数）に対応します。
 
+## WebMCP 対応
+
+W3C WebMCP（`document.modelContext`、旧 `navigator.modelContext` フォールバック付き）に対応しています。WebMCP 対応ブラウザーで開くと、以下の 10 個の構造化ツールを自動登録し、ヘッダーに `WebMCP · 10` バッジを表示します（非対応ブラウザーでは何も登録せず、表示にも影響しません）。
+
+| ツール名 | 種別 | 概要 |
+| --- | --- | --- |
+| `smartlab_get_state` | 読取 | 試料・線源・マウント・光学系・全8軸・幾何（θs/θd/α/β/Q）・現在 cps・スキャン計画・履歴数を取得 |
+| `smartlab_list_reflections` | 読取 | 測定可能な反射一覧（`2θB`、`d`、`|F|²`、`Q`、面外共面ブラインド判定）を検索 |
+| `smartlab_get_scan_result` | 読取 | 測定履歴からピーク解析（`peak`、`topPeaks`、`halfCutZ`）、間引き点列、CSV を取得 |
+| `smartlab_set_sample_and_source` | 操作 | 試料・線源・マウント（整列 / 未整列 / 任意）・終了後元位置復帰・再生速度・視点を変更 |
+| `smartlab_move_axes` | 操作 | 物理 8 軸または連動軸（`2θ/θ`、`2θ/ω`、`2θχ/φ`）を絶対 / 相対指定で移動 |
+| `smartlab_move_to_reflection` | 操作 | 指定した相と `(hkl)` の反射位置へ面外共面（`ω·2θ`）または二等分配置で移動 |
+| `smartlab_configure_scan` | 操作 | 全測定モード・検出器（0D / 1D / 1Dシングル露光 / 2D広域）・RSM方式・範囲・光学系を設定 |
+| `smartlab_run_scan` | 操作 | スキャンを実行（`instant: true` 即時計算 / アニメーション再生、`AbortSignal` 中断対応） |
+| `smartlab_stop` | 操作 | 実行中の走査・軸移動を即時停止 |
+| `smartlab_run_command` | 操作 | SPEC 風コマンド（`wa` / `ct` / `mv` / `mvr` / `ascan`）を実行 |
+
 ## 参照した装置資料
 
 | 資料 | 使用箇所 |
