@@ -9,6 +9,7 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import {
   alignedMount,
   axes,
+  flat,
   geometry,
   K_ALPHA1,
   K_ALPHA2,
@@ -35,9 +36,8 @@ import {
   measuredTrace,
   phaseColor,
   plannedTrace,
-  projectQ,
   qLimit,
-  reflectionPose,
+  resolveReflectionPose,
   type Projection,
   type MapZoom,
   type ReflectionMoveMode,
@@ -104,6 +104,9 @@ export function Instrument(props: {
   const effectiveMoveMode = (): ReflectionMoveMode =>
     props.plan.optics.inPlane ? "bisect" : moveMode();
   const currentPhi = createMemo(() => props.pose.phi);
+  const currentZ = createMemo(() => props.pose.z);
+  const currentRx = createMemo(() => props.pose.rx);
+  const currentRy = createMemo(() => props.pose.ry);
   const [stageHover, setStageHover] = createSignal<
     { px: number; py: number; w: number; h: number; r: Reflection; q: Vec } | undefined
   >();
@@ -172,14 +175,34 @@ export function Instrument(props: {
     }
     return closest;
   });
+  const braggLabel = () =>
+    props.spectrum === "doublet" ? `2θB(${wavelength() === K_ALPHA2 ? "Kα₂" : "Kα₁"})` : "2θB";
+  const resolvedTarget = createMemo(() => {
+    const r = selection();
+    if (!r) return undefined;
+    try {
+      return resolveReflectionPose(r, wavelength(), effectiveMoveMode(), {
+        base: { ...flat, phi: currentPhi(), z: currentZ(), rx: currentRx(), ry: currentRy() },
+        mount: mount(),
+      });
+    } catch {
+      return undefined;
+    }
+  });
+  const target = () => resolvedTarget()?.pose;
   const selectionHint = createMemo(() => {
     const r = selection();
-    if (!r || props.plan.optics.inPlane || projection() === "xy") return undefined;
-    const [x, z] = projectQ(r.q, projection());
-    if (coplanarBlind(x, z, wavelength()))
-      return moveMode() === "coplanar"
-        ? "選択した反射は面外共面のブラインド領域内のため、等入出射角または χ・φ で移動します。"
-        : "選択した反射の投影点は面外共面のブラインド領域内です。";
+    if (!r || props.plan.optics.inPlane) return undefined;
+    const resolved = resolvedTarget();
+    if (!resolved) return "現在の試料姿勢ではこの反射に到達できません。";
+    if (effectiveMoveMode() === "coplanar" && resolved.fallbackReason) {
+      const dest = resolved.method === "chiPhi" ? "χ・φ 配置" : "等入出射角";
+      return resolved.fallbackReason === "blind"
+        ? `面外共面のブラインド領域内のため、${dest}で移動します。`
+        : `ω・2θ の可動範囲外のため、${dest}で移動します。`;
+    }
+    if (projection() !== "xy" && coplanarBlind(Math.hypot(r.q[0], r.q[1]), r.q[2], wavelength()))
+      return "選択した反射は面外共面のブラインド領域内です。";
     return undefined;
   });
   const axisPath = createMemo(() =>
@@ -219,16 +242,6 @@ export function Instrument(props: {
   );
   const axisLabel = () =>
     props.plan.mode === "single" ? axes[props.plan.axis].symbol : modes[props.plan.mode].label;
-  const target = createMemo(() => {
-    const r = selection();
-    if (r) {
-      try {
-        return reflectionPose(r, wavelength(), effectiveMoveMode(), currentPhi());
-      } catch {
-        return undefined;
-      }
-    }
-  });
   let refresh = () => {},
     home = () => {},
     zoomCamera: (factor: number) => void = () => {},
@@ -1000,7 +1013,7 @@ export function Instrument(props: {
                   const twoThetaB = braggTwoTheta(qLen, wavelength());
                   return (
                     `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å` +
-                    (twoThetaB !== undefined ? ` · 2θB = ${twoThetaB.toFixed(3)}°` : "")
+                    (twoThetaB !== undefined ? ` · ${braggLabel()} = ${twoThetaB.toFixed(3)}°` : "")
                   );
                 })()}
               </div>
@@ -1149,6 +1162,7 @@ export function Instrument(props: {
                 mount={mount()}
                 inPlaneOptics={props.plan.optics.inPlane}
                 wavelength={wavelength()}
+                braggLabel={braggLabel()}
                 coplanar={showCoplanarBlind()}
                 zoom={zoom()}
                 onZoom={setZoom}
@@ -1249,7 +1263,7 @@ export function Instrument(props: {
                 反射
                 <select
                   aria-label="逆格子の反射"
-                  aria-description={selectionHint()}
+                  aria-describedby={selectionHint() ? "recip-move-note" : undefined}
                   title={selectionHint()}
                   value={points().indexOf(selection()!)}
                   onChange={(e) => setClicked(points()[Number(e.currentTarget.value)])}
@@ -1272,13 +1286,14 @@ export function Instrument(props: {
                     onChange={(e) => setMoveMode(e.currentTarget.value as ReflectionMoveMode)}
                   >
                     <option value="coplanar">ω・2θ（面外共面）</option>
-                    <option value="bisect">等入出射角（2θχ・φ）</option>
+                    <option value="bisect">等入出射角 / χ・φ（自動）</option>
                   </select>
                 </label>
               )}
               <button
                 class="secondary"
                 disabled={!target() || props.movingDisabled}
+                aria-describedby={selectionHint() ? "recip-move-note" : undefined}
                 title={selectionHint()}
                 onClick={() => {
                   const p = target();
@@ -1287,6 +1302,11 @@ export function Instrument(props: {
               >
                 反射位置へ移動
               </button>
+              {selectionHint() && (
+                <small id="recip-move-note" class="recip-move-note" role="status">
+                  {selectionHint()}
+                </small>
+              )}
             </div>
           </>
         )}

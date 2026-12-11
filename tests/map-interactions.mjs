@@ -133,12 +133,12 @@ export async function checkMapInteractions(page) {
   await expect(mapTip).toContainText(/Si -?\d+ -?\d+ -?\d+/);
   await expect(mapTip).not.toContainText("Si (");
   await expect(mapTip).toContainText("|F(hkl)|²");
-  await expect(mapTip).toContainText(/2θB = \d+\.\d{3}°/);
+  await expect(mapTip).toContainText(/2θB\(Kα₁\) = \d+\.\d{3}°/);
   const offPlaneSpot = await coordinates(canvas, offPlane[0], offPlane[2]);
   await page.mouse.move(offPlaneSpot.x, offPlaneSpot.y);
   await expect(mapTip).toBeVisible();
   await expect(mapTip).toContainText("Qx =");
-  await expect(mapTip).toContainText(/2θB = \d+\.\d{3}°/);
+  await expect(mapTip).toContainText(/2θB\(Kα₁\) = \d+\.\d{3}°/);
   await expect(mapTip).not.toContainText("|F(hkl)|²");
   const emptySpot = await coordinates(canvas, -5.5, 5.5);
   await page.mouse.move(emptySpot.x, emptySpot.y);
@@ -166,15 +166,22 @@ export async function checkMapInteractions(page) {
     });
   });
   assert.ok(nonBlindAsymIndex >= 0, "silicon has a non-blind Qx-Qz asymmetric reflection");
+  // Verify coplanar move preserves aligned Z/Rx/Ry and shows clear fallback notes for blind/limit cases.
+  await page.locator("#axis-z").fill("1.15");
+  await page.locator("#axis-z").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
   await select.selectOption(String(nonBlindAsymIndex));
+  await expect(map.locator(".recip-move-note")).toHaveCount(0);
   await map.getByRole("button", { name: "反射位置へ移動" }).click();
   await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
   const coplanarTwoThetaChi = Number(await page.locator("#axis-twoThetaChi").inputValue());
   const coplanarChi = Number(await page.locator("#axis-chi").inputValue());
   const coplanarOmega = Number(await page.locator("#axis-omega").inputValue());
   const coplanarTwoTheta = Number(await page.locator("#axis-twoTheta").inputValue());
+  const coplanarZ = Number(await page.locator("#axis-z").inputValue());
   assert.ok(Math.abs(coplanarTwoThetaChi) < 1e-4, "coplanar move keeps 2θχ = 0");
   assert.ok(Math.abs(coplanarChi) < 1e-4, "coplanar move keeps χ = 0");
+  assert.ok(Math.abs(coplanarZ - 1.15) < 1e-4, "coplanar move preserves Z alignment");
   assert.ok(Math.abs(coplanarOmega - coplanarTwoTheta / 2) > 5, "asymmetric reflection moves ω away from θ");
   await moveModeSelect.selectOption("bisect");
   await map.getByRole("button", { name: "反射位置へ移動" }).click();
@@ -186,6 +193,23 @@ export async function checkMapInteractions(page) {
     "bisect mode moves 2θχ or χ for the same asymmetric reflection",
   );
   await moveModeSelect.selectOption("coplanar");
+  // Selecting an off-plane blind reflection (Si 0 2 2) in Qx-Qz projection still surfaces the blind fallback note.
+  const blindInPlaneIndex = await select.evaluate((el) =>
+    Array.from(el.options).findIndex((opt) => opt.textContent.startsWith("Si 0 2 2 ·")),
+  );
+  assert.ok(blindInPlaneIndex >= 0);
+  await select.selectOption(String(blindInPlaneIndex));
+  await expect(map.locator(".recip-move-note")).toContainText("ブラインド領域内のため");
+  // Selecting a non-blind reflection beyond ω/θd limits (Si 3 -5 3) surfaces the limits fallback note.
+  const limitFallbackIndex = await select.evaluate((el) =>
+    Array.from(el.options).findIndex((opt) => opt.textContent.startsWith("Si 3 -5 3 ·")),
+  );
+  assert.ok(limitFallbackIndex >= 0);
+  await select.selectOption(String(limitFallbackIndex));
+  await expect(map.locator(".recip-move-note")).toContainText("ω・2θ の可動範囲外のため");
+  await page.locator("#axis-z").fill("1");
+  await page.locator("#axis-z").press("Enter");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
   const toggled = await canvasFrame(canvas);
   await triangle.uncheck();
   assert.notDeepEqual(toggled, await canvasFrame(canvas));
