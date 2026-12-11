@@ -4,6 +4,7 @@ import type { Vec } from "./geometry.ts";
 import {
   builtinOrientation,
   caDomainSet,
+  caTwinTiltDeg,
   DEFAULT_MOSAIC_MAX_DEG,
   DEFAULT_POISSON,
   domainLabel,
@@ -23,7 +24,9 @@ import {
 } from "./stack.ts";
 import "./stack-editor.css";
 
-const materials: BuiltinPhase[] = ["LCO", "SRO", "PTO", "STO", "Si"];
+const materials: BuiltinPhase[] = ["LCO", "SRO", "PTO", "PTO_TET", "STO", "Si"];
+const materialLabel = (m: BuiltinPhase) =>
+  m === "PTO" ? "PTO（擬立方晶）" : m === "PTO_TET" ? "PTO（正方晶 P4mm）" : m;
 
 export function StackEditor(props: {
   initial: FilmStack;
@@ -33,6 +36,7 @@ export function StackEditor(props: {
   const [draft, setDraft] = createSignal<FilmStack>(structuredClone(props.initial));
   const [selected, setSelected] = createSignal(props.initial.layers[0].id);
   const [error, setError] = createSignal("");
+  const [domainNote, setDomainNote] = createSignal("");
   const [reading, setReading] = createSignal(false);
   const [domainIndex, setDomainIndex] = createSignal(0);
   const index = () => draft().layers.findIndex((entry) => entry.id === selected());
@@ -50,6 +54,7 @@ export function StackEditor(props: {
     setSelected(id);
     setDomainIndex(0);
     setError("");
+    setDomainNote("");
   }
   const strainPreview = () => {
     if (substrate() || !layer().strain) return undefined;
@@ -92,11 +97,12 @@ export function StackEditor(props: {
   function useMaterial(material: BuiltinPhase) {
     edit(selected(), {
       source: { builtin: material },
-      name: material,
+      name: material === "PTO_TET" ? "PTO" : material,
       ...builtinOrientation(material),
       domains: undefined,
     });
     setDomainIndex(0);
+    setDomainNote("");
   }
 
   /** Edit orientation domain `i`; a plain layer edits its own normal/incident. */
@@ -149,7 +155,31 @@ export function StackEditor(props: {
   }
   function useCaDomains() {
     try {
-      setDomains(caDomainSet(layer().source), 0);
+      const cur = layer();
+      const upgradePto = "builtin" in cur.source && cur.source.builtin === "PTO";
+      const targetSource: FilmLayer["source"] = upgradePto ? { builtin: "PTO_TET" } : cur.source;
+      const domains = caDomainSet(targetSource);
+      const tilt = caTwinTiltDeg(targetSource);
+      if (upgradePto) {
+        edit(selected(), {
+          source: targetSource,
+          strain: undefined,
+          domains,
+          normal: domains[0].normal,
+          incident: domains[0].incident,
+        });
+        setDomainIndex(0);
+        setDomainNote(
+          `擬立方晶 PTO を正方晶 PbTiO₃（P4mm: a = 3.899 Å, c = 4.153 Å）へ切替え、c / a1± / a2±（双晶傾角 ±${tilt}°）を設定しました。`,
+        );
+      } else {
+        setDomains(domains, 0);
+        setDomainNote(
+          tilt
+            ? `双晶傾角 ±${tilt}° で c / a1± / a2± ドメインを設定しました。`
+            : "立方晶（c = a）のため c/a 分離・双晶傾角は 0° です。c/a 分離を再現するには正方晶 CIF または PTO（正方晶 P4mm）を選んでください。",
+        );
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -322,6 +352,7 @@ export function StackEditor(props: {
       }}
     >
       <form
+        novalidate
         onSubmit={(event) => {
           event.preventDefault();
           apply();
@@ -358,11 +389,14 @@ export function StackEditor(props: {
                       <button
                         type="button"
                         class="stack-layer"
+                        data-disabled={entry().enabled === false ? "true" : undefined}
                         aria-pressed={entry().id === selected() ? "true" : "false"}
                         onClick={() => selectLayer(entry().id)}
                       >
                         <span>
-                          {entry().thicknessNm === null ? "基板" : "層 " + (position() + 1)}
+                          {entry().thicknessNm === null
+                            ? "基板"
+                            : "層 " + (position() + 1) + (entry().enabled === false ? " (OFF)" : "")}
                         </span>
                         <strong>{entry().name || "名称未入力"}</strong>
                         <small>
@@ -394,6 +428,19 @@ export function StackEditor(props: {
                 <h3>{substrate() ? "基板の条件" : "層 " + (index() + 1) + " の条件"}</h3>
                 {!substrate() && (
                   <div class="stack-order">
+                    <label class="stack-layer-enable" title="オフにすると設定を保持したまま回折・反射から一時的に除外します">
+                      <input
+                        type="checkbox"
+                        aria-label="この層を有効にする"
+                        checked={layer().enabled !== false}
+                        onChange={(event) =>
+                          edit(selected(), {
+                            enabled: event.currentTarget.checked ? undefined : false,
+                          })
+                        }
+                      />
+                      有効
+                    </label>
                     <button
                       type="button"
                       disabled={index() === 0}
@@ -429,7 +476,7 @@ export function StackEditor(props: {
                     onChange={(event) => useMaterial(event.currentTarget.value as BuiltinPhase)}
                   >
                     {materials.map((material) => (
-                      <option value={material}>{material}</option>
+                      <option value={material}>{materialLabel(material)}</option>
                     ))}
                     {"cif" in layer().source && <option value="cif">読込済み CIF</option>}
                   </select>
@@ -527,7 +574,7 @@ export function StackEditor(props: {
                           type="number"
                           min="0"
                           max="100"
-                          step="1"
+                          step="any"
                           value={Number((orientation().fraction * 100).toFixed(3))}
                           onInput={(event) => {
                             const pct = event.currentTarget.valueAsNumber;
@@ -538,9 +585,9 @@ export function StackEditor(props: {
                       </label>
                     </div>
                     <div class="stack-domain-grid stack-domain-angles">
-                      {angleField("azimuthDeg", "面内回転 (°)", 360, "1")}
-                      {angleField("tiltXDeg", "あおり X (°)", MAX_DOMAIN_TILT_DEG, "0.1")}
-                      {angleField("tiltYDeg", "あおり Y (°)", MAX_DOMAIN_TILT_DEG, "0.1")}
+                      {angleField("azimuthDeg", "面内回転 (°)", 360, "any")}
+                      {angleField("tiltXDeg", "あおり X (°)", MAX_DOMAIN_TILT_DEG, "any")}
+                      {angleField("tiltYDeg", "あおり Y (°)", MAX_DOMAIN_TILT_DEG, "any")}
                     </div>
                   </>
                 )}
@@ -562,7 +609,7 @@ export function StackEditor(props: {
                   </button>
                   <button
                     type="button"
-                    title="c (001)[100]・a1 (100)[001]・a2 (010)[100] を 60:20:20 で設定します。a ドメインには c/a から求めた双晶傾角 2·arctan(c/a) − 90° のあおりを与えます（立方晶・擬立方晶では 0°）。"
+                    title="c (001)[100]・a1± (100)[001]・a2± (010)[100] を設定します。正方晶では双晶傾角 ±(2·arctan(c/a) − 90°) のあおりを与え、擬立方晶 PTO は正方晶 P4mm へ自動切替します。"
                     onClick={useCaDomains}
                   >
                     c/a ドメイン (001)/(100)
@@ -591,6 +638,11 @@ export function StackEditor(props: {
                     "単一配向（体積分率 100%）。ドメインを追加すると、同じ層内の複数配向を体積分率に比例して非干渉に重ね合わせます。"
                   )}
                 </p>
+                {domainNote() && (
+                  <p class="stack-note" role="status">
+                    {domainNote()}
+                  </p>
+                )}
               </fieldset>
               {!substrate() && (
                 <fieldset class="stack-strain">

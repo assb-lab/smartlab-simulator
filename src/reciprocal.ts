@@ -1,5 +1,5 @@
 import { nearby, reflections, type Reflection, type Sample } from "./crystal.ts";
-import { compiledLayers, hasStrainedLayer, phaseName } from "./stack.ts";
+import { compiledLayers, hasStrainedLayer, phaseDomainCount, phaseName } from "./stack.ts";
 import {
   alignedMount,
   asinDeg,
@@ -45,11 +45,13 @@ export function qLimit(wavelength: number) {
 }
 
 const layerColors = ["#435ea5", "#b8480d", "#00798a", "#874b83", "#394b70", "#946b16", "#377a44"];
+const domainPalette = ["#00798a", "#2a7b4f", "#874b83", "#b07a14", "#c24163", "#0f6e99", "#6b5b95"];
 const presetColors: Record<string, string> = {
   Si: "#435ea5",
   STO: "#435ea5",
   SRO: "#b8480d",
   PTO: "#b8480d",
+  PTO_TET: "#b8480d",
   LCO: "#00798a",
 };
 export function phaseColor(sample: Sample, id: string) {
@@ -57,6 +59,13 @@ export function phaseColor(sample: Sample, id: string) {
   if (typeof sample === "string") return layerColors[0];
   const index = sample.layers.findIndex((layer) => layer.id === id);
   return layerColors[Math.max(index, 0) % layerColors.length];
+}
+/** Distinct color per orientation domain inside a multi-domain layer (domain 0 keeps phaseColor). */
+export function domainColor(sample: Sample, id: string, domain?: number) {
+  const base = phaseColor(sample, id);
+  if (domain === undefined || domain <= 0 || phaseDomainCount(sample, id) <= 1) return base;
+  const choices = domainPalette.filter((c) => c !== base);
+  return choices[(domain - 1) % choices.length];
 }
 /**
  * Human-readable reflection name, e.g. "PTO 1 0 3" or "PTO 1 0 3（a1 ドメイン）" for
@@ -123,8 +132,8 @@ export function accessibleReflections(sample: Sample, wavelength: number) {
   return reflections(sample).filter((r) => {
     if (Math.hypot(...r.q) > limit + 1e-9 || r.q[2] < -1e-9) return false;
     // Keep physically distinct domain directions and equivalent HKLs, while
-    // collapsing duplicates where the same domain rotation leaves Q unchanged.
-    const key = [r.phase, ...r.hkl, ...r.q.map((x) => Math.round(x * 1e8))].join(",");
+    // collapsing duplicates where the same domain's built-in variant rotation leaves Q unchanged.
+    const key = [r.phase, r.domain ?? "", ...r.hkl, ...r.q.map((x) => Math.round(x * 1e8))].join(",");
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

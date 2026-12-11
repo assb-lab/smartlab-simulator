@@ -12,11 +12,11 @@ import {
 } from "./geometry.ts";
 import {
   braggTwoTheta,
+  domainColor,
   formatStructureFactor,
   isOnOpticalPlane,
   isOnSampleSection,
   LIVE_SLICE_TOLERANCE,
-  phaseColor,
   projectQ,
   reflectionName,
   projectionAxes,
@@ -30,7 +30,7 @@ import {
 
 type Pixel = readonly [number, number];
 type MapHover =
-  | { kind: "reflection"; px: number; py: number; r: Reflection; q: Vec }
+  | { kind: "reflection"; px: number; py: number; r: Reflection; q: Vec; coincident: Reflection[] }
   | { kind: "coord"; px: number; py: number; x: number; y: number };
 
 const fmtQ = (n: number) => (Math.abs(n) < 0.0005 ? 0 : n).toFixed(3);
@@ -253,7 +253,7 @@ export function ReciprocalProjection(props: {
   const latticeEntries = createMemo(() =>
     props.lattice.map((r) => ({
       r,
-      color: phaseColor(props.sample, r.phase),
+      color: domainColor(props.sample, r.phase, r.domain),
       radius: Math.min(3.7, Math.max(1.5, 1.25 + 0.42 * Math.log10(1 + r.amplitude))),
     })),
   );
@@ -805,15 +805,16 @@ export function ReciprocalProjection(props: {
   function findReflection(
     [x, y]: Pixel,
     maxDistance = 12,
-  ): { r: Reflection; q: Vec } | undefined {
+  ): { r: Reflection; q: Vec; coincident: Reflection[] } | undefined {
     const v = viewport(),
       rot = rotation(),
       plane = props.plane,
       inPlane = Boolean(props.inPlaneOptics);
-    let best: { r: Reflection; q: Vec } | undefined,
+    let best: { r: Reflection; q: Vec; px: number; py: number } | undefined,
       min = maxDistance,
       depth = Infinity;
     const tq = props.triangle.q;
+    const candidates: { r: Reflection; px: number; py: number }[] = [];
     if (rot) {
       const checkZ = plane === "xy" || (plane === "radial" && inPlane);
       const checkX = plane === "yz";
@@ -845,28 +846,34 @@ export function ReciprocalProjection(props: {
         const py = plane === "xy" ? ly : lz;
         if (px < v.xmin || px > v.xmax || py < v.ymin || py > v.ymax) continue;
         const distance = Math.hypot(v.X(px) - x, v.Y(py) - y);
+        if (distance <= maxDistance + 1e-6) candidates.push({ r, px, py });
         if (distance > min + 1e-6) continue;
         const d = Math.hypot(lx - tq[0], ly - tq[1], lz - tq[2]);
         if (distance < min - 1e-6 || (Math.abs(distance - min) < 1e-6 && d < depth)) {
-          best = { r, q: [lx, ly, lz] };
+          best = { r, q: [lx, ly, lz], px, py };
           min = distance;
           depth = d;
         }
       }
-      return best;
-    }
-    for (const { r, xy } of projected()) {
-      if (xy[0] < v.xmin || xy[0] > v.xmax || xy[1] < v.ymin || xy[1] > v.ymax) continue;
-      const distance = Math.hypot(v.X(xy[0]) - x, v.Y(xy[1]) - y);
-      if (distance > min + 1e-6) continue;
-      const d = Math.hypot(r.q[0] - tq[0], r.q[1] - tq[1], r.q[2] - tq[2]);
-      if (distance < min - 1e-6 || (Math.abs(distance - min) < 1e-6 && d < depth)) {
-        best = { r, q: r.q };
-        min = distance;
-        depth = d;
+    } else {
+      for (const { r, xy } of projected()) {
+        if (xy[0] < v.xmin || xy[0] > v.xmax || xy[1] < v.ymin || xy[1] > v.ymax) continue;
+        const distance = Math.hypot(v.X(xy[0]) - x, v.Y(xy[1]) - y);
+        if (distance <= maxDistance + 1e-6) candidates.push({ r, px: xy[0], py: xy[1] });
+        if (distance > min + 1e-6) continue;
+        const d = Math.hypot(r.q[0] - tq[0], r.q[1] - tq[1], r.q[2] - tq[2]);
+        if (distance < min - 1e-6 || (Math.abs(distance - min) < 1e-6 && d < depth)) {
+          best = { r, q: r.q, px: xy[0], py: xy[1] };
+          min = distance;
+          depth = d;
+        }
       }
     }
-    return best;
+    if (!best) return undefined;
+    const coincident = candidates
+      .filter((c) => c.r !== best!.r && Math.hypot(c.px - best!.px, c.py - best!.py) < 0.015)
+      .map((c) => c.r);
+    return { r: best.r, q: best.q, coincident };
   }
   function pick(point: Pixel) {
     const found = findReflection(point);
@@ -880,7 +887,14 @@ export function ReciprocalProjection(props: {
     }
     const found = findReflection(pos, 8);
     if (found) {
-      setHover({ kind: "reflection", px: pos[0], py: pos[1], r: found.r, q: found.q });
+      setHover({
+        kind: "reflection",
+        px: pos[0],
+        py: pos[1],
+        r: found.r,
+        q: found.q,
+        coincident: found.coincident,
+      });
       return;
     }
     const v = viewport();
@@ -1000,7 +1014,11 @@ export function ReciprocalProjection(props: {
               style={{
                 background:
                   hover()?.kind === "reflection"
-                    ? phaseColor(props.sample, (hover() as Extract<MapHover, { kind: "reflection" }>).r.phase)
+                    ? domainColor(
+                        props.sample,
+                        (hover() as Extract<MapHover, { kind: "reflection" }>).r.phase,
+                        (hover() as Extract<MapHover, { kind: "reflection" }>).r.domain,
+                      )
                     : "transparent",
               }}
             />
@@ -1059,6 +1077,25 @@ export function ReciprocalProjection(props: {
               const len = Math.hypot(h.x, h.y);
               if (len <= 1e-4) return "";
               return `|Q| = ${len.toFixed(3)} Å⁻¹ · d = ${((2 * Math.PI) / len).toFixed(4)} Å`;
+            })()}
+          </div>
+          <div
+            style={{
+              display: (() => {
+                const h = hover();
+                return h?.kind === "reflection" && h.coincident.length > 0 ? "block" : "none";
+              })(),
+            }}
+          >
+            {(() => {
+              const h = hover();
+              if (h?.kind !== "reflection" || !h.coincident.length) return "";
+              const shown = h.coincident
+                .slice(0, 3)
+                .map((c) => reflectionName(props.sample, c, true))
+                .join(", ");
+              const more = h.coincident.length > 3 ? ` ほか${h.coincident.length - 3}件` : "";
+              return `重複: ${shown}${more}`;
             })()}
           </div>
         </div>

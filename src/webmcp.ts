@@ -139,7 +139,7 @@ export interface WebMcpBridge {
     speed: number;
     view: View;
   };
-  setSample: (sample: "film" | "silicon" | "pto") => void;
+  setSample: (sample: "film" | "silicon" | "pto" | "ptoCa") => void;
   setStrain?: (patch: Partial<LayerStrain>) => void;
   setSpectrum: (spectrum: Spectrum) => void;
   setMount: (mount: SampleMount, moveTo?: Pose) => Promise<void>;
@@ -847,11 +847,11 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
       name: "smartlab_set_sample_and_source",
       title: "試料・線源・マウント・表示設定の変更",
       description:
-        "Configure the specimen preset ('film' = LCO/SRO/STO thin film, 'pto' = PbTiO₃/SrTiO₃ (001) biaxial strain & relaxation model, 'silicon' = Si (100) wafer), lattice relaxation parameters (relaxation 0..1, poisson 0..0.49, mosaicMaxDeg 0..5), X-ray source ('ka1' = monochromated Cu Kα₁, 'doublet' = Cu Kα₁+Kα₂), specimen mount ('aligned', 'unaligned', or custom z/rx/ry/miscutY), post-scan return-to-start toggle, playback speed, or 3D camera view.",
+        "Configure the specimen preset ('film' = LCO/SRO/STO thin film, 'pto' = PbTiO₃/SrTiO₃ (001) biaxial strain & relaxation model, 'ptoCa' = tetragonal PbTiO₃/SrTiO₃ (001) c/a1/a2 polydomain coexistence, 'silicon' = Si (100) wafer), lattice relaxation parameters (relaxation 0..1, poisson 0..0.49, mosaicMaxDeg 0..5), X-ray source ('ka1' = monochromated Cu Kα₁, 'doublet' = Cu Kα₁+Kα₂), specimen mount ('aligned', 'unaligned', or custom z/rx/ry/miscutY), post-scan return-to-start toggle, playback speed, or 3D camera view.",
       inputSchema: {
         type: "object",
         properties: {
-          sample: { type: "string", enum: ["film", "pto", "silicon"] },
+          sample: { type: "string", enum: ["film", "pto", "ptoCa", "silicon"] },
           relaxation: {
             type: "number",
             minimum: 0,
@@ -943,7 +943,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         const initial = bridge.getState();
         if (initial.busy) throw Error("走査中は条件を変更できません。先に停止してください。");
         // Validate every argument before mutating any state so partial failures cannot occur.
-        const sampleChoice = readEnum(input, "sample", ["film", "pto", "silicon"] as const);
+        const sampleChoice = readEnum(input, "sample", ["film", "pto", "ptoCa", "silicon"] as const);
         const relaxation = readFiniteNumber(input, "relaxation");
         const gradient = readFiniteNumber(input, "gradient");
         const poisson = readFiniteNumber(input, "poisson");
@@ -964,7 +964,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         const willHaveStrain =
           sampleChoice === "pto"
             ? true
-            : sampleChoice === "film" || sampleChoice === "silicon"
+            : sampleChoice === "film" || sampleChoice === "silicon" || sampleChoice === "ptoCa"
               ? false
               : layerStrainMetrics(initial.sample) !== undefined;
         if (hasStrainPatch && (!willHaveStrain || !bridge.setStrain)) {
@@ -1017,8 +1017,15 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
             ? typeof initial.sample === "object" &&
               initial.sample.layers[0]?.id === "PTO" &&
               initial.sample.layers[1]?.id === "STO" &&
-              initial.sample.layers.length === 2
-            : initial.sample === sampleChoice;
+              initial.sample.layers.length === 2 &&
+              initial.sample.layers[0]?.strain !== undefined
+            : sampleChoice === "ptoCa"
+              ? typeof initial.sample === "object" &&
+                initial.sample.layers[0]?.id === "PTO" &&
+                initial.sample.layers[1]?.id === "STO" &&
+                initial.sample.layers.length === 2 &&
+                (initial.sample.layers[0]?.domains?.length ?? 0) > 1
+              : initial.sample === sampleChoice;
         if (sampleChoice && !alreadySameSample) {
           bridge.setSample(sampleChoice);
         }

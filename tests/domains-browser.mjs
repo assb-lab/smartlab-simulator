@@ -11,6 +11,22 @@ import { expect } from "@playwright/test";
  */
 export async function checkOrientationDomains(page) {
   await page.setViewportSize({ width: 1320, height: 960 });
+  // Built-in PbTiO3 / SrTiO3 c/a polydomain preset shows distinct c / a1± / a2± toggles and Qx-Qz spots.
+  await page.getByLabel("試料", { exact: true }).selectOption("ptoCa");
+  await expect(page.locator(".recip-legend")).toContainText("PTO（5 ドメイン）");
+  const phaseGroup = page.getByRole("group", { name: "逆格子の表示相" });
+  const a1PlusToggle = phaseGroup.getByRole("button", { name: "PTO a1+ ドメイン" });
+  await expect(a1PlusToggle).toHaveAttribute("aria-pressed", "true");
+  const caOptions = page.getByLabel("逆格子の反射").locator("option");
+  await expect(caOptions.filter({ hasText: "（a1+ ドメイン）" }).first()).toBeAttached();
+  await expect(caOptions.filter({ hasText: "（a1- ドメイン）" }).first()).toBeAttached();
+  await a1PlusToggle.click();
+  await expect(a1PlusToggle).toHaveAttribute("aria-pressed", "false");
+  await expect(caOptions.filter({ hasText: "（a1+ ドメイン）" })).toHaveCount(0);
+  await phaseGroup.getByRole("button", { name: "全表示" }).click();
+  await expect(a1PlusToggle).toHaveAttribute("aria-pressed", "true");
+  await expect(caOptions.filter({ hasText: "（a1+ ドメイン）" }).first()).toBeAttached();
+
   await page.getByLabel("試料", { exact: true }).selectOption("pto");
   await page.getByRole("button", { name: "薄膜スタックを編集" }).click();
   const dialog = page.getByRole("dialog", { name: "薄膜スタック編集" });
@@ -37,20 +53,20 @@ export async function checkOrientationDomains(page) {
   await expect(chips).toHaveCount(0);
   await expect(readout).toContainText("単一配向");
 
-  // c / a1 / a2 polydomain preset for perovskites.
+  // c / a1± / a2± polydomain preset upgrades pseudocubic PTO to tetragonal P4mm with ±3.614° twin tilt.
   await domains.getByRole("button", { name: "c/a ドメイン (001)/(100)" }).click();
-  await expect(chips).toHaveCount(3);
-  await expect(readout).toContainText("c 60.0% · a1 20.0% · a2 20.0%");
-  await chips.nth(2).click();
+  await expect(chips).toHaveCount(5);
+  await expect(readout).toContainText("c 60.0% · a1+ 10.0% · a1- 10.0% · a2+ 10.0% · a2- 10.0%");
+  await chips.nth(3).click();
   await expect(dialog.getByLabel("面法線 (hkl) k")).toHaveValue("1");
-  // An out-of-plane [uvw] in domain 3 is rejected with a domain-specific message.
+  // An out-of-plane [uvw] in domain 4 is rejected with a domain-specific message.
   await dialog.getByLabel("面内の入射方向 [uvw] v").fill("1");
   const apply = dialog.getByRole("button", { name: "スタックを適用" });
   await apply.click();
-  await expect(dialog.getByRole("alert")).toContainText("ドメイン 3");
+  await expect(dialog.getByRole("alert")).toContainText("ドメイン 4");
   await dialog.getByLabel("面内の入射方向 [uvw] v").fill("0");
   await dialog.getByLabel("ドメインのあおり X (°)").fill("1.5");
-  await expect(dialog.locator(".stack-layer").first()).toContainText("3 ドメイン");
+  await expect(dialog.locator(".stack-layer").first()).toContainText("5 ドメイン");
 
   for (const viewport of [
     { width: 1280, height: 720 },
@@ -77,10 +93,10 @@ export async function checkOrientationDomains(page) {
   await expect(dialog).toHaveCount(0);
 
   // Domains reach the reciprocal-space legend and reflection list.
-  await expect(page.locator(".recip-legend")).toContainText("PTO（3 ドメイン）");
+  await expect(page.locator(".recip-legend")).toContainText("PTO（5 ドメイン）");
   const options = page.getByLabel("逆格子の反射").locator("option");
-  await expect(options.filter({ hasText: "（a1 ドメイン）" }).first()).toBeAttached();
-  await expect(options.filter({ hasText: "（a2 ドメイン）" }).first()).toBeAttached();
+  await expect(options.filter({ hasText: "（a1+ ドメイン）" }).first()).toBeAttached();
+  await expect(options.filter({ hasText: "（a2+ ドメイン）" }).first()).toBeAttached();
 
   // Session JSON keeps every domain, including the tilt edited above.
   const save = page.waitForEvent("download");
@@ -91,12 +107,14 @@ export async function checkOrientationDomains(page) {
     layer.domains.map((d) => [d.label, d.normal, d.incident, d.fraction]),
     [
       ["c", [0, 0, 1], [1, 0, 0], 0.6],
-      ["a1", [1, 0, 0], [0, 0, 1], 0.2],
-      ["a2", [0, 1, 0], [1, 0, 0], 0.2],
+      ["a1+", [1, 0, 0], [0, 0, 1], 0.1],
+      ["a1-", [1, 0, 0], [0, 0, 1], 0.1],
+      ["a2+", [0, 1, 0], [1, 0, 0], 0.1],
+      ["a2-", [0, 1, 0], [1, 0, 0], 0.1],
     ],
   );
-  assert.equal(layer.domains[2].tiltXDeg, 1.5);
-  assert.ok(layer.strain, "strain settings coexist with domains");
+  assert.equal(layer.source.builtin, "PTO_TET");
+  assert.equal(layer.domains[3].tiltXDeg, 1.5);
 
   await page.getByLabel("試料", { exact: true }).selectOption("film");
   await page.locator(".session input[type=file]").setInputFiles({
@@ -104,9 +122,9 @@ export async function checkOrientationDomains(page) {
     mimeType: "application/json",
     buffer: Buffer.from(JSON.stringify(json)),
   });
-  await expect(page.locator(".recip-legend")).toContainText("PTO（3 ドメイン）");
+  await expect(page.locator(".recip-legend")).toContainText("PTO（5 ドメイン）");
   await page.getByRole("button", { name: "薄膜スタックを編集" }).click();
-  await expect(dialog.locator(".stack-domain-chip")).toHaveCount(3);
+  await expect(dialog.locator(".stack-domain-chip")).toHaveCount(5);
   await dialog.press("Escape");
   await expect(dialog).toHaveCount(0);
 

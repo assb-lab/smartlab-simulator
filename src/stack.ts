@@ -2,7 +2,7 @@ import { builtinFactor, crystals } from "./builtin-crystals.ts";
 import { cifStructureFactor, orientedBasis, parseCrystalCif, type CifCrystal } from "./cif.ts";
 import { add, cross, dot, rad, rotX, rotY, rotZ, scale, unit, type Vec } from "./geometry.ts";
 
-export type BuiltinPhase = "STO" | "SRO" | "LCO" | "PTO" | "Si";
+export type BuiltinPhase = "STO" | "SRO" | "LCO" | "PTO" | "PTO_TET" | "Si";
 export const DEFAULT_POISSON = 0.3;
 export const DEFAULT_MOSAIC_MAX_DEG = 0.35;
 /** Upper bound of orientation domains per layer (protects the reflection catalog size). */
@@ -80,6 +80,8 @@ export interface FilmLayer {
   /** In-plane incident direction [uvw]; mirrors domains[0].incident when domains are present. */
   incident: Vec;
   thicknessNm: number | null;
+  /** Set to false to temporarily exclude this film layer from diffraction, reflectivity and maps. */
+  enabled?: boolean;
   strain?: LayerStrain;
   /**
    * Optional orientation domains mixed inside this layer. When present it lists every domain
@@ -101,7 +103,7 @@ const tau = 2 * Math.PI;
 export const catalogRadius = 8.2;
 
 export function builtinOrientation(key: BuiltinPhase): { normal: Vec; incident: Vec } {
-  if (key === "PTO") return { normal: [0, 0, 1], incident: [1, 0, 0] };
+  if (key === "PTO" || key === "PTO_TET") return { normal: [0, 0, 1], incident: [1, 0, 0] };
   return {
     normal: key === "LCO" ? [1, 0, 4] : [1, 0, 0],
     incident: key === "Si" ? [0, 1, -1] : [0, 1, 0],
@@ -153,6 +155,31 @@ export function ptoStack(
     ],
   });
 }
+export function ptoCaStack(thicknessNm = 40): FilmStack {
+  return validateStack({
+    kind: "stack",
+    name: "PbTiO₃ / SrTiO₃ (001) c/a ドメイン",
+    layers: [
+      {
+        id: "PTO",
+        name: "PTO",
+        source: { builtin: "PTO_TET" },
+        normal: [0, 0, 1],
+        incident: [1, 0, 0],
+        thicknessNm,
+        domains: caDomainSet({ builtin: "PTO_TET" }),
+      },
+      {
+        id: "STO",
+        name: "STO",
+        source: { builtin: "STO" },
+        normal: [0, 0, 1],
+        incident: [1, 0, 0],
+        thicknessNm: null,
+      },
+    ],
+  });
+}
 export function withLayerStrain(
   stack: FilmStack,
   layerId: string,
@@ -182,9 +209,37 @@ function asStack(sample: Sample) {
 export function sampleName(sample: Sample) {
   return asStack(sample).name;
 }
+export function withLayerEnabled(
+  sample: Sample,
+  layerId: string,
+  enabled: boolean,
+): FilmStack {
+  const stack = asStack(sample);
+  const found = stack.layers.some((l) => l.id === layerId);
+  if (!found) throw Error("指定した層が見つかりません。");
+  return validateStack({
+    ...stack,
+    layers: stack.layers.map((layer) => {
+      if (layer.id !== layerId) return layer;
+      const { enabled: _, ...rest } = layer;
+      return enabled ? rest : { ...rest, enabled: false };
+    }),
+  });
+}
+/** Non-substrate film layers of a sample with their current temporary enabled state. */
+export function sampleFilmLayers(
+  sample: Sample,
+): { id: string; name: string; enabled: boolean }[] {
+  return asStack(sample)
+    .layers.filter((l) => l.thicknessNm !== null)
+    .map((l) => ({ id: l.id, name: l.name, enabled: l.enabled !== false }));
+}
 export function samplePhases(sample: Sample): string[] {
   // Keep the default phase selection of existing film and silicon sessions.
-  return sample === "film" ? ["STO", "SRO", "LCO"] : asStack(sample).layers.map((l) => l.id);
+  if (sample === "film") return ["STO", "SRO", "LCO"];
+  return asStack(sample)
+    .layers.filter((l) => l.enabled !== false)
+    .map((l) => l.id);
 }
 export function phaseName(sample: Sample, id: string) {
   return asStack(sample).layers.find((l) => l.id === id)?.name ?? id;
@@ -192,6 +247,20 @@ export function phaseName(sample: Sample, id: string) {
 /** Number of declared orientation domains of a layer (1 for an ordinary layer or a preset phase). */
 export function phaseDomainCount(sample: Sample, id: string) {
   return asStack(sample).layers.find((l) => l.id === id)?.domains?.length ?? 1;
+}
+/** Metadata of declared orientation domains for a multi-domain layer (empty for single-domain layers). */
+export function phaseDomainInfos(
+  sample: Sample,
+  id: string,
+): { index: number; label: string; fraction: number }[] {
+  const layer = asStack(sample).layers.find((l) => l.id === id);
+  if (!layer?.domains?.length || layer.domains.length < 2) return [];
+  const weights = normalizedWeights(layer.domains);
+  return layer.domains.map((d, index) => ({
+    index,
+    label: domainLabel(d, index),
+    fraction: weights[index],
+  }));
 }
 interface CompiledLayerGrade {
   basisBottom: Vec[];
@@ -251,7 +320,7 @@ function builtinCell(key: BuiltinPhase): CifCrystal {
     volume: crystal.volume,
     direct: [scale(cross(b, c), factor), scale(cross(c, a), factor), scale(cross(a, b), factor)],
     reciprocal: [a, b, c],
-    electronDensity: { STO: 84, SRO: 106, LCO: 138, PTO: 128, Si: 112 }[key] / crystal.volume,
+    electronDensity: { STO: 84, SRO: 106, LCO: 138, PTO: 128, PTO_TET: 128, Si: 112 }[key] / crystal.volume,
     atoms: crystal.atoms.map(([element, x, y, z]) => ({
       element,
       frac: [x, y, z],
@@ -341,29 +410,28 @@ export function caTwinTiltDeg(source: FilmLayer["source"]): number {
 }
 /**
  * Perovskite / PbTiO₃-type c/a polydomain set: c (001)[100] plus in-plane-polarized
- * a1 (100)[001] (c ∥ X) and a2 (010)[100] (c ∥ Y), tilted by the bulk twin angle.
+ * a1 (100)[001] (c ∥ X) and a2 (010)[100] (c ∥ Y). For tetragonal cells (c ≠ a),
+ * includes symmetric ±twin variants (a1+, a1− tilted about Y in Qx–Qz, and a2+, a2−
+ * tilted about X in Qy–Qz) matching coherent {101} 90° domain walls.
  */
 export function caDomainSet(
   source: FilmLayer["source"],
   fractions: [number, number, number] = [0.6, 0.2, 0.2],
 ): OrientationDomain[] {
   const tilt = caTwinTiltDeg(source);
+  if (!tilt) {
+    return [
+      { normal: [0, 0, 1], incident: [1, 0, 0], fraction: fractions[0], label: "c" },
+      { normal: [1, 0, 0], incident: [0, 0, 1], fraction: fractions[1], label: "a1" },
+      { normal: [0, 1, 0], incident: [1, 0, 0], fraction: fractions[2], label: "a2" },
+    ];
+  }
   return [
     { normal: [0, 0, 1], incident: [1, 0, 0], fraction: fractions[0], label: "c" },
-    {
-      normal: [1, 0, 0],
-      incident: [0, 0, 1],
-      fraction: fractions[1],
-      label: "a1",
-      ...(tilt ? { tiltYDeg: tilt } : {}),
-    },
-    {
-      normal: [0, 1, 0],
-      incident: [1, 0, 0],
-      fraction: fractions[2],
-      label: "a2",
-      ...(tilt ? { tiltXDeg: tilt } : {}),
-    },
+    { normal: [1, 0, 0], incident: [0, 0, 1], fraction: fractions[1] / 2, label: "a1+", tiltYDeg: tilt },
+    { normal: [1, 0, 0], incident: [0, 0, 1], fraction: fractions[1] / 2, label: "a1-", tiltYDeg: -tilt },
+    { normal: [0, 1, 0], incident: [1, 0, 0], fraction: fractions[2] / 2, label: "a2+", tiltXDeg: tilt },
+    { normal: [0, 1, 0], incident: [1, 0, 0], fraction: fractions[2] / 2, label: "a2-", tiltXDeg: -tilt },
   ];
 }
 function domainRotated(v: Vec, d: OrientationDomain): Vec {
@@ -395,7 +463,8 @@ export function compiledLayers(sample: Sample) {
 
   let candidateCount = 0,
     atomTerms = 0;
-  const layers = stack.layers.map((layer): CompiledLayer => {
+  const activeLayers = stack.layers.filter((layer) => layer.enabled !== false);
+  const layers = activeLayers.map((layer): CompiledLayer => {
     const builtin = "builtin" in layer.source ? layer.source.builtin : undefined;
     const crystal = sourceCrystal(layer.source, cells);
     const declared = layer.domains?.length ? layer.domains : undefined;
@@ -535,7 +604,7 @@ export function compiledLayers(sample: Sample) {
       variants,
       density,
       absorption: builtin
-        ? { STO: 200000, SRO: 100000, LCO: 150000, PTO: 60000, Si: 650000 }[builtin]
+        ? { STO: 200000, SRO: 100000, LCO: 150000, PTO: 60000, PTO_TET: 60000, Si: 650000 }[builtin]
         : Infinity,
       mosaicRad,
       relaxation,
@@ -717,6 +786,15 @@ export function validateStack(value: unknown): FilmStack {
           !Number.isFinite((10 * t) ** 2)
     )
       throw Error("最後の層を半無限基板とし、上の各層には正の有限な膜厚（nm）を指定してください。");
+    let enabled: false | undefined;
+    if ("enabled" in row && row.enabled !== undefined) {
+      if (typeof row.enabled !== "boolean")
+        throw Error("層の有効状態には真偽値を指定してください。");
+      if (row.enabled === false) {
+        if (t === null) throw Error("基板層は無効化できません。");
+        enabled = false;
+      }
+    }
     let strain: LayerStrain | undefined;
     if ("strain" in row && row.strain !== undefined) {
       if (t === null) throw Error("基板層には格子歪み・緩和を設定できません。");
@@ -759,6 +837,7 @@ export function validateStack(value: unknown): FilmStack {
       normal,
       incident,
       thicknessNm: t as number | null,
+      ...(enabled === false ? { enabled: false } : {}),
       ...(strain ? { strain } : {}),
       ...(domains ? { domains } : {}),
     };

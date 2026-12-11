@@ -85,6 +85,25 @@ export const crystals: Record<BuiltinPhase, Crystal> = {
     domains: 1,
     thickness: 40,
   },
+  PTO_TET: {
+    phase: "PTO_TET",
+    // Room-temperature ferroelectric tetragonal PbTiO3 (P4mm, a = 3.899 Å, c = 4.153 Å, c/a = 1.065).
+    basis: [
+      [tau / 3.899, 0, 0],
+      [0, tau / 3.899, 0],
+      [0, 0, tau / 4.153],
+    ],
+    atoms: [
+      ["Pb", 0, 0, 0],
+      ["Ti", 0.5, 0.5, 0.54],
+      ["O", 0.5, 0.5, 0.112],
+      ["O", 0.5, 0, 0.617],
+      ["O", 0, 0.5, 0.617],
+    ],
+    volume: 3.899 * 3.899 * 4.153,
+    domains: 1,
+    thickness: 40,
+  },
   LCO: {
     phase: "LCO",
     basis: hex.map((v) => [dot(v, ex), dot(v, ey), dot(v, ez)]),

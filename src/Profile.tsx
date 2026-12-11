@@ -2,9 +2,9 @@ import { sampleName, strainLabel } from "./stack.ts";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from "solid-js";
 import { axes, rad } from "./geometry.ts";
 import {
+  domainColor,
   formatStructureFactor,
   identifyPeak,
-  phaseColor,
   reflectionName,
   type IdentifiedPeak,
 } from "./reciprocal.ts";
@@ -66,6 +66,16 @@ function formatRate(rate: number) {
   if (!Number.isFinite(rate)) return "—";
   if (rate >= 1e4) return rate.toExponential(2);
   return rate >= 100 ? rate.toFixed(0) : rate.toFixed(1);
+}
+
+/** Shorten long overlay labels by eliding the middle while keeping both start and end recognizable. */
+function ellipsizeMiddle(text: string, maxLen = 16): string {
+  const chars = Array.from(text);
+  if (chars.length <= maxLen) return text;
+  const keep = maxLen - 1;
+  const head = Math.ceil(keep * 0.55);
+  const tail = keep - head;
+  return chars.slice(0, head).join("") + "…" + chars.slice(chars.length - tail).join("");
 }
 
 /** Return [start, end) indices covering [lo, hi] in a monotonic array. */
@@ -202,13 +212,34 @@ export function Profile(props: {
 }) {
   let canvas!: HTMLCanvasElement;
   const [size, setSize] = createSignal<[number, number]>([0, 0]);
-  const [overlay, setOverlay] = createSignal(false);
+  const [overlay, setOverlay] = createSignal(true);
+  const [overlayOverrides, setOverlayOverrides] = createSignal<ReadonlyMap<Scan, boolean>>(
+    new Map(),
+  );
+  createEffect(
+    () => props.scanIndex,
+    () => {
+      setOverlayOverrides(new Map<Scan, boolean>());
+    },
+  );
   const availableOverlays = createMemo(() =>
     props.scans && props.scanIndex !== undefined
       ? compatibleOverlayScans(props.scans, props.scanIndex)
       : [],
   );
-  const activeOverlays = createMemo(() => (overlay() ? availableOverlays() : []));
+  const isOverlayEnabled = (entry: ReturnType<typeof compatibleOverlayScans>[number]) =>
+    overlayOverrides().get(entry.scan) ?? entry.defaultVisible;
+  const toggleOverlayEntry = (entry: ReturnType<typeof compatibleOverlayScans>[number]) => {
+    const currentlyOn = isOverlayEnabled(entry);
+    setOverlayOverrides((prev) => {
+      const next = new Map(prev);
+      next.set(entry.scan, !currentlyOn);
+      return next;
+    });
+  };
+  const activeOverlays = createMemo(() =>
+    overlay() ? availableOverlays().filter((entry) => isOverlayEnabled(entry)) : [],
+  );
   const [zoom, setZoom] = createSignal<{ key: string; bounds: ProfileBounds }>();
   const zoomKey = () => {
     const p = props.scan.plan;
@@ -577,7 +608,15 @@ export function Profile(props: {
   function draw() {
     if (!canvas) return;
     const base = basePlot();
-    if (!base) return;
+    if (!base) {
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+      canvas.dataset.overlayCount = "0";
+      return;
+    }
     canvas.dataset.viewXmin = String(base.xmin);
     canvas.dataset.viewXmax = String(base.xmax);
     canvas.dataset.overlayCount = String(base.map ? 0 : activeOverlays().length);
@@ -609,7 +648,7 @@ export function Profile(props: {
           ctx.setLineDash([]);
         }
         ctx.strokeStyle = hovered.peak
-          ? phaseColor(sc.sample, hovered.peak.reflection.phase)
+          ? domainColor(sc.sample, hovered.peak.reflection.phase, hovered.peak.reflection.domain)
           : "#1c3177";
         ctx.fillStyle = "#fff";
         ctx.lineWidth = 1.8;
@@ -835,14 +874,17 @@ export function Profile(props: {
             </label>
           )}
           {!isRsmMode(props.scan.plan.mode) && availableOverlays().length > 0 && (
-            <label class="overlay-toggle">
+            <label
+              class="overlay-toggle"
+              title="同じ測定軸の履歴プロファイルを重ね書き表示します（既定で直前2件をグレー表示）"
+            >
               <input
                 type="checkbox"
                 aria-label="これまでのプロファイルを重ね書き"
                 checked={overlay()}
                 onChange={(e) => setOverlay(e.currentTarget.checked)}
               />
-              重ね書き ({availableOverlays().length})
+              重ね書き ({overlay() ? `${activeOverlays().length}/${availableOverlays().length}` : availableOverlays().length})
             </label>
           )}
           {bounds() && <button onClick={() => setZoom(undefined)}>全範囲に戻す</button>}
@@ -912,18 +954,24 @@ export function Profile(props: {
             {props.scan.spectrum === "ka1" ? "Cu Kα₁" : "Cu Kα₁ + Kα₂"}
           </span>
         </span>
-        {!isRsmMode(props.scan.plan.mode) && activeOverlays().length > 0 && (
-          <span class="overlay-legend" aria-label="重ね書き履歴">
-            {activeOverlays().map((entry) => {
-              const tag = strainLabel(entry.scan.sample) || sampleName(entry.scan.sample);
+        {!isRsmMode(props.scan.plan.mode) && overlay() && availableOverlays().length > 0 && (
+          <span class="overlay-legend" role="group" aria-label="重ね書き履歴の表示切替">
+            {availableOverlays().map((entry) => {
+              const fullName = sampleName(entry.scan.sample);
+              const strain = strainLabel(entry.scan.sample);
+              const rawTag = strain ? `${fullName} ${strain}` : fullName;
+              const shortTag = ellipsizeMiddle(rawTag, 16);
+              const enabled = () => isOverlayEnabled(entry);
               return (
                 <button
                   type="button"
                   class="overlay-chip"
-                  title={`履歴 #${entry.index + 1}（${sampleName(entry.scan.sample)}${strainLabel(entry.scan.sample) ? " · " + strainLabel(entry.scan.sample) : ""}）へ切替`}
-                  onClick={() => props.selectScan?.(entry.index)}
+                  aria-pressed={enabled() ? "true" : "false"}
+                  title={`履歴 #${entry.index + 1}（${fullName}${strain ? " · " + strain : ""}）の表示/非表示を切替`}
+                  onClick={() => toggleOverlayEntry(entry)}
                 >
-                  <i class="swatch" style={{ background: entry.color }} />#{entry.index + 1} {tag}
+                  <i class="swatch" style={{ background: entry.color }} />#{entry.index + 1}{" "}
+                  {shortTag}
                 </button>
               );
             })}
@@ -998,7 +1046,9 @@ export function Profile(props: {
                 style={{
                   background: (() => {
                     const p = hover()?.peak;
-                    return p ? phaseColor(props.scan.sample, p.reflection.phase) : "transparent";
+                    return p
+                      ? domainColor(props.scan.sample, p.reflection.phase, p.reflection.domain)
+                      : "transparent";
                   })(),
                 }}
               />

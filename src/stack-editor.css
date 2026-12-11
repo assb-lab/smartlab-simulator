@@ -90,6 +90,27 @@
   color: white;
   background: #2d4590;
 }
+.stack-layer[data-disabled="true"] {
+  opacity: 0.52;
+  border-style: dashed;
+}
+.stack-layer-enable {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 4px;
+  margin-right: 4px;
+  font-size: 11px !important;
+  color: var(--text) !important;
+  cursor: pointer;
+}
+.stack-layer-enable input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--science-blue);
+}
 .stack-layer small,
 .stack-layer span {
   font-size: 10px;

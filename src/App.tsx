@@ -18,14 +18,18 @@ import {
   defaultStack,
   layerStrainMetrics,
   phaseName,
+  ptoCaStack,
   ptoStack,
+  sampleFilmLayers,
   sampleName,
   samplePhases,
   strainLabel,
+  withLayerEnabled,
   withLayerStrain,
   type FilmStack,
   type LayerStrain,
 } from "./stack.ts";
+import { phaseColor } from "./reciprocal.ts";
 import { sampleArchive, sampleReader } from "./sample-session.ts";
 import { StackEditor } from "./StackEditor";
 import cifNotice from "./cif-data/NOTICE.txt?raw";
@@ -92,6 +96,7 @@ const workspaceViews = {
 const samples = {
   film: "LiCoO₂ / SrRuO₃ / SrTiO₃ (100)",
   pto: "PbTiO₃ / SrTiO₃ (001) 歪み・緩和",
+  ptoCa: "PbTiO₃ / SrTiO₃ (001) c/a ドメイン共存",
   silicon: "Si (100) 単結晶",
 };
 const spectra: Record<Spectrum, string> = { ka1: "Cu Kα₁", doublet: "Cu Kα₁ + Kα₂" };
@@ -127,12 +132,21 @@ export function App() {
   const train = createMemo(() => mountedTrain(plan().optics));
   const [sample, setSample] = createSignal<Sample>("film");
   const [mount, setMount] = createSignal<SampleMount>(alignedMount);
+  const [filmSample, setFilmSample] = createSignal<Sample>("film");
   const [ptoSample, setPtoSample] = createSignal<FilmStack>(ptoStack(0));
+  const [ptoCaSample, setPtoCaSample] = createSignal<FilmStack>(ptoCaStack());
   const [customSample, setCustomSample] = createSignal<FilmStack>();
   const activeStrain = createMemo(() => layerStrainMetrics(sample()));
+  const activeFilmLayers = createMemo(() => sampleFilmLayers(sample()));
   const recordedSample = createMemo(() => {
     const s = sample();
-    return typeof s === "object" && s !== customSample() && s !== ptoSample() ? s : undefined;
+    return typeof s === "object" &&
+      s !== filmSample() &&
+      s !== customSample() &&
+      s !== ptoSample() &&
+      s !== ptoCaSample()
+      ? s
+      : undefined;
   });
   const [editing, setEditing] = createSignal<FilmStack>();
   const [spectrum, setSpectrum] = createSignal<Spectrum>("ka1");
@@ -323,8 +337,22 @@ export function App() {
       throw Error("現在の試料には格子歪み・緩和設定を持つ層がありません。");
     const next = withLayerStrain(cur, metrics.layerId, patch);
     if (cur === ptoSample()) setPtoSample(next);
+    else if (cur === ptoCaSample()) setPtoCaSample(next);
     else if (cur === customSample()) setCustomSample(next);
     setSample(next);
+  }
+  function toggleLayerLive(layerId: string) {
+    if (busy()) return;
+    const cur = sample();
+    const target = sampleFilmLayers(cur).find((l) => l.id === layerId);
+    if (!target) return;
+    const next = withLayerEnabled(cur, layerId, !target.enabled);
+    if (cur === filmSample()) setFilmSample(next);
+    else if (cur === ptoSample()) setPtoSample(next);
+    else if (cur === ptoCaSample()) setPtoCaSample(next);
+    else if (cur === customSample()) setCustomSample(next);
+    else setCustomSample(next);
+    activateSample(next);
   }
   function preparePlan(next: Plan) {
     setPlan(next);
@@ -820,7 +848,11 @@ export function App() {
     },
     setSample: (s) => {
       if (s === "pto") chooseSample(ptoSample(), { isPto: true });
-      else chooseSample(s);
+      else if (s === "ptoCa") chooseSample(ptoCaSample(), { isPto: true });
+      else {
+        if (s === "film") setFilmSample("film");
+        chooseSample(s);
+      }
     },
     setStrain: (patch) => updateStrainLive(patch),
     setSpectrum: (sp) => setSpectrum(sp),
@@ -1164,17 +1196,29 @@ export function App() {
                     value={
                       recordedSample()
                         ? "recorded"
-                        : sample() === ptoSample()
-                          ? "pto"
-                          : typeof sample() === "object"
-                            ? "custom"
-                            : String(sample())
+                        : sample() === filmSample()
+                          ? "film"
+                          : sample() === ptoSample()
+                            ? "pto"
+                            : sample() === ptoCaSample()
+                              ? "ptoCa"
+                              : typeof sample() === "object"
+                                ? "custom"
+                                : String(sample())
                     }
                     onChange={(e) => {
                       const value = e.currentTarget.value;
                       if (value === "recorded") return;
+                      if (value === "film") {
+                        attempt(() => chooseSample(filmSample(), { isPto: true }));
+                        return;
+                      }
                       if (value === "pto") {
                         attempt(() => chooseSample(ptoSample(), { isPto: true }));
+                        return;
+                      }
+                      if (value === "ptoCa") {
+                        attempt(() => chooseSample(ptoCaSample(), { isPto: true }));
                         return;
                       }
                       const s =
@@ -1283,6 +1327,23 @@ export function App() {
                         </>
                       )}
                     </output>
+                  </div>
+                )}
+                {activeFilmLayers().length > 0 && (
+                  <div class="layer-toggles" role="group" aria-label="薄膜層の有効切替">
+                    <span class="layer-toggles-label">層</span>
+                    {activeFilmLayers().map((layer) => (
+                      <button
+                        type="button"
+                        class="layer-toggle-chip"
+                        aria-pressed={layer.enabled ? "true" : "false"}
+                        title={`${layer.name} 層を一時的に${layer.enabled ? "オフ" : "オン"}にする`}
+                        onClick={() => attempt(() => toggleLayerLive(layer.id))}
+                      >
+                        <i style={{ background: phaseColor(sample(), layer.id) }} />
+                        {layer.name}
+                      </button>
+                    ))}
                   </div>
                 )}
                 <button class="secondary stack-open" onClick={editSample}>
@@ -1845,14 +1906,52 @@ export function App() {
                     ))}
                   </select>
                 </label>
-                <button
-                  disabled={!current().data.length}
-                  onClick={() =>
-                    saveFile("smartlab-scan.csv", csv(current()), "text/csv;charset=utf-8")
-                  }
-                >
-                  CSV 出力 ↓
-                </button>
+                <div class="history-actions">
+                  <button
+                    type="button"
+                    aria-label="選択中の履歴を削除"
+                    title="現在選択中の履歴を削除"
+                    disabled={busy() || (scans().length <= 1 && !current().data.length)}
+                    onClick={() => {
+                      const list = scans();
+                      const idx = scanIndex();
+                      if (list.length > 1) {
+                        const next = list.filter((_, j) => j !== idx);
+                        const nextIdx = Math.min(idx, next.length - 1);
+                        setScans(next);
+                        setScanIndex(nextIdx);
+                        setSelected(-1);
+                      } else {
+                        setScans([{ ...current(), data: [], complete: true }]);
+                        setScanIndex(0);
+                        setSelected(-1);
+                      }
+                    }}
+                  >
+                    削除
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="履歴をすべて消去"
+                    title="履歴をすべて消去"
+                    disabled={busy() || (scans().length <= 1 && !current().data.length)}
+                    onClick={() => {
+                      setScans([{ ...current(), data: [], complete: true }]);
+                      setScanIndex(0);
+                      setSelected(-1);
+                    }}
+                  >
+                    全消去
+                  </button>
+                  <button
+                    disabled={!current().data.length}
+                    onClick={() =>
+                      saveFile("smartlab-scan.csv", csv(current()), "text/csv;charset=utf-8")
+                    }
+                  >
+                    CSV 出力 ↓
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1912,8 +2011,9 @@ export function App() {
           <p>
             1つの層に最大 8 個の配向ドメイン（面法線 (hkl)・入射方向 [uvw]・体積分率・任意の面内回転とあおり）を設定できます。
             ドメイン間は運動学的な非干渉和で、各ドメインの強度は正規化した体積分率に比例します。90° 面内回転ドメインや
-            ペロブスカイト向けの c/a ドメイン（a ドメインに双晶傾角 2·arctan(c/a) − 90° のあおり）をワンクリックで追加でき、
-            歪み・緩和層では各ドメインが自身の面内格子間隔から基板に整合します。反射のツールチップと一覧にはドメイン名を表示します。
+            ペロブスカイト向けの c/a ドメイン（正方晶では双晶傾角 ±(2·arctan(c/a) − 90°) の a1±・a2± を自動設定）をワンクリックで追加できます。
+            プリセット「PbTiO₃ / SrTiO₃ (001) c/a ドメイン共存」では正方晶 PbTiO₃（P4mm: a = 3.899 Å, c = 4.153 Å）の c / a1± / a2±
+            共存（双晶傾角 ±3.61°）を収録し、Qx–Qz マップで c (002) と a1± (200) の分離を確認できます。逆格子マップではドメインごとに色分けし、表示相トグルで個別に表示・非表示を切り替えられます。
           </p>
           <h3>WebMCP（AI エージェント連携）</h3>
           <p>

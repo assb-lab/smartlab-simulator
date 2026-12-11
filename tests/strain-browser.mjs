@@ -59,14 +59,32 @@ export async function checkStrainRelaxation(page) {
   await page.getByRole("button", { name: /スキャン実行/ }).click();
   await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
 
-  // Overlay checkbox should appear for the two 2θ/ω scans (initial + this PTO scan).
+  // Overlay checkbox is ON by default, showing up to 2 recent compatible scans in gray; chips toggle individual visibility.
   const overlayToggle = page.getByLabel("これまでのプロファイルを重ね書き", { exact: true });
   await expect(overlayToggle).toBeVisible();
-  await overlayToggle.check();
+  await expect(overlayToggle).toBeChecked();
   await expect(page.locator(".profile canvas")).toHaveAttribute("data-overlay-count", /[1-9]/);
-  await expect(page.locator(".overlay-legend .overlay-chip").first()).toBeVisible();
+  const firstChip = page.locator(".overlay-legend .overlay-chip").first();
+  await expect(firstChip).toBeVisible();
+  await expect(firstChip).toHaveAttribute("aria-pressed", "true");
+  const countBefore = Number(await page.locator(".profile canvas").getAttribute("data-overlay-count"));
+  await firstChip.click();
+  await expect(firstChip).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator(".profile canvas")).toHaveAttribute(
+    "data-overlay-count",
+    String(countBefore - 1),
+  );
+  await firstChip.click();
+  await expect(firstChip).toHaveAttribute("aria-pressed", "true");
   await overlayToggle.uncheck();
   await expect(page.locator(".profile canvas")).toHaveAttribute("data-overlay-count", "0");
+  await overlayToggle.check();
+
+  // Delete the scan just recorded via the history delete button and verify history shrinks by 1.
+  const historySelect = page.locator(".history select");
+  const historyBefore = await historySelect.locator("option").count();
+  await page.getByRole("button", { name: "選択中の履歴を削除" }).click();
+  await expect(historySelect.locator("option")).toHaveCount(historyBefore - 1);
 
   // Switch to RSM mode and verify it frames the (103) asymmetric reflection (~73–78°) and RSM smoothing works.
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("rsm");

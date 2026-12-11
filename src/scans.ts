@@ -440,6 +440,48 @@ function asymmetricRsmCenter(sample: Sample) {
   const halfOm = Math.max(0.8, Math.min(5, Number(((maxOm - minOm) / 2 + 0.8).toFixed(2))));
   return { center2t, centerOm, half2t, halfOm };
 }
+function multiDomainRsmCenter(
+  sample: Sample,
+  subPeakTwoTheta: number,
+): { center2t: number; centerOm: number; half2t: number; halfOm: number } | undefined {
+  if (typeof sample !== "object") return undefined;
+  const layers = compiledLayers(sample);
+  const sub = layers[layers.length - 1];
+  const hasMulti = layers.slice(0, -1).some((l) => l.domains.length > 1);
+  if (!sub || !hasMulti) return undefined;
+  const subQz = ((4 * Math.PI) / K_ALPHA1) * Math.sin(((subPeakTwoTheta / 2) * Math.PI) / 180);
+  let min2t = subPeakTwoTheta,
+    max2t = subPeakTwoTheta,
+    minOm = subPeakTwoTheta / 2,
+    maxOm = subPeakTwoTheta / 2;
+  let foundFilm = 0;
+  for (const r of reflections(sample)) {
+    if (r.phase === sub.phase) continue;
+    const [qx, qy, qz] = r.q;
+    if (Math.abs(qy) > 0.06 || qz <= 0) continue;
+    if (Math.abs(qx) > 0.65 || Math.abs(qz - subQz) > 0.65) continue;
+    const qMag = Math.hypot(qx, qz);
+    const sine = (qMag * K_ALPHA1) / (4 * Math.PI);
+    if (sine <= 0 || sine >= 1) continue;
+    const twoTheta = (2 * Math.asin(sine)) / rad;
+    const omega = twoTheta / 2 + Math.atan2(qx, qz) / rad;
+    if (omega < 0.5 || twoTheta - omega < 0.5) continue;
+    min2t = Math.min(min2t, twoTheta);
+    max2t = Math.max(max2t, twoTheta);
+    minOm = Math.min(minOm, omega);
+    maxOm = Math.max(maxOm, omega);
+    foundFilm++;
+  }
+  if (!foundFilm) return undefined;
+  const spread2t = max2t - min2t;
+  const spreadOm = maxOm - minOm;
+  if (spread2t < 0.35 && spreadOm < 0.35) return undefined;
+  const center2t = Number(((min2t + max2t) / 2).toFixed(3));
+  const centerOm = Number(((minOm + maxOm) / 2).toFixed(3));
+  const half2t = Math.max(0.8, Math.min(6, Number((spread2t / 2 + 0.9).toFixed(2))));
+  const halfOm = Math.max(0.6, Math.min(8, Number((spreadOm / 2 + 1.0).toFixed(2))));
+  return { center2t, centerOm, half2t, halfOm };
+}
 export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics?: Optics): Plan {
   const silicon = sample === "silicon",
     phase = silicon ? "Si" : "STO";
@@ -514,16 +556,18 @@ export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics
       points = 101;
       break;
     case "rsm": {
-      const asym = hasStrainedLayer(sample) ? asymmetricRsmCenter(sample) : undefined;
-      if (asym) {
-        base.omega = asym.centerOm;
-        base.twoTheta = asym.center2t;
-        start = Number((asym.center2t - asym.half2t).toFixed(3));
-        end = Number((asym.center2t + asym.half2t).toFixed(3));
+      const targetRsm = hasStrainedLayer(sample)
+        ? asymmetricRsmCenter(sample)
+        : multiDomainRsmCenter(sample, peak);
+      if (targetRsm) {
+        base.omega = targetRsm.centerOm;
+        base.twoTheta = targetRsm.center2t;
+        start = Number((targetRsm.center2t - targetRsm.half2t).toFixed(3));
+        end = Number((targetRsm.center2t + targetRsm.half2t).toFixed(3));
         points = Math.max(61, Math.min(121, Math.round((end - start) / 0.05) + 1));
-        rsmOmegaSpan = asym.halfOm;
-        rsmTwoThetaSpan = asym.half2t;
-        rsmRows = 35;
+        rsmOmegaSpan = targetRsm.halfOm;
+        rsmTwoThetaSpan = targetRsm.half2t;
+        rsmRows = Math.max(35, Math.min(55, Math.round((targetRsm.halfOm * 2) / 0.2) + 1));
       } else {
         base.omega = peak / 2;
         base.twoTheta = peak;
@@ -1530,25 +1574,29 @@ export function peakWidth(data: ScanPoint[]) {
 }
 
 export const OVERLAY_COLORS = [
+  "#6b7280",
+  "#9ca3af",
   "#b8480d",
   "#00798a",
   "#874b83",
   "#377a44",
   "#946b16",
-  "#6b7280",
 ] as const;
 
 export interface OverlayEntry {
   index: number;
   scan: Scan;
   color: string;
+  /** True for the up to 2 most recent compatible scans immediately preceding the active scan. */
+  defaultVisible: boolean;
 }
 
-/** Return previous non-RSM history scans sharing the active scan's mode and axis for 1D overlay. */
+/** Return compatible non-RSM history scans sharing the active scan's mode and axis for 1D overlay. */
 export function compatibleOverlayScans(scans: readonly Scan[], activeIndex: number): OverlayEntry[] {
   const active = scans[activeIndex];
   if (!active || isRsmMode(active.plan.mode)) return [];
-  const matches: OverlayEntry[] = [];
+  const preceding: { index: number; scan: Scan }[] = [];
+  const following: { index: number; scan: Scan }[] = [];
   for (let i = scans.length - 1; i >= 0; i--) {
     if (i === activeIndex) continue;
     const sc = scans[i];
@@ -1559,11 +1607,22 @@ export function compatibleOverlayScans(scans: readonly Scan[], activeIndex: numb
       sc.plan.axis !== active.plan.axis
     )
       continue;
-    matches.push({
-      index: i,
-      scan: sc,
-      color: OVERLAY_COLORS[matches.length % OVERLAY_COLORS.length],
-    });
+    if (i < activeIndex) preceding.push({ index: i, scan: sc });
+    else following.push({ index: i, scan: sc });
   }
-  return matches;
+  const ordered = [...preceding, ...following];
+  let defaultCount = 0;
+  let accentCount = 0;
+  return ordered.map((item) => {
+    const isDefault = item.index < activeIndex && defaultCount < 2;
+    const color = isDefault
+      ? OVERLAY_COLORS[defaultCount++]
+      : OVERLAY_COLORS[2 + (accentCount++ % (OVERLAY_COLORS.length - 2))];
+    return {
+      index: item.index,
+      scan: item.scan,
+      color,
+      defaultVisible: isDefault,
+    };
+  });
 }

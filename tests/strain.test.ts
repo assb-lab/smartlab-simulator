@@ -238,22 +238,31 @@ test("1D profile overlay matches same-mode/same-axis non-RSM scans and excludes 
     complete: true,
   });
   const sym0 = makeScan(preset("symmetric", s0, flat), s0);
+  const sym0b = makeScan(preset("symmetric", s0, flat), s0);
+  const sym0c = makeScan(preset("symmetric", s0, flat), s0);
   const rock = makeScan(preset("rocking", s0, flat), s0);
   const rsm = makeScan(preset("rsm", s0, flat), s0);
   const sym1 = makeScan(preset("symmetric", s1, flat), s1);
-  const history = [sym0, rock, rsm, sym1];
+  const history = [sym0, sym0b, sym0c, rock, rsm, sym1];
 
-  // Active scan is sym1 (index 3) -> only sym0 (index 0) is compatible.
-  const overlays = compatibleOverlayScans(history, 3);
-  assert.equal(overlays.length, 1);
-  assert.equal(overlays[0].index, 0);
-  assert.equal(overlays[0].scan, sym0);
+  // Active scan is sym1 (index 5) -> 3 compatible symmetric scans; only the 2 most recent precede it as gray defaults.
+  const overlays = compatibleOverlayScans(history, 5);
+  assert.equal(overlays.length, 3);
+  assert.deepEqual(
+    overlays.map((o) => [o.index, o.defaultVisible, o.color]),
+    [
+      [2, true, "#6b7280"],
+      [1, true, "#9ca3af"],
+      [0, false, "#b8480d"],
+    ],
+  );
+  assert.equal(overlays[0].scan, sym0c);
 
-  // Active scan is rsm (index 2) -> 2D maps never overlay.
-  assert.deepEqual(compatibleOverlayScans(history, 2), []);
+  // Active scan is rsm (index 4) -> 2D maps never overlay.
+  assert.deepEqual(compatibleOverlayScans(history, 4), []);
 
-  // Active scan is rocking (index 1) -> no other rocking scans exist.
-  assert.deepEqual(compatibleOverlayScans(history, 1), []);
+  // Active scan is rocking (index 3) -> no other rocking scans exist.
+  assert.deepEqual(compatibleOverlayScans(history, 3), []);
 });
 
 test("Poisson counting noise follows photon-counting statistics (mean & variance scale with exposure)", () => {

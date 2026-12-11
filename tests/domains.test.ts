@@ -12,7 +12,9 @@ import { alignedMount, flat, geometry, K_ALPHA1, rotX, rotZ, type Vec } from "..
 import { intensity, reflectivity } from "../src/intensity.ts";
 import {
   accessibleReflections,
+  domainColor,
   identifyPeak,
+  isOnSampleSection,
   reflectionName,
   resolveReflectionPose,
 } from "../src/reciprocal.ts";
@@ -26,9 +28,14 @@ import {
   layerStrainMetrics,
   MAX_LAYER_DOMAINS,
   phaseDomainCount,
+  phaseDomainInfos,
+  ptoCaStack,
   ptoStack,
   quarterTurnDomain,
+  sampleFilmLayers,
+  samplePhases,
   validateStack,
+  withLayerEnabled,
   type FilmLayer,
   type FilmStack,
   type OrientationDomain,
@@ -257,7 +264,7 @@ test("strained layers strain every domain coherently from its own in-plane spaci
   // Depth-graded relaxation builds a streak for every domain.
   const graded = strained(1, 1);
   const streaks = reflections(graded).filter((r) => r.phase === "F" && r.grade);
-  assert.ok(new Set(streaks.map((r) => r.domain)).size === 3, "all domains carry graded streaks");
+  assert.ok(new Set(streaks.map((r) => r.domain)).size === 5, "all domains carry graded streaks");
   const a1Grade = find(graded, [0, 0, 1], 1).grade!;
   close(a1Grade.qBottom[0], tau / 3.905, 1e-9);
   close(a1Grade.qTop[0], tau / 4.153, 1e-9);
@@ -280,15 +287,24 @@ test("c/a and quarter-turn helpers build physically consistent domain sets", () 
     set.map((d) => [d.label, d.normal, d.incident, d.fraction]),
     [
       ["c", [0, 0, 1], [1, 0, 0], 0.6],
-      ["a1", [1, 0, 0], [0, 0, 1], 0.2],
-      ["a2", [0, 1, 0], [1, 0, 0], 0.2],
+      ["a1+", [1, 0, 0], [0, 0, 1], 0.1],
+      ["a1-", [1, 0, 0], [0, 0, 1], 0.1],
+      ["a2+", [0, 1, 0], [1, 0, 0], 0.1],
+      ["a2-", [0, 1, 0], [1, 0, 0], 0.1],
     ],
   );
   close(set[1].tiltYDeg!, 3.614, 1e-3);
-  close(set[2].tiltXDeg!, 3.614, 1e-3);
+  close(set[2].tiltYDeg!, -3.614, 1e-3);
+  close(set[3].tiltXDeg!, 3.614, 1e-3);
+  close(set[4].tiltXDeg!, -3.614, 1e-3);
   const caStack = stackOf(film({ source: { cif: tetragonal }, domains: set }));
   closeVec(find(caStack, [1, 0, 0], 1).q, [
     Math.sin(3.614 * (Math.PI / 180)) * ((2 * Math.PI) / 3.899),
+    0,
+    Math.cos(3.614 * (Math.PI / 180)) * ((2 * Math.PI) / 3.899),
+  ], 1e-4);
+  closeVec(find(caStack, [1, 0, 0], 2).q, [
+    -Math.sin(3.614 * (Math.PI / 180)) * ((2 * Math.PI) / 3.899),
     0,
     Math.cos(3.614 * (Math.PI / 180)) * ((2 * Math.PI) / 3.899),
   ], 1e-4);
@@ -467,4 +483,68 @@ test("WebMCP lists, filters and moves to reflections of a specific orientation d
   const q = geometry(moved.pose, K_ALPHA1).q;
   closeVec(q, find(sample, [1, 0, 3], 1).q, 1e-6);
   reg.dispose();
+});
+
+test("PbTiO3/SrTiO3 c/a polydomain preset splits c and symmetric a1±/a2± reflections in Qx-Qz and Qy-Qz", () => {
+  const sample = ptoCaStack();
+  assert.equal(phaseDomainCount(sample, "PTO"), 5);
+  assert.deepEqual(
+    phaseDomainInfos(sample, "PTO").map((d) => d.label),
+    ["c", "a1+", "a1-", "a2+", "a2-"],
+  );
+  // Every domain gets a distinct color.
+  const colors = new Set([0, 1, 2, 3, 4].map((i) => domainColor(sample, "PTO", i)));
+  assert.equal(colors.size, 5);
+
+  const acc = accessibleReflections(sample, K_ALPHA1);
+  const xz = acc.filter((r) => r.phase === "PTO" && isOnSampleSection(r.q, "xz"));
+  const yz = acc.filter((r) => r.phase === "PTO" && isOnSampleSection(r.q, "yz"));
+  const c002 = xz.find((r) => r.domainLabel === "c" && r.hkl.join(",") === "0,0,2");
+  const a1p200 = xz.find((r) => r.domainLabel === "a1+" && r.hkl.join(",") === "2,0,0");
+  const a1m200 = xz.find((r) => r.domainLabel === "a1-" && r.hkl.join(",") === "2,0,0");
+  const a2p020 = yz.find((r) => r.domainLabel === "a2+" && r.hkl.join(",") === "0,2,0");
+  const a2m020 = yz.find((r) => r.domainLabel === "a2-" && r.hkl.join(",") === "0,2,0");
+  assert.ok(c002 && a1p200 && a1m200, "Qx-Qz shows c (002) and symmetric a1+/a1- (200)");
+  assert.ok(a2p020 && a2m020, "Qy-Qz shows symmetric a2+/a2- (020)");
+  close(c002!.q[0], 0, 1e-6);
+  close(c002!.q[2], (4 * Math.PI) / 4.153, 1e-4);
+  assert.ok(a1p200!.q[0] > 0.18 && a1m200!.q[0] < -0.18, "a1+ and a1- split symmetrically in Qx");
+  close(a1p200!.q[0], -a1m200!.q[0], 1e-6);
+  close(a1p200!.q[2], a1m200!.q[2], 1e-6);
+  assert.ok(a1p200!.q[2] > c002!.q[2] + 0.15, "a-domain (200) sits at larger Qz than c-domain (002)");
+  close(a2p020!.q[1], -a2m020!.q[1], 1e-6);
+
+  // Overlapping (100) from c and a2+ on Qx-Qz are both retained in accessibleReflections.
+  assert.ok(
+    xz.some((r) => r.domainLabel === "a2+" && r.hkl.join(",") === "1,0,0"),
+    "accessibleReflections preserves domain-distinct overlapping reflections",
+  );
+
+  // RSM preset automatically covers STO (002), PTO c (002), and tilted a1+/a1- (200).
+  const rsmPlan = preset("rsm", sample, flat);
+  assert.ok(rsmPlan.start < 43.5 && rsmPlan.end > 46.6, `RSM 2θ covers c(002) and a1(200): ${rsmPlan.start}..${rsmPlan.end}`);
+  assert.ok(rsmPlan.omegaSpan >= 4.0, `RSM ω span covers ±3.61° twin tilt: ${rsmPlan.omegaSpan}`);
+});
+
+test("temporary layer toggle excludes disabled film layers from reflections, intensity and reflectivity while preserving config", () => {
+  const full = ptoCaStack();
+  const disabled = withLayerEnabled(full, "PTO", false);
+  assert.deepEqual(sampleFilmLayers(disabled), [{ id: "PTO", name: "PTO", enabled: false }]);
+  assert.deepEqual(samplePhases(disabled), ["STO"]);
+  assert.equal(reflections(disabled).filter((r) => r.phase === "PTO").length, 0);
+  // Domains & thickness stay preserved on the disabled layer and return identically when re-enabled.
+  assert.equal(disabled.layers[0].domains?.length, 5);
+  const reEnabled = withLayerEnabled(disabled, "PTO", true);
+  assert.deepEqual(reEnabled, full);
+  // Disabling LCO on the default film stack matches an SRO/STO-only stack in reflectivity and reflections.
+  const noLco = withLayerEnabled("film", "LCO", false);
+  assert.deepEqual(samplePhases(noLco), ["SRO", "STO"]);
+  assert.ok(reflectivity(0.5, K_ALPHA1, noLco) !== reflectivity(0.5, K_ALPHA1, "film"));
+  // Substrate layer cannot be disabled.
+  assert.throws(() => withLayerEnabled(full, "STO", false), /基板層/);
+  // Session JSON preserves enabled: false cleanly.
+  const archive = sampleArchive();
+  const ref = archive.reference(disabled);
+  const restored = sampleReader(2, JSON.parse(JSON.stringify(archive.stacks)))(ref) as FilmStack;
+  assert.deepEqual(restored, disabled);
 });
