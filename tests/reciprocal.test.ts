@@ -482,10 +482,17 @@ test("RSM planned/measured regions form closed 2D polygons and 1D detectorArc sp
   const rsm2t0d = switchRsmScan(rsm0d, "twoThetaStepOmega", rsm0d.base);
   const rsm1dNarrow = {
     ...switchAcquisition(rsm2t0d, "1d", rsm0d.base),
-    twoThetaSpan: 0.75,
+    stepRange: "relative" as const,
+    stepStart: -0.75,
+    stepEnd: 0.75,
     detectorWindow: 1.5,
   };
-  const rsm1dWide = { ...rsm1dNarrow, twoThetaSpan: 2.5, detectorWindow: 5.0 };
+  const rsm1dWide = {
+    ...rsm1dNarrow,
+    stepStart: -3.5,
+    stepEnd: 1.5,
+    detectorWindow: 5.0,
+  };
   const pNarrow = plannedTrace(rsm1dNarrow, K_ALPHA1);
   const pWide = plannedTrace(rsm1dWide, K_ALPHA1);
   assert.equal(pNarrow.error, "");

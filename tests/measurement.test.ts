@@ -150,37 +150,57 @@ test("HyPix 1D mode supports ω-step 2θ (default) and 2θ-step ω RSM plus 1D c
   // Fixed-ω 1D-TDI includes W overrun per row.
   assert.ok(sum1dTdi.seconds > planSummary(rsm0d).seconds);
 
-  // 0D RSM supports all 4 SmartLab combinations: ω-step 2θ, ω-step 2θ/ω, 2θ-step ω, and 2θ/ω-step ω.
+  // 0D RSM supports all 4 SmartLab combinations with independent absolute/relative & asymmetric step bounds.
   const coupledOmegaStep = {
     ...switchRsmScan(rsm0d, "omegaStepTwoThetaOmega", rsm0d.base),
+    range: "absolute" as const,
     start: rsm0d.base.twoTheta - 0.4,
     end: rsm0d.base.twoTheta + 0.4,
     step: 0.4,
-    omegaSpan: 0.3,
+    stepRange: "relative" as const,
+    stepStart: -0.2,
+    stepEnd: 0.6,
     rows: 3,
   };
   const coupledTwoThetaStep = {
     ...switchRsmScan(coupledOmegaStep, "twoThetaOmegaStepOmega", rsm0d.base),
-    start: rsm0d.base.omega - 0.3,
-    end: rsm0d.base.omega + 0.3,
-    step: 0.3,
-    twoThetaSpan: 0.4,
+    step: 0.4,
     rows: 3,
   };
   const c1 = planPoints(coupledOmegaStep);
   const c2 = planPoints(coupledTwoThetaStep);
+  // Asymmetric ω step (-0.2 .. +0.6) is preserved verbatim when swapping step & scan axes.
+  assert.equal(coupledTwoThetaStep.range, "relative");
+  assert.equal(coupledTwoThetaStep.stepRange, "absolute");
+  assert.ok(Math.abs(coupledTwoThetaStep.start - -0.2) < 1e-9);
+  assert.ok(Math.abs(coupledTwoThetaStep.end - 0.6) < 1e-9);
   // In ω-step 2θ/ω, ω moves by Δ2θ/2 along each row; in 2θ/ω-step ω, each row steps both 2θ and base ω.
   assert.ok(Math.abs(c1[1].pose.omega - c1[0].pose.omega - 0.2) < 1e-9);
   assert.ok(Math.abs(c2[3].pose.twoTheta - c2[0].pose.twoTheta - 0.4) < 1e-9);
   assert.ok(Math.abs(c2[3].pose.omega - c2[0].pose.omega - 0.2) < 1e-9);
-  // Both dual coupled modes cover the exact same corner (2θ, ω) coordinates.
+  // Both dual coupled modes cover the exact same asymmetric corner (2θ, ω) coordinates.
   assert.ok(Math.abs(c1[0].pose.twoTheta - c2[0].pose.twoTheta) < 1e-9);
   assert.ok(Math.abs(c1[0].pose.omega - c2[0].pose.omega) < 1e-9);
   assert.ok(Math.abs(c1.at(-1)!.pose.twoTheta - c2.at(-1)!.pose.twoTheta) < 1e-9);
   assert.ok(Math.abs(c1.at(-1)!.pose.omega - c2.at(-1)!.pose.omega) < 1e-9);
+  // Absolute step bounds on ω work independently of relative/absolute 2θ scan bounds.
+  const absStep = {
+    ...rsm0d,
+    range: "relative" as const,
+    start: -0.4,
+    end: 0.4,
+    step: 0.4,
+    stepRange: "absolute" as const,
+    stepStart: rsm0d.base.omega - 0.5,
+    stepEnd: rsm0d.base.omega + 1.1,
+    rows: 3,
+  };
+  const absStepPts = planPoints(absStep);
+  assert.ok(Math.abs(absStepPts[0].pose.omega - (rsm0d.base.omega - 0.5)) < 1e-9);
+  assert.ok(Math.abs(absStepPts.at(-1)!.pose.omega - (rsm0d.base.omega + 1.1)) < 1e-9);
 
   // Switching RSM to 2θ-step ω-scan: 0D steps 2θ (fixed per row) and scans ω;
-  // 1D acquires fixed-2θ snapshot bands automatically tiled to cover ±twoThetaSpan.
+  // 1D acquires fixed-2θ snapshot bands automatically tiled to cover asymmetric [stepStart, stepEnd].
   const omega0d = switchRsmScan(rsm0d, "twoThetaStepOmega", rsm0d.base);
   assert.equal(rsmScanKind(omega0d), "twoThetaStepOmega");
   assert.equal(omega0d.axis, "omega");
@@ -188,17 +208,17 @@ test("HyPix 1D mode supports ω-step 2θ (default) and 2θ-step ω RSM plus 1D c
   assert.equal(omega0dPts[0].pose.twoTheta, omega0dPts[1].pose.twoTheta);
   assert.ok(omega0dPts[1].pose.omega > omega0dPts[0].pose.omega);
 
-  // Multi-position 2θ snapshot tiling (matches SmartLab Studio II: 7.0° span with 3.8° window => 2 scans).
-  assert.equal(rsm1DBandCount(1.9, 3.8), 1);
-  assert.equal(rsm1DBandCount(3.5, 3.8), 2);
-  assert.equal(rsm1DBandCount(3.5, 7.35), 1);
-  assert.ok(Math.abs(rsm1DBandCenter(50, 3.5, 3.8, 0, 2) - 48.4) < 1e-9);
-  assert.ok(Math.abs(rsm1DBandCenter(50, 3.5, 3.8, 1, 2) - 51.6) < 1e-9);
+  // Multi-position 2θ snapshot tiling (matches SmartLab Studio II: -5..+2 => 7.0° span with 3.8° window => 2 scans).
+  assert.equal(rsm1DBandCount(3.8, 3.8), 1);
+  assert.equal(rsm1DBandCount(7.0, 3.8), 2);
+  assert.equal(rsm1DBandCount(7.0, 7.35), 1);
+  assert.ok(Math.abs(rsm1DBandCenter(45, 52, 3.8, 0, 2) - 46.9) < 1e-9);
+  assert.ok(Math.abs(rsm1DBandCenter(45, 52, 3.8, 1, 2) - 50.1) < 1e-9);
 
   // Fractional & large omegaSpans stay valid when switching to 2θ-step ω 1D (no step-multiple / 25k errors).
   for (const trickySpan of [1.03, 1.25, 4.0]) {
     const tricky = switchRsmScan(
-      { ...rsm0d, omegaSpan: trickySpan, acquisition: "1d" },
+      { ...rsm0d, stepStart: -trickySpan, stepEnd: trickySpan, omegaSpan: trickySpan, acquisition: "1d" },
       "twoThetaStepOmega",
       rsm0d.base,
     );
@@ -217,21 +237,24 @@ test("HyPix 1D mode supports ω-step 2θ (default) and 2θ-step ω RSM plus 1D c
   assert.equal(sum1d.totalPoints, sum1d.bands * sum1d.points * sum1d.channels);
   assert.ok(sum1d.seconds < planSummary(omega0d).seconds);
 
-  // Widening twoThetaSpan to 3.5° (7.0° total) tiles 2 overlapping fixed-2θ snapshot bands seamlessly.
+  // Asymmetric 2θ range (-5.0 .. +2.0 relative = 7.0° total) tiles 2 overlapping fixed-2θ snapshot bands seamlessly.
   const wideMultiBand = {
     ...rsm1dOmega,
-    start: rsm0d.base.omega - 0.2,
-    end: rsm0d.base.omega + 0.2,
+    range: "relative" as const,
+    start: -0.2,
+    end: 0.4,
     step: 0.2,
-    twoThetaSpan: 3.5,
+    stepRange: "relative" as const,
+    stepStart: -5.0,
+    stepEnd: 2.0,
   };
   const multiSum = planSummary(wideMultiBand);
   assert.equal(multiSum.bands, 2);
   const multiPts = planPoints(wideMultiBand);
   const min2t = Math.min(...multiPts.map((p) => p.pose.twoTheta));
   const max2t = Math.max(...multiPts.map((p) => p.pose.twoTheta));
-  assert.ok(Math.abs(min2t - (rsm0d.base.twoTheta - 3.5)) < 1e-7);
-  assert.ok(Math.abs(max2t - (rsm0d.base.twoTheta + 3.5)) < 1e-7);
+  assert.ok(Math.abs(min2t - (rsm0d.base.twoTheta - 5.0)) < 1e-7);
+  assert.ok(Math.abs(max2t - (rsm0d.base.twoTheta + 2.0)) < 1e-7);
   // Expanding detectorWindow to 7.35° collapses the same 7.0° span back to 1 scan and halves scan time.
   const collapsedSum = planSummary({ ...wideMultiBand, detectorWindow: HYPIX_1D_MAX_WINDOW });
   assert.equal(collapsedSum.bands, 1);
@@ -243,10 +266,13 @@ test("HyPix 1D mode supports ω-step 2θ (default) and 2θ-step ω RSM plus 1D c
   assert.equal(rsm1dSingle.axis, "omega");
   const singleQuick = {
     ...rsm1dSingle,
+    range: "absolute" as const,
     start: rsm0d.base.omega - 0.2,
     end: rsm0d.base.omega + 0.2,
     step: 0.2,
-    twoThetaSpan: 0.5,
+    stepRange: "relative" as const,
+    stepStart: -0.5,
+    stepEnd: 0.5,
     dwell: 2,
     detectorWindow: 1.0,
   };
@@ -281,7 +307,13 @@ test("HyPix 1D mode supports ω-step 2θ (default) and 2θ-step ω RSM plus 1D c
       1e-9,
   );
   // Variable detector window (narrow 1.0° and max 7.35°) adjusts channel span cleanly; out-of-range throws.
-  const narrow = { ...rsm1dOmega, twoThetaSpan: 0.5, detectorWindow: 1.0 };
+  const narrow = {
+    ...rsm1dOmega,
+    stepRange: "relative" as const,
+    stepStart: -0.5,
+    stepEnd: 0.5,
+    detectorWindow: 1.0,
+  };
   const narrowPts = planPoints(narrow);
   const narrowSum = planSummary(narrow);
   assert.equal(narrowSum.channels, 51);
@@ -296,10 +328,13 @@ test("HyPix 1D mode supports ω-step 2θ (default) and 2θ-step ω RSM plus 1D c
   // Measuring 1D 2θ-step ω-scan RSM captures the STO (200) substrate peak and writes valid CSV metadata.
   const quick1d = {
     ...rsm1dOmega,
+    range: "absolute" as const,
     start: rsm1dOmega.base.omega - 0.2,
     end: rsm1dOmega.base.omega + 0.2,
     step: 0.1,
-    twoThetaSpan: 0.5,
+    stepRange: "relative" as const,
+    stepStart: -0.5,
+    stepEnd: 0.5,
     detectorWindow: 1.0,
   };
   const measured1d = planPoints(quick1d).map((pt) => measure(pt, "film", "ka1", quick1d.slit));

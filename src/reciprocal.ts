@@ -24,7 +24,7 @@ import {
   is1DAcquisition,
   is1DOmegaRsm,
   planSummary,
-  rsmTwoThetaSpan,
+  rsmStepBounds,
   scanPoseAt,
   type Plan,
   type ScanPoint,
@@ -234,12 +234,14 @@ export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount 
   try {
     const summary = planSummary(plan);
     if (is1DOmegaRsm(plan)) {
-      const half2t = rsmTwoThetaSpan(plan);
-      const total2t = 2 * half2t;
+      const bounds = rsmStepBounds(plan);
+      const min2t = bounds.min;
+      const max2t = bounds.max;
+      const total2t = max2t - min2t;
       const guideRows = Math.min(summary.points, 9);
       const arcSteps = Math.min(summary.bands * summary.channels, 49);
-      const poseAt = (omega: number, delta2t: number) => {
-        const p: Pose = { ...plan.base, omega, twoTheta: plan.base.twoTheta + delta2t };
+      const poseAt = (omega: number, twoTheta: number) => {
+        const p: Pose = { ...plan.base, omega, twoTheta };
         validatePose(p);
         return p;
       };
@@ -250,28 +252,28 @@ export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount 
             : summary.start + ((summary.end - summary.start) * i) / (guideRows - 1);
         const line: Vec[] = [];
         for (let j = 0; j < arcSteps; j++) {
-          const delta = -half2t + (total2t * j) / (arcSteps - 1);
-          line.push(geometry(poseAt(omega, delta), wavelength, mount).q);
+          const twoTheta = min2t + (total2t * j) / (arcSteps - 1);
+          line.push(geometry(poseAt(omega, twoTheta), wavelength, mount).q);
         }
         rows.push(line);
       }
       const edgeU = Math.min(summary.bands * summary.channels, 49);
       const edgeV = Math.min(summary.points, 33);
       for (let j = 0; j < edgeU; j++) {
-        const delta = -half2t + (total2t * j) / (edgeU - 1);
-        region.push(geometry(poseAt(summary.start, delta), wavelength, mount).q);
+        const twoTheta = min2t + (total2t * j) / (edgeU - 1);
+        region.push(geometry(poseAt(summary.start, twoTheta), wavelength, mount).q);
       }
       for (let i = 1; i < edgeV; i++) {
         const omega = summary.start + ((summary.end - summary.start) * i) / (edgeV - 1);
-        region.push(geometry(poseAt(omega, half2t), wavelength, mount).q);
+        region.push(geometry(poseAt(omega, max2t), wavelength, mount).q);
       }
       for (let j = edgeU - 2; j >= 0; j--) {
-        const delta = -half2t + (total2t * j) / (edgeU - 1);
-        region.push(geometry(poseAt(summary.end, delta), wavelength, mount).q);
+        const twoTheta = min2t + (total2t * j) / (edgeU - 1);
+        region.push(geometry(poseAt(summary.end, twoTheta), wavelength, mount).q);
       }
       for (let i = edgeV - 2; i >= 1; i--) {
         const omega = summary.start + ((summary.end - summary.start) * i) / (edgeV - 1);
-        region.push(geometry(poseAt(omega, -half2t), wavelength, mount).q);
+        region.push(geometry(poseAt(omega, min2t), wavelength, mount).q);
       }
       return { rows, region, error: "" };
     }

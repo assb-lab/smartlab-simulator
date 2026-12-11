@@ -11,7 +11,7 @@ import {
   modes,
   planSummary,
   rsmScanKind,
-  rsmTwoThetaSpan,
+  rsmStepBounds,
   scanPoseAt,
   supports1D,
   supports1DSingle,
@@ -81,7 +81,39 @@ export function MeasurementSettings(props: Props) {
   function changeRange(range: Plan["range"]) {
     if (range === props.plan.range) return;
     const offset = props.pose[props.plan.axis] * (range === "relative" ? -1 : 1);
-    change({ range, start: props.plan.start + offset, end: props.plan.end + offset });
+    change({
+      range,
+      start: Number((props.plan.start + offset).toFixed(4)),
+      end: Number((props.plan.end + offset).toFixed(4)),
+    });
+  }
+  const stepBounds = () => rsmStepBounds({ ...props.plan, base: props.pose });
+  const stepAxisSymbol = () => {
+    const kind = rsmScanKind(props.plan);
+    if (kind === "twoThetaOmegaStepOmega") return "2θ/ω";
+    return stepBounds().axis === "twoTheta" ? "2θ" : "ω";
+  };
+  function changeStepRange(stepRange: "absolute" | "relative") {
+    const b = stepBounds();
+    if (stepRange === b.mode) return;
+    const offset = props.pose[b.axis] * (stepRange === "relative" ? -1 : 1);
+    change({
+      stepRange,
+      stepStart: Number((b.rawStart + offset).toFixed(4)),
+      stepEnd: Number((b.rawEnd + offset).toFixed(4)),
+    });
+  }
+  function changeStepBound(key: "stepStart" | "stepEnd", value: number) {
+    const b = stepBounds();
+    const nextStart = key === "stepStart" ? value : b.rawStart;
+    const nextEnd = key === "stepEnd" ? value : b.rawEnd;
+    const halfSpan = Math.abs(nextEnd - nextStart) / 2;
+    change({
+      stepRange: b.mode,
+      stepStart: nextStart,
+      stepEnd: nextEnd,
+      ...(b.axis === "twoTheta" ? { twoThetaSpan: halfSpan } : { omegaSpan: halfSpan }),
+    });
   }
   function changeAxis(axis: Axis) {
     const center = props.pose[axis];
@@ -91,7 +123,7 @@ export function MeasurementSettings(props: Props) {
     change({ axis, start, end, step: (end - start) / 40, speed: axis === "z" ? 0.1 : 3 });
   }
   const field = (
-    key: "start" | "end" | "step" | "speed" | "slit" | "dwell" | "rows" | "omegaSpan" | "twoThetaSpan",
+    key: "start" | "end" | "step" | "speed" | "slit" | "dwell" | "rows",
     title: string,
     value: number,
   ) => (
@@ -198,9 +230,11 @@ export function MeasurementSettings(props: Props) {
           </select>
         </label>
         <label>
-          範囲指定
+          {props.plan.mode === "rsm" ? axes[props.plan.axis].symbol + " 範囲指定" : "範囲指定"}
           <select
-            aria-label="範囲指定"
+            aria-label={
+              props.plan.mode === "rsm" ? axes[props.plan.axis].symbol + " 範囲指定" : "範囲指定"
+            }
             value={props.plan.range}
             onChange={(e) => changeRange(e.currentTarget.value as Plan["range"])}
           >
@@ -294,25 +328,59 @@ export function MeasurementSettings(props: Props) {
             </div>
           </div>
         )}
-        {props.plan.mode === "rsm" &&
-          (is1DOmegaRsm(props.plan) ? (
-            field("twoThetaSpan", "2θ 半幅 (°)", rsmTwoThetaSpan(props.plan))
-          ) : rsmScanKind(props.plan) === "twoThetaOmegaStepOmega" ? (
-            <>
-              {field("twoThetaSpan", "2θ/ω 半幅 (°)", rsmTwoThetaSpan(props.plan))}
-              {field("rows", "2θ/ω 行数", props.plan.rows)}
-            </>
-          ) : rsmScanKind(props.plan) === "twoThetaStepOmega" ? (
-            <>
-              {field("twoThetaSpan", "2θ 半幅 (°)", rsmTwoThetaSpan(props.plan))}
-              {field("rows", "2θ 行数", props.plan.rows)}
-            </>
-          ) : (
-            <>
-              {field("omegaSpan", "ω 半幅 (°)", props.plan.omegaSpan)}
-              {field("rows", "ω 行数", props.plan.rows)}
-            </>
-          ))}
+        {props.plan.mode === "rsm" && (
+          <>
+            <label>
+              {stepAxisSymbol()} 範囲指定
+              <select
+                aria-label={stepAxisSymbol() + " 範囲指定"}
+                value={stepBounds().mode}
+                onChange={(e) => changeStepRange(e.currentTarget.value as "absolute" | "relative")}
+              >
+                <option value="absolute">絶対</option>
+                <option value="relative">相対</option>
+              </select>
+            </label>
+            <label>
+              {stepAxisSymbol() +
+                " " +
+                (stepBounds().mode === "relative" ? "Δ開始" : "開始") +
+                " (°)"}
+              <input
+                aria-label={
+                  stepAxisSymbol() +
+                  " " +
+                  (stepBounds().mode === "relative" ? "Δ開始" : "開始") +
+                  " (°)"
+                }
+                type="number"
+                step="any"
+                value={shown(stepBounds().rawStart)}
+                onChange={(e) => changeStepBound("stepStart", e.currentTarget.valueAsNumber)}
+              />
+            </label>
+            <label>
+              {stepAxisSymbol() +
+                " " +
+                (stepBounds().mode === "relative" ? "Δ終了" : "終了") +
+                " (°)"}
+              <input
+                aria-label={
+                  stepAxisSymbol() +
+                  " " +
+                  (stepBounds().mode === "relative" ? "Δ終了" : "終了") +
+                  " (°)"
+                }
+                type="number"
+                step="any"
+                value={shown(stepBounds().rawEnd)}
+                onChange={(e) => changeStepBound("stepEnd", e.currentTarget.valueAsNumber)}
+              />
+            </label>
+            {!is1DOmegaRsm(props.plan) &&
+              field("rows", stepAxisSymbol() + " 行数", props.plan.rows)}
+          </>
+        )}
       </fieldset>
       <div class="measurement-estimate" aria-live="polite">
         {summary().settings ? (
@@ -333,11 +401,8 @@ export function MeasurementSettings(props: Props) {
             </span>
             {is1DOmegaRsm(props.plan) && (
               <span>
-                2θ 範囲{" "}
-                {shown(Number((props.pose.twoTheta - rsmTwoThetaSpan(props.plan)).toFixed(3)))} ～{" "}
-                {shown(Number((props.pose.twoTheta + rsmTwoThetaSpan(props.plan)).toFixed(3)))}°（中心{" "}
-                {shown(Number(props.pose.twoTheta.toFixed(3)))}° ± {shown(rsmTwoThetaSpan(props.plan))}
-                °）
+                2θ 絶対範囲 {shown(Number(summary().settings!.stepStart!.toFixed(3)))} ～{" "}
+                {shown(Number(summary().settings!.stepEnd!.toFixed(3)))}°
               </span>
             )}
             {props.plan.acquisition === "1d" && !is1DOmegaRsm(props.plan) && (
@@ -349,8 +414,16 @@ export function MeasurementSettings(props: Props) {
             )}
             {props.plan.range === "relative" && (
               <span>
-                絶対位置 {shown(summary().settings!.start)} ～ {shown(summary().settings!.end)}{" "}
-                {unit()}
+                {props.plan.mode === "rsm" ? axes[props.plan.axis].symbol + " " : ""}絶対位置{" "}
+                {shown(Number(summary().settings!.start.toFixed(4)))} ～{" "}
+                {shown(Number(summary().settings!.end.toFixed(4)))} {unit()}
+              </span>
+            )}
+            {props.plan.mode === "rsm" && !is1DOmegaRsm(props.plan) && stepBounds().mode === "relative" && (
+              <span>
+                {stepAxisSymbol()} 絶対位置{" "}
+                {shown(Number(summary().settings!.stepStart!.toFixed(4)))} ～{" "}
+                {shown(Number(summary().settings!.stepEnd!.toFixed(4)))} °
               </span>
             )}
             <small>軸移動・整定時間を除く</small>

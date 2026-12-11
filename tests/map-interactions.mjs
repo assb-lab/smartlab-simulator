@@ -357,7 +357,16 @@ export async function checkMapInteractions(page) {
   await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
   await expect(canvas).toHaveAttribute("data-has-detector-arc", "0");
   await expect(map.locator(".recip-legend")).toContainText("RSM 測定領域");
-  // Verify 0D coupled RSM modes (ω-step 2θ/ω and 2θ/ω-step ω) also render regions cleanly.
+  // Verify 0D independent absolute/relative and asymmetric ω step bounds + coupled RSM modes.
+  await page.getByLabel("ω Δ開始 (°)", { exact: true }).fill("-0.5");
+  await page.getByLabel("ω Δ終了 (°)", { exact: true }).fill("1.2");
+  await page.getByLabel("ω Δ終了 (°)", { exact: true }).press("Enter");
+  await page.getByLabel("ω 範囲指定", { exact: true }).selectOption("absolute");
+  await expect(page.getByLabel("ω 開始 (°)", { exact: true })).toBeVisible();
+  await page.getByLabel("ω 範囲指定", { exact: true }).selectOption("relative");
+  await page.getByLabel("ω Δ開始 (°)", { exact: true }).fill("-0.3");
+  await page.getByLabel("ω Δ終了 (°)", { exact: true }).fill("0.3");
+  await page.getByLabel("ω Δ終了 (°)", { exact: true }).press("Enter");
   await rsmModeSelect.selectOption("omegaStepTwoThetaOmega");
   await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
   await rsmModeSelect.selectOption("twoThetaOmegaStepOmega");
@@ -370,14 +379,16 @@ export async function checkMapInteractions(page) {
   await expect(canvas).toHaveAttribute("data-has-detector-arc", "1");
   await expect(map.locator(".recip-legend")).toContainText("1D 検出器開口");
   await expect(page.locator(".measurement-estimate")).toContainText("実効露光");
-  // Switch to high-speed ω-scan (2θ-step, 1D single exposure) and verify multi-2θ snapshot tiling + presets.
+  // Switch to high-speed ω-scan (2θ-step, 1D single exposure) and verify asymmetric multi-2θ tiling + presets.
   await rsmModeSelect.selectOption("twoThetaStepOmega");
   await expect(page.getByLabel("スピード (°/min)", { exact: true })).toHaveValue("10");
   const windowInput = page.getByLabel("1D 開口幅 (2θ°)", { exact: true });
   await expect(windowInput).toHaveValue("3.8");
   await expect(page.locator(".measurement-estimate")).toContainText("スキャン数 1");
-  await page.getByLabel("2θ 半幅 (°)", { exact: true }).fill("3.5");
-  await page.getByLabel("2θ 半幅 (°)", { exact: true }).press("Enter");
+  await page.getByLabel("2θ 範囲指定", { exact: true }).selectOption("relative");
+  await page.getByLabel("2θ Δ開始 (°)", { exact: true }).fill("-5");
+  await page.getByLabel("2θ Δ終了 (°)", { exact: true }).fill("2");
+  await page.getByLabel("2θ Δ終了 (°)", { exact: true }).press("Enter");
   await expect(page.locator(".measurement-estimate")).toContainText("スキャン数 2");
   const rsm1dDefaultFrame = await canvasFrame(canvas);
   await page.getByRole("button", { name: "最大 7.35°" }).click();
@@ -386,8 +397,9 @@ export async function checkMapInteractions(page) {
   assert.notDeepEqual(rsm1dDefaultFrame, await canvasFrame(canvas));
   await page.getByRole("button", { name: "標準 3.8°" }).click();
   await expect(windowInput).toHaveValue("3.8");
-  await page.getByLabel("2θ 半幅 (°)", { exact: true }).fill("1.9");
-  await page.getByLabel("2θ 半幅 (°)", { exact: true }).press("Enter");
+  await page.getByLabel("2θ Δ開始 (°)", { exact: true }).fill("-1.9");
+  await page.getByLabel("2θ Δ終了 (°)", { exact: true }).fill("1.9");
+  await page.getByLabel("2θ Δ終了 (°)", { exact: true }).press("Enter");
   await page.getByLabel("再生速度").selectOption("600");
   await page.getByLabel("ω ステップ (°)", { exact: true }).fill("0.2");
   await page.getByLabel("ω ステップ (°)", { exact: true }).press("Enter");
