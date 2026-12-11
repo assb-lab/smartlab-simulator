@@ -30,7 +30,9 @@ import {
   isOnSampleSection,
   isSampleHorizontal,
   measuredRegion,
+  measuredRegions,
   measuredTrace,
+  opticalPlaneDistance,
   plannedTrace,
   projectQ,
   qLimit,
@@ -40,6 +42,7 @@ import {
 import {
   measure,
   planPoints,
+  planSummary,
   preset,
   switchAcquisition,
   switchRsmScan,
@@ -514,4 +517,49 @@ test("RSM planned/measured regions form closed 2D polygons and 1D detectorArc sp
     );
   assert.ok(endGap(arcWide) > endGap(arcNarrow) * 2.5);
   near(arcNarrow[16], geometry(rsm1dNarrow.base, K_ALPHA1).q);
+
+  // Multi-band 1D ω-RSM splits measuredRegions cleanly per band (no diagonal jump across bands).
+  const multiBand1d = {
+    ...rsm1dNarrow,
+    range: "relative" as const,
+    start: -0.4,
+    end: 0.4,
+    step: 0.2,
+    stepRange: "relative" as const,
+    stepStart: -4.0,
+    stepEnd: 2.0,
+    detectorWindow: 3.8,
+  };
+  const mbSum = planSummary(multiBand1d);
+  assert.equal(mbSum.bands, 2);
+  const mbPts = planPoints(multiBand1d).map((p) => ({ ...p, q: geometry(p.pose).q }) as ScanPoint);
+  const mbRows = measuredTrace(mbPts, K_ALPHA1);
+  const mbPolys = measuredRegions(mbRows, mbSum.points);
+  assert.equal(mbPolys.length, 2);
+  assert.ok(mbPolys[0].length >= 10 && mbPolys[1].length >= 10);
+  // Interrupted scan with only 1 completed row in the second band keeps band 1 only (no degenerate polygon).
+  assert.equal(measuredRegions(mbRows.slice(0, mbSum.points + 1), mbSum.points).length, 1);
+  // Partial second band (>= 2 rows) closes both band 1 and the completed portion of band 2.
+  assert.equal(measuredRegions(mbRows.slice(0, mbSum.points + 3), mbSum.points).length, 2);
+
+  // 2D wide-area RSM produces one closed fan sector per χ step and a transverse Qy detectorArc.
+  const rsm2d = switchAcquisition(rsm0d, "2d", rsm0d.base);
+  const p2d = plannedTrace(rsm2d, K_ALPHA1);
+  assert.equal(p2d.error, "");
+  assert.equal(p2d.regions.length, planSummary(rsm2d).bands);
+  assert.ok(p2d.regions.every((poly) => poly.length >= 20));
+  const arc2d = detectorArc({ ...flat, omega: 25, twoTheta: 50, chi: 15 }, rsm2d, K_ALPHA1);
+  assert.equal(arc2d.length, 33);
+  assert.ok(Math.abs(arc2d.at(-1)![1] - arc2d[0][1]) > 0.5);
+
+  // In-plane RSM forms a closed region in Qx–Qy (Qz ≈ 0), and Qy–Qz ("yz") projection filters |Qx|.
+  const ipRsm = { ...preset("inplaneRsm", "film", flat), points: 9, step: undefined, rows: 5 };
+  const pIp = plannedTrace(ipRsm, K_ALPHA1);
+  assert.equal(pIp.error, "");
+  assert.equal(pIp.regions.length, 1);
+  assert.ok(pIp.region.every((q) => Math.abs(q[2]) < 0.05));
+  assert.deepEqual(projectQ([1, 2, 3], "yz"), [2, 3]);
+  assert.equal(isOnSampleSection([0, 2, 3], "yz"), true);
+  assert.equal(isOnSampleSection([1, 2, 3], "yz"), false);
+  assert.equal(opticalPlaneDistance([0.2, 1, 2], "yz"), 0.2);
 });

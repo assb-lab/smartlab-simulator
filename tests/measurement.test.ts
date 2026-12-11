@@ -5,18 +5,28 @@ import { intensity } from "../src/intensity.ts";
 import {
   HYPIX_1D_DEFAULT_WINDOW,
   HYPIX_1D_MAX_WINDOW,
+  HYPIX_2D_DEFAULT_DISTANCE,
+  HYPIX_2D_DISTANCES,
   is1DOmegaRsm,
   is1DTwoThetaRsm,
+  is2DRsm,
+  isInPlaneRsm,
   preset,
   planPoints,
   planSummary,
   pointTimeSeconds,
   normalizePlan,
   measure,
+  mountedTrain,
   rsm1DBandCenter,
   rsm1DBandCount,
+  rsm2DBroadening,
+  rsm2DChiStepCount,
+  rsm2DPixelDeltaTwoTheta,
   rsmScanKind,
+  scanPoseAt,
   supports1D,
+  supports2D,
   switchAcquisition,
   switchRsmScan,
   csv,
@@ -396,4 +406,145 @@ test("HyPix 1D mode supports ω-step 2θ (default) and 2θ-step ω RSM plus 1D c
 
   // Non-1D modes reject 1D acquisition.
   assert.throws(() => planSummary({ ...preset("height", "film", flat), acquisition: "1d" }));
+});
+
+test("HyPix 2D wide-area RSM and In-plane RSM support all scan schemes and bounds", () => {
+  // 2D wide-area RSM (χ-step, 2θ/ω-scan)
+  assert.equal(supports2D("rsm"), true);
+  assert.equal(supports2D("inplaneRsm"), false);
+  const rsm0d = preset("rsm", "film", flat);
+  const rsm2d = switchAcquisition(rsm0d, "2d", rsm0d.base);
+  assert.equal(is2DRsm(rsm2d), true);
+  assert.equal(mountedTrain(rsm2d.optics), "twoDim");
+  assert.equal(rsmScanKind(rsm2d), "chiStepTwoThetaOmega");
+  assert.equal(rsm2d.detectorDistance, HYPIX_2D_DEFAULT_DISTANCE);
+  const sum2d = planSummary(rsm2d);
+  assert.equal(sum2d.bands, 5);
+  assert.equal(sum2d.totalPoints, sum2d.bands * sum2d.points * sum2d.channels);
+  assert.ok(sum2d.totalPoints <= 25000);
+  assert.ok(sum2d.seconds > 600 && sum2d.seconds < 1800);
+
+  // Every standard camera length (150–300 mm) stays within the 25,000-point budget and increases χ steps.
+  let prevBands = 0;
+  for (const dist of HYPIX_2D_DISTANCES) {
+    const s = planSummary({ ...rsm2d, detectorDistance: dist });
+    assert.ok(s.bands >= prevBands);
+    assert.ok(s.totalPoints <= 25000);
+    prevBands = s.bands;
+  }
+  assert.equal(rsm2DChiStepCount(0, 150, 80), 1);
+  assert.equal(rsm2DChiStepCount(10, 150, 80), 1);
+
+  // Offset 2θ/ω + transverse γ still keeps Q_lab,x = 0 inside the vertical detector aperture.
+  const deltaOffset = rsm2DPixelDeltaTwoTheta(25, 21, 10, 14.62);
+  const offsetPose = { ...flat, omega: 25, twoTheta: 46 + deltaOffset, twoThetaChi: 10 };
+  assert.ok(Math.abs(measure({ x: 46, row: 0, pose: offsetPose }, "film", "ka1").q[0]) < 1e-6);
+
+  // 2D bin-boundary continuity (no jump across nearby() bin edge Qy = -0.1) and thin-film broadening.
+  const broad = rsm2DBroadening(rsm2d)!;
+  const sto2t = rsm0d.base.twoTheta;
+  const rateInside = intensity(
+    { ...flat, omega: sto2t / 2, twoTheta: sto2t, twoThetaChi: 1.38 },
+    "film",
+    "ka1",
+    0.5,
+    undefined,
+    broad,
+  );
+  const rateOutside = intensity(
+    { ...flat, omega: sto2t / 2, twoTheta: sto2t, twoThetaChi: 1.44 },
+    "film",
+    "ka1",
+    0.5,
+    undefined,
+    broad,
+  );
+  assert.ok(Math.abs(rateInside - rateOutside) / Math.max(rateInside, rateOutside) < 0.25);
+
+  // Quick 2D wide-area scan samples the skew Qy–Qz plane (Q_lab,x ≈ 0), detects Bragg spots,
+  // and keeps monotonic pointTimeSeconds with symmetric W/2 overrun and rocking-limited exposure.
+  const quick2d = { ...rsm2d, start: 40, end: 52, step: 0.5, stepStart: -5, stepEnd: 25 };
+  const quick2dSum = planSummary(quick2d);
+  assert.equal(quick2dSum.bands, 3);
+  const pts2d = planPoints(quick2d);
+  const quickBroad = rsm2DBroadening(quick2d);
+  assert.ok(quickBroad);
+  const data2d = pts2d.map((pt) => measure(pt, "film", "ka1", quick2d.slit, undefined, quickBroad));
+  assert.ok(Math.max(...data2d.map((p) => p.rate)) > 1e4);
+  assert.ok(data2d.every((p) => Math.abs(p.q[0]) < 1e-6));
+  const tFirst = pointTimeSeconds(quick2d, quick2dSum, 0);
+  const tLast = pointTimeSeconds(quick2d, quick2dSum, data2d.length - 1);
+  assert.ok(tFirst > 0 && tLast > tFirst && tLast < quick2dSum.seconds);
+  assert.ok(Math.abs(tFirst + (quick2dSum.seconds - tLast) - (60 * quick2dSum.detectorWindow) / quick2d.speed) < 1e-9);
+  const csv2d = csv({
+    plan: quick2d,
+    sample: "film",
+    spectrum: "ka1",
+    data: data2d,
+    complete: true,
+  })
+    .split("\n")
+    .map((l) => l.split(","));
+  assert.equal(csv2d[1][csv2d[0].indexOf("acquisition_mode")], "2d");
+  assert.ok(Number(csv2d[1][csv2d[0].indexOf("detector_window_deg")]) > 14);
+  assert.ok(
+    Math.abs(Number(csv2d[1][csv2d[0].indexOf("exposure_s")]) - quick2dSum.intervalSeconds / 2) < 1e-9,
+  );
+  // Session normalizePlan round-trip for 2D and In-plane RSM.
+  assert.equal(normalizePlan(rsm2d).detectorDistance, HYPIX_2D_DEFAULT_DISTANCE);
+
+  // Leaving 2D back to 0D restores a valid out-of-plane RSM plan and optics.
+  const back0d = switchAcquisition(rsm2d, "continuous", rsm0d.base);
+  assert.equal(back0d.acquisition, "continuous");
+  assert.equal(mountedTrain(back0d.optics), "outOfPlane");
+  assert.equal(rsmScanKind(back0d), "omegaStepTwoTheta");
+  assert.ok(planSummary(back0d).totalPoints > 0);
+
+  // In-plane RSM mounts in-plane optics, defaults to φ-step 2θχ/φ-scan, and captures STO in-plane peak.
+  const ip = preset("inplaneRsm", "film", flat);
+  assert.equal(isInPlaneRsm(ip), true);
+  assert.equal(ip.optics.inPlane, true);
+  assert.equal(rsmScanKind(ip), "phiStepTwoThetaChiPhi");
+  assert.equal(normalizePlan(ip).rsmScan, "phiStepTwoThetaChiPhi");
+  const ipQuick = {
+    ...ip,
+    range: "relative" as const,
+    start: -1,
+    end: 1,
+    step: 0.25,
+    stepRange: "relative" as const,
+    stepStart: -0.5,
+    stepEnd: 1.0,
+    rows: 7,
+  };
+  const ipPts = planPoints(ipQuick).map((pt) => measure(pt, "film", "ka1", ipQuick.slit));
+  assert.ok(Math.max(...ipPts.map((p) => p.rate)) > 1e4);
+  // Directly verify coupled φ = base.φ + (2θχ - base.2θχ)/2 + Δφ and uncoupled fixed-φ formulas.
+  const ipCoupledPose = scanPoseAt(ipQuick, ip.base.twoThetaChi + 1, 6);
+  assert.ok(Math.abs(ipCoupledPose.phi - (ip.base.phi + 0.5 + 1.0)) < 1e-9);
+  const ipUncoupled = switchRsmScan(ipQuick, "phiStepTwoThetaChi", ip.base);
+  const ipUncoupledPose = scanPoseAt(ipUncoupled, ip.base.twoThetaChi + 1, 6);
+  assert.ok(Math.abs(ipUncoupledPose.phi - (ip.base.phi + 1.0)) < 1e-9);
+  // All 4 in-plane RSM schemes preserve independent absolute/relative and asymmetric bounds across swaps.
+  for (const kind of [
+    "phiStepTwoThetaChi",
+    "twoThetaChiStepPhi",
+    "twoThetaChiPhiStepPhi",
+    "phiStepTwoThetaChiPhi",
+  ] as const) {
+    const sw = switchRsmScan(ipQuick, kind, ip.base);
+    assert.equal(rsmScanKind(sw), kind);
+    assert.ok(planSummary(sw).totalPoints > 0);
+  }
+  const ipPhiScan = switchRsmScan(ipQuick, "twoThetaChiPhiStepPhi", ip.base);
+  assert.equal(ipPhiScan.axis, "phi");
+  assert.equal(ipPhiScan.range, "relative");
+  assert.equal(ipPhiScan.start, -0.5);
+  assert.equal(ipPhiScan.end, 1.0);
+  assert.equal(ipPhiScan.stepRange, "relative");
+  assert.equal(ipPhiScan.stepStart, -1);
+  assert.equal(ipPhiScan.stepEnd, 1);
+  const ipCoupledPhiPose = scanPoseAt(ipPhiScan, ip.base.phi + 1, 6);
+  assert.ok(Math.abs(ipCoupledPhiPose.twoThetaChi - (ip.base.twoThetaChi + 1)) < 1e-9);
+  assert.ok(Math.abs(ipCoupledPhiPose.phi - (ip.base.phi + 1 + 0.5)) < 1e-9);
 });

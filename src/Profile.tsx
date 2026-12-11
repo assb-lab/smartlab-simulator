@@ -1,13 +1,24 @@
 import { phaseName, sampleName } from "./stack.ts";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from "solid-js";
-import { axes } from "./geometry.ts";
+import { axes, rad } from "./geometry.ts";
 import {
   formatStructureFactor,
   identifyPeak,
   phaseColor,
   type IdentifiedPeak,
 } from "./reciprocal.ts";
-import { is1DOmegaRsm, modes, peakWidth, planSummary, rsmScanKind, type Scan } from "./scans.ts";
+import {
+  is1DOmegaRsm,
+  is2DRsm,
+  isInPlaneRsm,
+  isRsmMode,
+  modes,
+  peakWidth,
+  planSummary,
+  rsm2DBroadening,
+  rsmScanKind,
+  type Scan,
+} from "./scans.ts";
 
 interface ProfileBounds {
   xmin: number;
@@ -140,7 +151,12 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
     ctx.font = "11px ui-monospace, monospace";
     ctx.lineWidth = 1;
 
-    const map = sc.plan.mode === "rsm";
+    const map = isRsmMode(sc.plan.mode);
+    const inPlaneMap = isInPlaneRsm(sc.plan);
+    const twoDimMap = is2DRsm(sc.plan);
+    const phiRad = sc.plan.base.phi * rad;
+    const sinPhi = Math.sin(phiRad),
+      cosPhi = Math.cos(phiRad);
     const isLog = logScale();
     const n = data.length;
     const xs = new Float64Array(n);
@@ -153,8 +169,18 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       dec = true;
     for (let i = 0; i < n; i++) {
       const p = data[i];
-      const x = map ? p.q[0] : p.x;
-      const y = map ? p.q[2] : isLog ? Math.log10(Math.max(1, p.rate)) : p.rate;
+      const x = !map
+        ? p.x
+        : twoDimMap
+          ? -p.q[0] * sinPhi + p.q[1] * cosPhi
+          : p.q[0];
+      const y = !map
+        ? isLog
+          ? Math.log10(Math.max(1, p.rate))
+          : p.rate
+        : inPlaneMap
+          ? p.q[1]
+          : p.q[2];
       xs[i] = x;
       ys[i] = y;
       if (x < xmin) xmin = x;
@@ -231,13 +257,21 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       const x = xmin + ((xmax - xmin) * i) / 4;
       ctx.fillText(x.toFixed(xDigits), X(x), b + 15);
     }
+    const mapXLabel = twoDimMap
+      ? Math.abs(sc.plan.base.phi) < 1
+        ? "Qy"
+        : "Qχ"
+      : "Qx";
+    const mapYLabel = inPlaneMap ? "Qy" : "Qz";
     ctx.fillText(
-      map ? "Qx  (Å⁻¹)" : axes[sc.plan.axis].symbol + "  (" + axes[sc.plan.axis].unit + ")",
+      map
+        ? `${mapXLabel}  (Å⁻¹)`
+        : axes[sc.plan.axis].symbol + "  (" + axes[sc.plan.axis].unit + ")",
       (l + r) / 2,
       h - 3,
     );
     ctx.textAlign = "left";
-    ctx.fillText(map ? "Qz (Å⁻¹)" : "cps", 7, 12);
+    ctx.fillText(map ? `${mapYLabel} (Å⁻¹)` : "cps", 7, 12);
 
     if (map) {
       let rateMin = Infinity,
@@ -249,23 +283,33 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       }
       const denom = rateMax - rateMin || 1;
       const summary = planSummary(sc.plan);
-      const colCount = is1DOmegaRsm(sc.plan) ? summary.points : summary.rows;
-      const rowPoints = is1DOmegaRsm(sc.plan)
-        ? summary.bands * summary.channels
-        : summary.points;
+      const colCount = twoDimMap
+        ? summary.bands * summary.channels * 0.8
+        : is1DOmegaRsm(sc.plan)
+          ? summary.points
+          : summary.rows;
+      const rowPoints = twoDimMap
+        ? summary.points
+        : is1DOmegaRsm(sc.plan)
+          ? summary.bands * summary.channels
+          : summary.points;
       const zoomX = Math.max(1, dataXSpan / Math.max(1e-6, xmax - xmin));
       const zoomY = Math.max(1, dataYSpan / Math.max(1e-6, ymax - ymin));
-      const px = Math.max(3, (plotWidth / Math.max(1, colCount)) * 1.15 * zoomX),
-        py = Math.max(3, (plotHeight / Math.max(1, rowPoints)) * 1.15 * zoomY);
+      const px = Math.max(3, (plotWidth / Math.max(1, colCount)) * 1.2 * zoomX),
+        py = Math.max(3, (plotHeight / Math.max(1, rowPoints)) * 1.2 * zoomY);
       ctx.save();
       ctx.beginPath();
       ctx.rect(l, t, plotWidth, plotHeight);
       ctx.clip();
-      for (let i = 0; i < n; i++) {
-        const v = isLog ? Math.log10(Math.max(1, data[i].rate)) : data[i].rate;
-        const f = (v - rateMin) / denom;
-        ctx.fillStyle = `hsl(226 57% ${94 - 65 * f}%)`;
-        ctx.fillRect(X(xs[i]) - px / 2, Y(ys[i]) - py / 2, px, py);
+      // Paint low-intensity cells first and peaks second so overlapping bands/sectors never obscure Bragg spots.
+      for (let pass = 0; pass < 2; pass++) {
+        for (let i = 0; i < n; i++) {
+          const v = isLog ? Math.log10(Math.max(1, data[i].rate)) : data[i].rate;
+          const f = (v - rateMin) / denom;
+          if (pass === 0 ? f > 0.12 : f <= 0.12) continue;
+          ctx.fillStyle = `hsl(226 57% ${94 - 65 * f}%)`;
+          ctx.fillRect(X(xs[i]) - px / 2, Y(ys[i]) - py / 2, px, py);
+        }
       }
       ctx.restore();
     } else {
@@ -502,11 +546,14 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
         strongest = i;
       }
     }
+    const broadening = rsm2DBroadening(sc.plan);
     const closePeak =
-      closeBest >= 0 ? identifyPeak(data[closeBest], sc.sample, sc.spectrum) : undefined;
+      closeBest >= 0 ? identifyPeak(data[closeBest], sc.sample, sc.spectrum, broadening) : undefined;
     const peakCandidate =
       closePeak ??
-      (strongest >= 0 ? identifyPeak(data[strongest], sc.sample, sc.spectrum) : undefined);
+      (strongest >= 0
+        ? identifyPeak(data[strongest], sc.sample, sc.spectrum, broadening)
+        : undefined);
     const activeIndex = closePeak ? closeBest : peakCandidate ? strongest : nearest;
     setHover({
       px,
@@ -552,7 +599,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
     }
     const base = basePlot();
     if (!base) return;
-    const isRsm = props.scan.plan.mode === "rsm";
+    const isRsm = isRsmMode(props.scan.plan.mode);
     if (dx < 6 || (isRsm && dy < 6)) return;
     const xmin = base.plotX(Math.min(d.start.x, end.x)),
       xmax = base.plotX(Math.max(d.start.x, end.x));
@@ -566,7 +613,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
     }
   }
   const peak = createMemo(() => {
-    if (props.scan.plan.mode === "rsm") return undefined;
+    if (isRsmMode(props.scan.plan.mode)) return undefined;
     const window = bounds();
     const visible = window
       ? props.scan.data.filter((p) => p.x >= window.xmin && p.x <= window.xmax)
@@ -600,7 +647,13 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
   return (
     <section class="card profile">
       <div class="panel-title flex items-center justify-between gap-2">
-        <h2>{props.scan.plan.mode === "rsm" ? "逆格子マップ" : "回折プロファイル"}</h2>
+        <h2>
+          {isInPlaneRsm(props.scan.plan)
+            ? "面内逆格子マップ"
+            : props.scan.plan.mode === "rsm"
+              ? "逆格子マップ"
+              : "回折プロファイル"}
+        </h2>
         {bounds() && <button onClick={() => setZoom(undefined)}>全範囲に戻す</button>}
         <div class="segmented">
           <button class={!logScale() ? "active" : ""} onClick={() => setLogScale(false)}>
@@ -614,22 +667,32 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       <div class="plot-sub">
         <i class="swatch" style={{ background: "#435ea5" }} />
         {modes[props.scan.plan.mode].label}
-        {props.scan.plan.mode === "rsm"
-          ? props.scan.plan.acquisition === "1d-single"
-            ? " (1Dシングル露光)"
-            : (() => {
-                const kind = rsmScanKind(props.scan.plan);
-                if (kind === "twoThetaStepOmega")
-                  return props.scan.plan.acquisition === "1d"
-                    ? " (高速ωスキャン · 1D)"
-                    : " (2θステップ ω)";
-                if (kind === "omegaStepTwoThetaOmega") return " (ωステップ 2θ/ω)";
-                if (kind === "twoThetaOmegaStepOmega") return " (2θ/ωステップ ω)";
-                return " (ωステップ 2θ" + (props.scan.plan.acquisition === "1d" ? " · 1D)" : ")");
-              })()
-          : props.scan.plan.acquisition === "1d"
-            ? " (1D)"
-            : ""}{" "}
+        {props.scan.plan.mode === "inplaneRsm"
+          ? (() => {
+              const kind = rsmScanKind(props.scan.plan);
+              if (kind === "phiStepTwoThetaChi") return " (φステップ 2θχ)";
+              if (kind === "twoThetaChiStepPhi") return " (2θχステップ φ)";
+              if (kind === "twoThetaChiPhiStepPhi") return " (2θχ/φステップ φ)";
+              return " (φステップ 2θχ/φ)";
+            })()
+          : props.scan.plan.mode === "rsm"
+            ? is2DRsm(props.scan.plan)
+              ? " (2D · χステップ 2θ/ω)"
+              : props.scan.plan.acquisition === "1d-single"
+                ? " (1Dシングル露光)"
+                : (() => {
+                    const kind = rsmScanKind(props.scan.plan);
+                    if (kind === "twoThetaStepOmega")
+                      return props.scan.plan.acquisition === "1d"
+                        ? " (高速ωスキャン · 1D)"
+                        : " (2θステップ ω)";
+                    if (kind === "omegaStepTwoThetaOmega") return " (ωステップ 2θ/ω)";
+                    if (kind === "twoThetaOmegaStepOmega") return " (2θ/ωステップ ω)";
+                    return " (ωステップ 2θ" + (props.scan.plan.acquisition === "1d" ? " · 1D)" : ")");
+                  })()
+            : props.scan.plan.acquisition === "1d"
+              ? " (1D)"
+              : ""}{" "}
         <span>
           ／ {sampleName(props.scan.sample)} ·{" "}
           {props.scan.spectrum === "ka1" ? "Cu Kα₁" : "Cu Kα₁ + Kα₂"}
@@ -741,14 +804,34 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
                 const h = hover();
                 if (!h) return "";
                 const sc = props.scan;
-                const isRsm = sc.plan.mode === "rsm";
+                const isRsm = isRsmMode(sc.plan.mode);
+                const inPlaneMap = isInPlaneRsm(sc.plan);
+                const twoDimMap = is2DRsm(sc.plan);
                 const pt = h.pointIndex >= 0 ? sc.data[h.pointIndex] : undefined;
                 const axisInfo = axes[sc.plan.axis];
-                return isRsm
-                  ? `Qx = ${(pt ? pt.q[0] : h.x).toFixed(3)}, Qz = ${(pt ? pt.q[2] : h.y).toFixed(3)} Å⁻¹` +
-                      (pt ? ` · ${formatRate(pt.rate)} cps` : "")
-                  : `${axisInfo.symbol} = ${(pt ? pt.x : h.x).toFixed(3)} ${axisInfo.unit}` +
-                      (pt ? ` · ${formatRate(pt.rate)} cps` : "");
+                if (isRsm) {
+                  const xLabel = twoDimMap
+                    ? Math.abs(sc.plan.base.phi) < 1
+                      ? "Qy"
+                      : "Qχ"
+                    : "Qx";
+                  const yLabel = inPlaneMap ? "Qy" : "Qz";
+                  const phiRad = sc.plan.base.phi * rad;
+                  const qx = pt
+                    ? twoDimMap
+                      ? -pt.q[0] * Math.sin(phiRad) + pt.q[1] * Math.cos(phiRad)
+                      : pt.q[0]
+                    : h.x;
+                  const qy = pt ? (inPlaneMap ? pt.q[1] : pt.q[2]) : h.y;
+                  return (
+                    `${xLabel} = ${qx.toFixed(3)}, ${yLabel} = ${qy.toFixed(3)} Å⁻¹` +
+                    (pt ? ` · ${formatRate(pt.rate)} cps` : "")
+                  );
+                }
+                return (
+                  `${axisInfo.symbol} = ${(pt ? pt.x : h.x).toFixed(3)} ${axisInfo.unit}` +
+                  (pt ? ` · ${formatRate(pt.rate)} cps` : "")
+                );
               })()}
             </div>
           </div>
@@ -758,7 +841,7 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
             aria-hidden="true"
             class="rsm-rectangle"
             style={
-              props.scan.plan.mode === "rsm"
+              isRsmMode(props.scan.plan.mode)
                 ? {
                     left: Math.min(drag()!.start.x, drag()!.end.x) + "px",
                     top: Math.min(drag()!.start.y, drag()!.end.y) + "px",

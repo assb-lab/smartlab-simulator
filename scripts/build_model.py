@@ -1699,9 +1699,13 @@ def make_receiving_optics():
         0,
     )
     left, right = "SL_RECEIVER_PSA", "SL_RECEIVER_SOLLER"
-    for name, x, adapter in ((left, RECEIVING_PSA, "ROD"), (right, RECEIVING_SOLLER, "RPS")):
+    for name, x, adapter, pedestal in (
+        (left, RECEIVING_PSA, "ROD", "SL_ROD_ADAPTER"),
+        (right, RECEIVING_SOLLER, "RPS", "SL_RPS_ADAPTER"),
+    ):
         axis(name, group, (x, 0, 0))
-        receiving_adapter(adapter, x, group)
+        axis(pedestal, group)
+        receiving_adapter(adapter, x, pedestal)
     axis("SL_PSA_OPEN", left)
     receiver_psa("SL_PSA_OPEN")
     for unit in (OUT_OF_PLANE_UNITS[1], INPLANE_UNITS[1]):
@@ -1709,15 +1713,16 @@ def make_receiving_optics():
     receiver_soller(OUT_OF_PLANE_UNITS[1])
     receiver_half_degree_psa(INPLANE_UNITS[1])
 
-    # The fixed adapter and its two open side guides remain in place when the
-    # protective detector cover is removed. The original active window is at R300.
+    # The detector mounting portal, side guides, and feet ride on SL_DETECTOR_CARRIAGE
+    # so the HyPix-3000 slides along the receiving rail (150–300 mm camera length).
+    carriage = "SL_DETECTOR_CARRIAGE"
     aperture(
         "Detector holder | mounting portal",
         0.275,
         0.285,
         (-0.051, 0.051, -0.028, 0.032),
         (-0.041, 0.041, -0.021, 0.021),
-        group,
+        carriage,
         "silver",
         0.0012,
     )
@@ -1726,7 +1731,7 @@ def make_receiving_optics():
             "Detector holder | guide cheek",
             (0.290, y, 0.002),
             (0.014, 0.007, 0.052),
-            group,
+            carriage,
             "warm",
             0.0008,
         )
@@ -1734,7 +1739,7 @@ def make_receiving_optics():
             "Detector holder | open guide lip",
             (0.289, y * 0.924, 0.002),
             (0.003, 0.002, 0.050),
-            group,
+            carriage,
             "gun",
             0.0004,
         )
@@ -1742,17 +1747,17 @@ def make_receiving_optics():
             "Detector holder | horizontal mount foot",
             (0.308, y, -0.031),
             (0.071, 0.013, 0.010),
-            group,
+            carriage,
             "silver",
             0.001,
         )
         for z in (-0.022, 0.025):
-            screw("Detector holder | portal fixing", (0.2745, y, z), group, (-1, 0, 0), 0.002)
+            screw("Detector holder | portal fixing", (0.2745, y, z), carriage, (-1, 0, 0), 0.002)
         block(
             "Detector holder | foot support",
             (0.284, y * 0.78, -0.061),
             (0.014, 0.024, 0.053),
-            group,
+            carriage,
             "alloy",
             0.001,
         )
@@ -1797,6 +1802,14 @@ def assigned_axis(section, name):
             )
         ):
             return None
+        if name.startswith(
+            (
+                "HyPix",
+                "Detector |",
+                "Detector rail | linear bearing",
+            )
+        ):
+            return "SL_DETECTOR_CARRIAGE"
         return "SL_TWO_THETA_CHI"
     if section == "04":
         if name.startswith(
@@ -1833,6 +1846,7 @@ def adapt_original():
         "SL_OMEGA": Matrix.Rotation(-ANGLE, 4, "Y"),
         "SL_THETA_D": Matrix.Rotation(ANGLE, 4, "Y"),
         "SL_TWO_THETA_CHI": Matrix.Rotation(ANGLE, 4, "Y"),
+        "SL_DETECTOR_CARRIAGE": Matrix.Rotation(ANGLE, 4, "Y"),
     }
     center_offset = Matrix.Translation(-CENTER)
     AXES = collection("00 | Kinematic rig")
@@ -1843,6 +1857,7 @@ def adapt_original():
     axis("SL_OMEGA")
     axis("SL_THETA_D")
     axis("SL_TWO_THETA_CHI", "SL_THETA_D")
+    axis("SL_DETECTOR_CARRIAGE", "SL_TWO_THETA_CHI")
     axis("SL_Z")
     axis("SL_CHI", "SL_Z")
     axis("SL_PHI", "SL_CHI")
@@ -1850,7 +1865,7 @@ def adapt_original():
     axis("SL_RX", "SL_RY")
     axis("SL_SAMPLE", "SL_RX")
     for name, ref in refs.items():
-        parent = "SL_OMEGA" if name == "SL_SOURCE_FOCUS" else "SL_TWO_THETA_CHI"
+        parent = "SL_OMEGA" if name == "SL_SOURCE_FOCUS" else "SL_DETECTOR_CARRIAGE"
         # The reference collection is excluded from the dependency graph. Its
         # unparented empties retain their authored local positions.
         datum = bpy.data.objects[ref]

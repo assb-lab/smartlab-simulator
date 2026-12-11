@@ -348,4 +348,46 @@ test("PSA open stays in slot 1 while slot 2 swaps the Soller for the rotated in-
       );
     }
   }
+  // 2D-XRD optical train removes all receiving-rail modules, pedestals, and leads for wide-angle capture,
+  // and slides the HyPix-3000 carriage along the millimeter guide scale (150–300 mm camera length).
+  rig.setOptics("twoDim");
+  rig.setDetectorDistance(150);
+  rig.apply(flat);
+  scene.updateMatrixWorld(true);
+  for (const removed of [
+    "SL_RECEIVER_PSA",
+    "SL_RECEIVER_SOLLER",
+    "SL_ROD_ADAPTER",
+    "SL_RPS_ADAPTER",
+    "SL_RECEIVING_SLIT",
+    "SL_CABLE_ROD",
+    "SL_CABLE_RPS",
+    "SL_CABLE_RS1",
+  ]) {
+    assert.equal(scene.getObjectByName(removed)!.visible, false, `${removed} hidden in 2D-XRD`);
+  }
+  assert.ok(rig.detectorCenter.getWorldPosition(new Vector3()).distanceTo(new Vector3(0.15, 0, 0)) < 1e-7);
+  const scaleObj = scene.getObjectByName("SL_RECEIVING_SCALE")!;
+  const pointerObj = scene.getObjectByName("SL_DETECTOR_POINTER")!;
+  assert.ok(scaleObj && pointerObj);
+  const scaleBox = new Box3().setFromObject(scaleObj);
+  assert.ok(scaleBox.min.x <= 0.112 && scaleBox.max.x >= 0.454);
+  const pointerCenter = new Box3().setFromObject(pointerObj).getCenter(new Vector3());
+  assert.ok(Math.abs(pointerCenter.x - 0.2) < 1e-4, `pointer at 150+50=200 mm, got ${pointerCenter.x}`);
+  const ray150 = new Raycaster(new Vector3(), new Vector3(1, 0, 0), 0, 0.301);
+  const [entrance150] = ray150.intersectObjects(visibleMeshes(rig.inplane), false);
+  assert.ok(entrance150 && Math.abs(entrance150.distance - 0.15) < 0.0015);
+  assert.equal(scene.getObjectByName("SL_CABLE_DETECTOR")!.visible, false);
+  assert.equal(scene.getObjectByName("SL_CABLE_DETECTOR_DYNAMIC")!.visible, true);
+
+  rig.setOptics("outOfPlane");
+  rig.setDetectorDistance(300);
+  scene.updateMatrixWorld(true);
+  assert.equal(scene.getObjectByName("SL_RECEIVER_PSA")!.visible, true);
+  assert.equal(scene.getObjectByName("SL_ROD_ADAPTER")!.visible, true);
+  assert.equal(scene.getObjectByName("SL_RPS_ADAPTER")!.visible, true);
+  assert.equal(scene.getObjectByName("SL_RECEIVING_SLIT")!.visible, true);
+  assert.equal(scene.getObjectByName("SL_CABLE_DETECTOR")!.visible, true);
+  assert.ok(rig.detectorCenter.getWorldPosition(new Vector3()).distanceTo(new Vector3(0.3, 0, 0)) < 1e-7);
+  rig.dispose();
 });

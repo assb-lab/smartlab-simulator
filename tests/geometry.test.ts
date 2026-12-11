@@ -17,6 +17,7 @@ import { braggAngle, reciprocalVector, hklAt, type Phase } from "../src/crystal.
 import {
   bisectReflection,
   csv,
+  isRsmMode,
   measure,
   modes,
   mountedTrain,
@@ -143,7 +144,7 @@ test("all presets preflight and scans reject invalid bounds without mutating mot
     const p = preset(key, "film", flat),
       base = structuredClone(p.base);
     const pts = planPoints(p);
-    assert.equal(pts.length, p.points * (key === "rsm" ? p.rows : 1));
+    assert.equal(pts.length, p.points * (isRsmMode(key) ? p.rows : 1));
     assert.deepEqual(p.base, base);
     assert.ok(measure(pts[0], "film", "doublet").rate >= 2);
   }

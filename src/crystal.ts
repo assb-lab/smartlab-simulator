@@ -87,7 +87,7 @@ type Bins = Map<string, Reflection[]>;
 const presetIndexes = new Map<string, Bins>();
 const stackIndexes = new WeakMap<FilmStack, Bins>();
 const binSize = 0.1;
-export function nearby(sample: Sample, q: Vec) {
+export function nearby(sample: Sample, q: Vec, span = 1) {
   let index = typeof sample === "string" ? presetIndexes.get(sample) : stackIndexes.get(sample);
   if (!index) {
     index = new Map();
@@ -101,9 +101,10 @@ export function nearby(sample: Sample, q: Vec) {
   }
   const ix = Math.floor(q[0] / binSize),
     iy = Math.floor(q[1] / binSize);
+  const r = Math.max(1, Math.ceil(span));
   const found: Reflection[] = [];
-  for (let x = ix - 1; x <= ix + 1; x++)
-    for (let y = iy - 1; y <= iy + 1; y++) {
+  for (let x = ix - r; x <= ix + r; x++)
+    for (let y = iy - r; y <= iy + r; y++) {
       const bin = index.get(x + "," + y);
       if (bin) found.push(...bin);
     }

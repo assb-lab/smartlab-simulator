@@ -161,8 +161,10 @@ export function ReciprocalProjection(props: {
   axis: QRows;
   planned: QRows;
   plannedRegion?: Vec[];
+  plannedRegions?: Vec[][];
   acquired: QRows;
   acquiredRegion?: Vec[];
+  acquiredRegions?: Vec[][];
   detectorArc?: Vec[];
   triangle: ScatteringTriangle;
   showTriangle: boolean;
@@ -194,7 +196,10 @@ export function ReciprocalProjection(props: {
       ymax = xmax;
     if (typeof props.zoom === "object") {
       ({ xmin, xmax, ymin, ymax } = props.zoom);
-    } else if (props.zoom === "plan" && (props.planned.length || props.plannedRegion?.length)) {
+    } else if (
+      props.zoom === "plan" &&
+      (props.planned.length || props.plannedRegion?.length || props.plannedRegions?.length)
+    ) {
       const rot = rotation();
       let left = Infinity,
         right = -Infinity,
@@ -208,7 +213,11 @@ export function ReciprocalProjection(props: {
         upper = Math.max(upper, y);
       };
       for (const row of props.planned) for (const q of row) includePoint(q);
-      if (props.plannedRegion) for (const q of props.plannedRegion) includePoint(q);
+      if (props.plannedRegions?.length) {
+        for (const poly of props.plannedRegions) for (const q of poly) includePoint(q);
+      } else if (props.plannedRegion) {
+        for (const q of props.plannedRegion) includePoint(q);
+      }
       const sx = Math.max(0.04, (right - left) * 1.35),
         sy = Math.max(0.04, (upper - lower) * 1.35);
       const unit = Math.max(sx / (r - l), sy / (b - t));
@@ -411,12 +420,19 @@ export function ReciprocalProjection(props: {
               [0, -props.limit, 0],
               [0, props.limit, 0],
             ]
-          : [
-              [-props.limit, 0, 0],
-              [props.limit, 0, 0],
-              [0, 0, 0],
-              [0, 0, props.limit],
-            ];
+          : plane === "yz"
+            ? [
+                [0, -props.limit, 0],
+                [0, props.limit, 0],
+                [0, 0, 0],
+                [0, 0, props.limit],
+              ]
+            : [
+                [-props.limit, 0, 0],
+                [props.limit, 0, 0],
+                [0, 0, 0],
+                [0, 0, props.limit],
+              ];
       ctx.save();
       ctx.strokeStyle = "#435ea566";
       ctx.lineWidth = 1;
@@ -430,6 +446,7 @@ export function ReciprocalProjection(props: {
       ctx.restore();
       const pad = 6 / v.s;
       const checkZ = plane === "xy" || (plane === "radial" && Boolean(props.inPlaneOptics));
+      const checkX = plane === "yz";
       const m0 = rot[0],
         m1 = rot[1],
         m2 = rot[2];
@@ -448,14 +465,18 @@ export function ReciprocalProjection(props: {
         const { r, color, radius } = entries[i];
         const [rx, ry, rz] = r.q;
         // Compute only the out-of-plane component first to reject off-plane points early.
-        const off = checkZ ? m02 * rx + m12 * ry + m22 * rz : m01 * rx + m11 * ry + m21 * rz;
+        const off = checkZ
+          ? m02 * rx + m12 * ry + m22 * rz
+          : checkX
+            ? m00 * rx + m10 * ry + m20 * rz
+            : m01 * rx + m11 * ry + m21 * rz;
         const offPlane = Math.abs(off);
         if (offPlane > LIVE_SLICE_TOLERANCE) continue;
         visibleCount++;
-        const lx = m00 * rx + m10 * ry + m20 * rz;
-        const ly = checkZ ? m01 * rx + m11 * ry + m21 * rz : off;
+        const lx = checkX ? off : m00 * rx + m10 * ry + m20 * rz;
+        const ly = checkZ || checkX ? m01 * rx + m11 * ry + m21 * rz : off;
         const lz = checkZ ? off : m02 * rx + m12 * ry + m22 * rz;
-        const px = plane === "radial" ? Math.hypot(lx, ly) : lx;
+        const px = plane === "radial" ? Math.hypot(lx, ly) : plane === "yz" ? ly : lx;
         const py = plane === "xy" ? ly : lz;
         if (px < v.xmin - pad || px > v.xmax + pad || py < v.ymin - pad || py > v.ymax + pad)
           continue;
@@ -478,10 +499,18 @@ export function ReciprocalProjection(props: {
         canvas.dataset.visibleCount = countText;
       }
     }
-    const plannedReg = props.plannedRegion;
-    const hasPlannedRegion = Boolean(plannedReg && plannedReg.length >= 3);
-    const acquiredReg = props.acquiredRegion;
-    const hasAcquiredRegion = Boolean(acquiredReg && acquiredReg.length >= 3);
+    const plannedPolys = props.plannedRegions?.length
+      ? props.plannedRegions
+      : props.plannedRegion && props.plannedRegion.length >= 3
+        ? [props.plannedRegion]
+        : [];
+    const acquiredPolys = props.acquiredRegions?.length
+      ? props.acquiredRegions
+      : props.acquiredRegion && props.acquiredRegion.length >= 3
+        ? [props.acquiredRegion]
+        : [];
+    const hasPlannedRegion = plannedPolys.some((poly) => poly.length >= 3);
+    const hasAcquiredRegion = acquiredPolys.some((poly) => poly.length >= 3);
     const regionFlag = hasPlannedRegion ? "1" : "0";
     if (regionFlag !== lastRegionFlag) {
       lastRegionFlag = regionFlag;
@@ -494,6 +523,7 @@ export function ReciprocalProjection(props: {
       width: number,
       dash: readonly number[],
     ) => {
+      if (poly.length < 3) return;
       ctx.save();
       ctx.beginPath();
       poly.forEach((q, i) => {
@@ -513,15 +543,15 @@ export function ReciprocalProjection(props: {
       ctx.stroke();
       ctx.restore();
     };
-    if (hasPlannedRegion) drawRegion(plannedReg!, "#1c31771f", "#1c3177", 2.0, [6, 3]);
-    if (hasAcquiredRegion) drawRegion(acquiredReg!, "#b8480d22", "#b8480d", 1.8, []);
+    for (const poly of plannedPolys) drawRegion(poly, "#1c31771c", "#1c3177", 1.9, [6, 3]);
+    for (const poly of acquiredPolys) drawRegion(poly, "#b8480d1e", "#b8480d", 1.8, []);
     for (const [rows, color, width, dash] of [
       [props.axis, "#595959", 1.6, [4, 3]],
-      [props.acquired, hasAcquiredRegion ? "#b8480d55" : "#b8480d", hasAcquiredRegion ? 0.9 : 2.6, []],
+      [props.acquired, hasAcquiredRegion ? "#b8480d40" : "#b8480d", hasAcquiredRegion ? 0.85 : 2.6, []],
       [
         props.planned,
-        hasPlannedRegion ? "#1c317755" : "#1c3177",
-        hasPlannedRegion ? 1.0 : 3.2,
+        hasPlannedRegion ? "#1c317750" : "#1c3177",
+        hasPlannedRegion ? 0.95 : 3.2,
         hasPlannedRegion ? [4, 4] : [7, 3],
       ],
     ] as const) {
@@ -682,8 +712,10 @@ export function ReciprocalProjection(props: {
       props.axis,
       props.planned,
       props.plannedRegion,
+      props.plannedRegions,
       props.acquired,
       props.acquiredRegion,
+      props.acquiredRegions,
       props.detectorArc,
       props.triangle,
       props.showTriangle,
@@ -719,6 +751,7 @@ export function ReciprocalProjection(props: {
     const tq = props.triangle.q;
     if (rot) {
       const checkZ = plane === "xy" || (plane === "radial" && inPlane);
+      const checkX = plane === "yz";
       const m0 = rot[0],
         m1 = rot[1],
         m2 = rot[2];
@@ -734,12 +767,16 @@ export function ReciprocalProjection(props: {
       for (let i = 0; i < props.lattice.length; i++) {
         const r = props.lattice[i];
         const [rx, ry, rz] = r.q;
-        const off = checkZ ? m02 * rx + m12 * ry + m22 * rz : m01 * rx + m11 * ry + m21 * rz;
+        const off = checkZ
+          ? m02 * rx + m12 * ry + m22 * rz
+          : checkX
+            ? m00 * rx + m10 * ry + m20 * rz
+            : m01 * rx + m11 * ry + m21 * rz;
         if (Math.abs(off) > LIVE_SLICE_TOLERANCE) continue;
-        const lx = m00 * rx + m10 * ry + m20 * rz;
-        const ly = checkZ ? m01 * rx + m11 * ry + m21 * rz : off;
+        const lx = checkX ? off : m00 * rx + m10 * ry + m20 * rz;
+        const ly = checkZ || checkX ? m01 * rx + m11 * ry + m21 * rz : off;
         const lz = checkZ ? off : m02 * rx + m12 * ry + m22 * rz;
-        const px = plane === "radial" ? Math.hypot(lx, ly) : lx;
+        const px = plane === "radial" ? Math.hypot(lx, ly) : plane === "yz" ? ly : lx;
         const py = plane === "xy" ? ly : lz;
         if (px < v.xmin || px > v.xmax || py < v.ymin || py > v.ymax) continue;
         const distance = Math.hypot(v.X(px) - x, v.Y(py) - y);

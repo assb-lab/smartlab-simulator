@@ -17,13 +17,20 @@ import {
   type SampleMount,
   type Vec,
 } from "./geometry.ts";
-import type { Spectrum } from "./intensity.ts";
+import type { ResolutionBroadening, Spectrum } from "./intensity.ts";
 import {
   bisectVector,
+  detector2DChiWindow,
+  detector2DTwoThetaWindow,
+  detectorDistanceMm,
   detectorWindowDeg,
   is1DAcquisition,
   is1DOmegaRsm,
+  is2DAcquisition,
+  is2DRsm,
+  isRsmMode,
   planSummary,
+  rsm2DPixelDeltaTwoTheta,
   rsmStepBounds,
   scanPoseAt,
   type Plan,
@@ -226,13 +233,50 @@ export function reflectionPose(
 
 export type QRows = Vec[][];
 const EMPTY_VEC: Vec[] = [];
+const EMPTY_REGIONS: Vec[][] = [];
 const maxColumns = 250,
   maxRows = 100;
 export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount = alignedMount) {
   const rows: QRows = [];
   const region: Vec[] = [];
+  const regions: Vec[][] = [];
   try {
     const summary = planSummary(plan);
+    if (is2DRsm(plan)) {
+      const dist = detectorDistanceMm(plan);
+      const wGamma = detector2DChiWindow(dist);
+      const edgeU = 25;
+      const edgeV = Math.min(summary.points, 25);
+      for (let band = 0; band < summary.bands; band++) {
+        // Guide centerline along 2θ/ω for each χ step.
+        const centerLine: Vec[] = [];
+        for (let i = 0; i < edgeV; i++) {
+          const x = summary.start + ((summary.end - summary.start) * i) / (edgeV - 1);
+          centerLine.push(geometry(scanPoseAt(plan, x, band, 0), wavelength, mount).q);
+        }
+        rows.push(centerLine);
+        // Closed fan sector polygon per χ step: start arc -> +Wγ/2 edge -> end arc -> -Wγ/2 edge.
+        const poly: Vec[] = [];
+        for (let j = 0; j < edgeU; j++) {
+          const gamma = -wGamma / 2 + (wGamma * j) / (edgeU - 1);
+          poly.push(geometry(scanPoseAt(plan, summary.start, band, gamma), wavelength, mount).q);
+        }
+        for (let i = 1; i < edgeV; i++) {
+          const x = summary.start + ((summary.end - summary.start) * i) / (edgeV - 1);
+          poly.push(geometry(scanPoseAt(plan, x, band, wGamma / 2), wavelength, mount).q);
+        }
+        for (let j = edgeU - 2; j >= 0; j--) {
+          const gamma = -wGamma / 2 + (wGamma * j) / (edgeU - 1);
+          poly.push(geometry(scanPoseAt(plan, summary.end, band, gamma), wavelength, mount).q);
+        }
+        for (let i = edgeV - 2; i >= 1; i--) {
+          const x = summary.start + ((summary.end - summary.start) * i) / (edgeV - 1);
+          poly.push(geometry(scanPoseAt(plan, x, band, -wGamma / 2), wavelength, mount).q);
+        }
+        regions.push(poly);
+      }
+      return { rows, region: regions[0] ?? EMPTY_VEC, regions, error: "" };
+    }
     if (is1DOmegaRsm(plan)) {
       const bounds = rsmStepBounds(plan);
       const min2t = bounds.min;
@@ -275,7 +319,8 @@ export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount 
         const omega = summary.start + ((summary.end - summary.start) * i) / (edgeV - 1);
         region.push(geometry(poseAt(omega, min2t), wavelength, mount).q);
       }
-      return { rows, region, error: "" };
+      if (region.length >= 3) regions.push(region);
+      return { rows, region, regions, error: "" };
     }
     const count = Math.min(summary.rows, maxRows);
     for (let i = 0; i < count; i++) {
@@ -293,22 +338,27 @@ export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount 
       }
       rows.push(line);
     }
-    if (plan.mode === "rsm" && rows.length >= 2) {
+    if (isRsmMode(plan.mode) && rows.length >= 2) {
       const firstRow = rows[0];
       const lastRow = rows[rows.length - 1];
       for (const q of firstRow) region.push(q);
       for (let i = 1; i < rows.length; i++) region.push(rows[i][rows[i].length - 1]);
       for (let j = lastRow.length - 2; j >= 0; j--) region.push(lastRow[j]);
       for (let i = rows.length - 2; i >= 1; i--) region.push(rows[i][0]);
+      if (region.length >= 3) regions.push(region);
     }
-    return { rows, region, error: "" };
+    return { rows, region, regions, error: "" };
   } catch (e) {
-    return { rows: [], region: [], error: e instanceof Error ? e.message : String(e) };
+    return {
+      rows: [],
+      region: EMPTY_VEC,
+      regions: EMPTY_REGIONS,
+      error: e instanceof Error ? e.message : String(e),
+    };
   }
 }
 
-/** Build the closed boundary polygon of completed multi-row measured RSM traces. */
-export function measuredRegion(rows: QRows): Vec[] {
+function boundaryPolygon(rows: QRows): Vec[] {
   if (rows.length < 2) return EMPTY_VEC;
   const expected = rows[0].length;
   if (expected < 2) return EMPTY_VEC;
@@ -325,13 +375,62 @@ export function measuredRegion(rows: QRows): Vec[] {
   return region;
 }
 
-/** Instantaneous Ewald-sphere arc seen by the 1D detector aperture at the given pose. */
+/**
+ * Build closed boundary polygons for measured multi-row RSM traces.
+ * When `rowsPerBand` is provided (multi-band 1D ω-RSM or multi-χ 2D RSM), each
+ * contiguous band is closed independently to avoid diagonal jump artifacts.
+ */
+export function measuredRegions(rows: QRows, rowsPerBand?: number): Vec[][] {
+  if (rows.length < 2) return EMPTY_REGIONS;
+  if (!rowsPerBand || rowsPerBand < 2 || rows.length <= rowsPerBand) {
+    const poly = boundaryPolygon(rows);
+    return poly.length >= 3 ? [poly] : EMPTY_REGIONS;
+  }
+  const polys: Vec[][] = [];
+  for (let start = 0; start < rows.length; start += rowsPerBand) {
+    const poly = boundaryPolygon(rows.slice(start, start + rowsPerBand));
+    if (poly.length >= 3) polys.push(poly);
+  }
+  return polys.length ? polys : EMPTY_REGIONS;
+}
+
+/** Build the closed boundary polygon of completed multi-row measured RSM traces. */
+export function measuredRegion(rows: QRows): Vec[] {
+  return boundaryPolygon(rows);
+}
+
+/** Instantaneous Ewald-sphere arc seen by the 1D or 2D detector aperture at the given pose. */
 export function detectorArc(
   pose: Pose,
-  plan: Pick<Plan, "acquisition" | "detectorWindow">,
+  plan: Pick<Plan, "acquisition" | "detectorWindow" | "detectorDistance">,
   wavelength: number,
   mount: SampleMount = alignedMount,
 ): Vec[] {
+  if (is2DAcquisition(plan.acquisition)) {
+    const dist = detectorDistanceMm(plan);
+    const wGamma = detector2DChiWindow(dist);
+    const w2t = detector2DTwoThetaWindow(dist);
+    if (!Number.isFinite(wGamma) || wGamma <= 0) return EMPTY_VEC;
+    const steps = 32;
+    const arc: Vec[] = [];
+    const thetaDNominal = pose.twoTheta - pose.omega;
+    for (let i = 0; i <= steps; i++) {
+      const gamma = -wGamma / 2 + (wGamma * i) / steps;
+      const delta2t = rsm2DPixelDeltaTwoTheta(pose.omega, thetaDNominal, gamma, w2t);
+      const p: Pose = {
+        ...pose,
+        twoTheta: pose.twoTheta + delta2t,
+        twoThetaChi: gamma,
+      };
+      try {
+        validatePose(p);
+      } catch {
+        continue;
+      }
+      arc.push(geometry(p, wavelength, mount).q);
+    }
+    return arc.length ? arc : EMPTY_VEC;
+  }
   if (!is1DAcquisition(plan.acquisition)) return EMPTY_VEC;
   const w = detectorWindowDeg(plan);
   if (!Number.isFinite(w) || w <= 0) return EMPTY_VEC;
@@ -356,10 +455,14 @@ export function axisTrace(plan: Plan, wavelength: number, mount: SampleMount = a
   const values = Array.from({ length: 181 }, (_, i) => min + ((max - min) * i) / 180);
   values.push(plan.base[plan.axis]); // Retain the current coordinate in a very narrow valid interval.
   let line: Vec[] = [];
+  const centerRow = is2DRsm(plan)
+    ? 0
+    : isRsmMode(plan.mode)
+      ? (plan.rows - 1) / 2
+      : 0;
   for (const x of values.sort((a, b) => a - b)) {
     try {
-      const row = plan.mode === "rsm" ? (plan.rows - 1) / 2 : 0;
-      const p = scanPoseAt(plan, x, row);
+      const p = scanPoseAt(plan, x, centerRow);
       line.push(geometry(p, wavelength, mount).q);
     } catch {
       if (line.length) rows.push(line);
@@ -387,14 +490,21 @@ export function measuredTrace(points: ScanPoint[], wavelength: number): QRows {
   return rows;
 }
 
-export type Projection = "radial" | "xy" | "xz";
+export type Projection = "radial" | "xy" | "xz" | "yz";
 export const projectionAxes = {
   radial: ["Q∥", "Qz"],
   xy: ["Qx", "Qy"],
   xz: ["Qx", "Qz"],
+  yz: ["Qy", "Qz"],
 };
 export function projectQ([x, y, z]: Vec, plane: Projection): [number, number] {
-  return plane === "radial" ? [Math.hypot(x, y), z] : plane === "xy" ? [x, y] : [x, z];
+  return plane === "radial"
+    ? [Math.hypot(x, y), z]
+    : plane === "xy"
+      ? [x, y]
+      : plane === "yz"
+        ? [y, z]
+        : [x, z];
 }
 
 export type MapBounds = { xmin: number; xmax: number; ymin: number; ymax: number };
@@ -411,11 +521,12 @@ export const LIVE_SLICE_TOLERANCE = 0.06;
 
 /**
  * Orthogonal distance (Å⁻¹) from the active optical scattering plane in laboratory
- * coordinates: Qy = 0 for out-of-plane sections (xz, out-of-plane radial) and
- * Qz = 0 for in-plane sections (xy, in-plane radial).
+ * coordinates: Qy = 0 for out-of-plane coplanar sections (xz, out-of-plane radial),
+ * Qx = 0 for skew χ-tilt sections (yz), and Qz = 0 for in-plane sections (xy, in-plane radial).
  */
 export function opticalPlaneDistance(qLab: Vec, plane: Projection, inPlaneOptics = false): number {
   if (plane === "xy" || (plane === "radial" && inPlaneOptics)) return Math.abs(qLab[2]);
+  if (plane === "yz") return Math.abs(qLab[0]);
   return Math.abs(qLab[1]);
 }
 
@@ -430,7 +541,8 @@ export function isOnOpticalPlane(
 
 /**
  * Whether a specimen-frame reciprocal vector lies on the displayed 2D section:
- * |Qy| <= tolerance for Qx–Qz, |Qz| <= tolerance for Qx–Qy, and all azimuths for Q∥–Qz.
+ * |Qy| <= tolerance for Qx–Qz, |Qx| <= tolerance for Qy–Qz, |Qz| <= tolerance for Qx–Qy,
+ * and all azimuths for Q∥–Qz.
  */
 export function isOnSampleSection(
   q: Vec,
@@ -438,6 +550,7 @@ export function isOnSampleSection(
   tolerance = LIVE_SLICE_TOLERANCE,
 ): boolean {
   if (plane === "xz") return Math.abs(q[1]) <= tolerance;
+  if (plane === "yz") return Math.abs(q[0]) <= tolerance;
   if (plane === "xy") return Math.abs(q[2]) <= tolerance;
   return true;
 }
@@ -466,10 +579,16 @@ export function identifyPeak(
   point: ScanPoint,
   sample: Sample,
   spectrum: Spectrum,
+  broadening?: ResolutionBroadening,
 ): IdentifiedPeak | undefined {
   if (point.alpha <= 0 || point.beta < -0.05 || point.rate < 15) return undefined;
   const grazing = Math.abs(point.pose.twoThetaChi) > 1 && Math.abs(point.beta) < 1;
-  const sigmaZ = grazing ? 0.035 : 0.0025;
+  const sigmaT = broadening ? Math.max(0.006, broadening.transverse) : 0.006;
+  const sigmaZ = broadening
+    ? Math.max(grazing ? 0.035 : 0.0025, broadening.axial)
+    : grazing
+      ? 0.035
+      : 0.0025;
   const lines: readonly (readonly ["ka1" | "ka2", number, number])[] =
     spectrum === "doublet"
       ? [
@@ -477,17 +596,21 @@ export function identifyPeak(
           ["ka2", 1 / 3, K_ALPHA1 / K_ALPHA2],
         ]
       : [["ka1", 1, 1]];
+  const binSpan = broadening ? Math.max(1, Math.ceil((4 * sigmaT) / 0.1)) : 1;
   let best: IdentifiedPeak | undefined;
   for (const [line, weight, ratio] of lines) {
     const q = ratio === 1 ? point.q : scale(point.q, ratio);
-    for (const r of nearby(sample, q)) {
+    for (const r of nearby(sample, q, binSpan)) {
       const dx = q[0] - r.q[0],
         dy = q[1] - r.q[1],
         dz = q[2] - r.q[2];
-      const transverse = peakGaussian(Math.hypot(dx, dy), 0.006);
+      const transverse = peakGaussian(Math.hypot(dx, dy), sigmaT);
       if (transverse < 1e-6) continue;
-      let axial = peakGaussian(dz, sigmaZ);
-      if (r.thickness) {
+      let axial: number;
+      if (r.thickness && broadening) {
+        const sigmaEffZ = Math.hypot(sigmaZ, 2.36 / (r.thickness * 10));
+        axial = peakGaussian(dz, sigmaEffZ);
+      } else if (r.thickness) {
         if (Math.abs(dz) > Math.max(0.08, (2 * Math.PI) / (r.thickness * 10))) continue;
         const t = r.thickness * 10;
         const sinc2 = (v: number) => (Math.abs(v) < 1e-8 ? 1 : (Math.sin(v) / v) ** 2);
@@ -496,6 +619,8 @@ export function identifyPeak(
             2 * sinc2((dz * t) / 2) +
             sinc2(((dz + sigmaZ) * t) / 2)) /
           4;
+      } else {
+        axial = peakGaussian(dz, sigmaZ);
       }
       const contribution = weight * r.amplitude * axial * transverse;
       if (contribution >= 15 && (!best || contribution > best.contribution)) {

@@ -81,6 +81,7 @@
   font-size: 11px;
   color: var(--text);
   padding-bottom: 4px;
+  gap: 6px 12px;
 }
 .recip-paths input {
   accent-color: var(--science-blue);
