@@ -277,6 +277,25 @@ test("strained layers strain every domain coherently from its own in-plane spaci
   assert.deepEqual(layerStrainMetrics(withDomains), layerStrainMetrics(pto));
   // Builtin pseudocubic PTO: the a-domain (100) and c-domain (001) coincide on the surface normal.
   closeVec(reciprocalVector("PTO", [1, 0, 0], withDomains, 1), reciprocalVector("PTO", [0, 0, 1], withDomains));
+  // Structure-factor reuse keys by actual strained reciprocal metric (|Q| differs for (004) in c vs a1).
+  const pto0 = ptoStack(0);
+  const strainedCa = validateStack({
+    ...pto0,
+    layers: [{ ...pto0.layers[0], domains: caDomainSet({ builtin: "PTO" }) }, pto0.layers[1]],
+  });
+  const a1_004 = reflections(strainedCa).find(
+    (r) => r.phase === "PTO" && r.domain === 1 && r.hkl.join(",") === "0,0,4",
+  )!;
+  close(a1_004.fSquared, reflectionInfo(strainedCa, "PTO", [0, 0, 4], 1).fSquared, 1e-6);
+  // Non-primitive direction/normal indices like [200] or (002) reduce to primitive triplets for misfit.
+  const nonPrim = validateStack({
+    ...pto0,
+    layers: [
+      { ...pto0.layers[0], normal: [0, 0, 2], incident: [2, 0, 0] },
+      { ...pto0.layers[1], normal: [0, 0, 2], incident: [2, 0, 0] },
+    ],
+  });
+  assert.deepEqual(layerStrainMetrics(nonPrim), layerStrainMetrics(pto0));
 });
 
 test("c/a and quarter-turn helpers build physically consistent domain sets", () => {

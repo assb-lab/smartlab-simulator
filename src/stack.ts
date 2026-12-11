@@ -354,6 +354,22 @@ function gcd(a: number, b: number): number {
   while (b) [a, b] = [b, a % b];
   return a;
 }
+function primitiveTriplet([a, b, c]: Vec): Vec {
+  const g = gcd(gcd(a, b), c) || 1;
+  return [a / g, b / g, c / g];
+}
+function reciprocalMetricKey(basis: readonly Vec[]): string {
+  return [
+    dot(basis[0], basis[0]),
+    dot(basis[1], basis[1]),
+    dot(basis[2], basis[2]),
+    dot(basis[0], basis[1]),
+    dot(basis[0], basis[2]),
+    dot(basis[1], basis[2]),
+  ]
+    .map((v) => Math.round(v * 1e9))
+    .join(",");
+}
 /** Smallest integer triplet parallel to fractional coordinates `f`, if one exists with |index| ≤ maxIndex. */
 function integerDirection(f: Vec, maxIndex = 12): Vec | undefined {
   const largest = Math.max(...f.map(Math.abs));
@@ -459,7 +475,9 @@ export function compiledLayers(sample: Sample) {
   const cells = new Map<string, CifCrystal>();
   const substrateLayer = stack.layers[stack.layers.length - 1];
   const substrateCrystal = sourceCrystal(substrateLayer.source, cells);
-  const substrateInPlaneA = Math.hypot(...combineVec(substrateCrystal.direct, substrateLayer.incident));
+  const substrateInPlaneA = Math.hypot(
+    ...combineVec(substrateCrystal.direct, primitiveTriplet(substrateLayer.incident)),
+  );
 
   let candidateCount = 0,
     atomTerms = 0;
@@ -482,12 +500,15 @@ export function compiledLayers(sample: Sample) {
       let density = crystal.electronDensity;
       let grade: CompiledLayerGrade | undefined;
       let strainMetrics: LayerStrainMetrics | undefined;
-      let metricKey = "1,1";
+      let metricKey = "unstrained";
       if (layer.strain) {
-        // Biaxial strain is imposed in the sample frame of each domain: its own in-plane
-        // spacing along [uvw] and plane spacing of (hkl) set the coherent misfit.
-        const bulkInPlaneA = Math.hypot(...combineVec(crystal.direct, d.incident));
-        const bulkOutOfPlaneA = tau / Math.hypot(...combineVec(crystal.reciprocal, d.normal));
+        // Biaxial strain is imposed in the sample frame of each domain: its own primitive
+        // in-plane spacing along [uvw] and plane spacing of (hkl) set the coherent misfit.
+        const bulkInPlaneA = Math.hypot(
+          ...combineVec(crystal.direct, primitiveTriplet(d.incident)),
+        );
+        const bulkOutOfPlaneA =
+          tau / Math.hypot(...combineVec(crystal.reciprocal, primitiveTriplet(d.normal)));
         const misfit = layer.strain.misfit ?? (substrateInPlaneA - bulkInPlaneA) / bulkInPlaneA;
         const rTop = layer.strain.relaxation;
         const gradient = layer.strain.gradient ?? 0;
@@ -515,7 +536,7 @@ export function compiledLayers(sample: Sample) {
         const volScale = mid.sPar * mid.sPar * mid.sPerp;
         volume = crystal.volume * volScale;
         density = crystal.electronDensity / volScale;
-        metricKey = `${mid.sPar},${mid.sPerp}`;
+        metricKey = reciprocalMetricKey(basis);
         scaleBound = Math.max(scaleBound, bot.sPar, bot.sPerp, top.sPar, top.sPerp);
         const mosaicMaxDeg = layer.strain.mosaicMaxDeg ?? DEFAULT_MOSAIC_MAX_DEG;
         const mosaicMaxRad = (mosaicMaxDeg / 2.355) * (Math.PI / 180);
