@@ -1,4 +1,5 @@
 import { nearby, reflections, type Reflection, type Sample } from "./crystal.ts";
+import { compiledLayers, hasStrainedLayer } from "./stack.ts";
 import {
   alignedMount,
   asinDeg,
@@ -48,12 +49,60 @@ const presetColors: Record<string, string> = {
   Si: "#435ea5",
   STO: "#435ea5",
   SRO: "#b8480d",
+  PTO: "#b8480d",
   LCO: "#00798a",
 };
 export function phaseColor(sample: Sample, id: string) {
-  if (typeof sample === "string") return presetColors[id] ?? layerColors[0];
+  if (Object.hasOwn(presetColors, id)) return presetColors[id];
+  if (typeof sample === "string") return layerColors[0];
   const index = sample.layers.findIndex((layer) => layer.id === id);
   return layerColors[Math.max(index, 0) % layerColors.length];
+}
+export interface StrainGuide {
+  hklLabel: string;
+  subQ: [number, number];
+  coherentStart: [number, number];
+  coherentEnd: [number, number];
+  relaxStart: [number, number];
+  relaxEnd: [number, number];
+}
+/**
+ * For samples with a strained epitaxial layer, return coherent (R=0%, vertical Qx=const)
+ * and fully relaxed (R=100%, radial Qx/Qz=const) reference guide segments through the
+ * substrate's primary asymmetric reflection (e.g. 103).
+ */
+export function strainRelaxationGuide(sample: Sample, wavelength: number): StrainGuide | undefined {
+  if (!hasStrainedLayer(sample)) return undefined;
+  const layers = compiledLayers(sample);
+  const sub = layers[layers.length - 1];
+  if (!sub) return undefined;
+  const limit = qLimit(wavelength);
+  let best: { r: Reflection; score: number } | undefined;
+  for (const r of accessibleReflections(sample, wavelength)) {
+    if (r.phase !== sub.phase) continue;
+    const [qx, qy, qz] = r.q;
+    if (qx < 0.5 || Math.abs(qy) > 1e-4 || qz < 1) continue;
+    if (coplanarBlind(qx, qz, wavelength)) continue;
+    const is103 = r.hkl[0] === 1 && r.hkl[1] === 0 && r.hkl[2] === 3;
+    const score = (is103 ? 100 : 0) + Math.log10(1 + r.amplitude);
+    if (!best || score > best.score) best = { r, score };
+  }
+  if (!best) return undefined;
+  const qx = best.r.q[0],
+    qz = best.r.q[2];
+  const qMag = Math.hypot(qx, qz);
+  const zLow = Math.max(0.2, qz * 0.78);
+  const zHigh = Math.min(Math.sqrt(Math.max(0, limit * limit - qx * qx)), qz * 1.12);
+  const sLow = 0.78;
+  const sHigh = Math.min(limit / qMag, 1.12);
+  return {
+    hklLabel: best.r.hkl.join(" "),
+    subQ: [qx, qz],
+    coherentStart: [qx, zLow],
+    coherentEnd: [qx, zHigh],
+    relaxStart: [qx * sLow, qz * sLow],
+    relaxEnd: [qx * sHigh, qz * sHigh],
+  };
 }
 export function accessibleReflections(sample: Sample, wavelength: number) {
   const limit = qLimit(wavelength);

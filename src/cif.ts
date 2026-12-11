@@ -224,8 +224,8 @@ export function orientedBasis(
     ey = unit(cross(ez, ex));
   return crystal.reciprocal.map((v) => [dot(v, ex), dot(v, ey), dot(v, ez)]) as Basis;
 }
-export function cifStructureFactor(crystal: CifCrystal, hkl: Vec) {
-  const g = combination(crystal.reciprocal, hkl),
+export function cifStructureFactor(crystal: CifCrystal, hkl: Vec, q?: Vec) {
+  const g = q ?? combination(crystal.reciprocal, hkl),
     s2 = dot(g, g) / (16 * Math.PI ** 2);
   const factors = new Map<string, number>();
   let real = 0,

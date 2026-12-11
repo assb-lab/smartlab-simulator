@@ -206,6 +206,51 @@
   font-size: 11px;
   margin-top: 12px;
 }
+.stack-strain {
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin: 12px 0 0;
+  background: var(--panel-tint);
+  display: grid;
+  gap: 8px;
+}
+.stack-strain legend {
+  font-size: 12px;
+  color: var(--science-blue);
+  font-weight: 700;
+  padding-inline: 4px;
+}
+.stack-strain-toggle {
+  display: flex !important;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  color: var(--text) !important;
+}
+.stack-strain-toggle input[type="checkbox"] {
+  width: auto;
+  min-height: auto;
+  padding: 0;
+  accent-color: var(--science-blue);
+}
+.stack-strain-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.stack-strain-slider {
+  min-height: auto !important;
+  padding: 0 !important;
+  accent-color: var(--science-blue);
+}
+.stack-strain-readout {
+  margin: 0;
+  font-size: 11px;
+  color: var(--science-blue);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
 .stack-error {
   color: #872e21;
   border-left: 3px solid #a04232;

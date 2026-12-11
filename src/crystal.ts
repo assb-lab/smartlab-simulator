@@ -44,6 +44,8 @@ export interface Reflection {
   amplitude: number;
   fSquared: number;
   thickness: number;
+  mosaicRad: number;
+  relaxation: number;
 }
 const presetCatalogs = new Map<string, Reflection[]>();
 const stackCatalogs = new WeakMap<FilmStack, Reflection[]>();
@@ -75,6 +77,8 @@ export function reflections(sample: Sample) {
               amplitude,
               fSquared: f2,
               thickness: cr.thickness,
+              mosaicRad: cr.mosaicRad,
+              relaxation: cr.relaxation,
             });
         }
   }

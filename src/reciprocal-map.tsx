@@ -19,6 +19,7 @@ import {
   phaseColor,
   projectQ,
   projectionAxes,
+  strainRelaxationGuide,
   vectorColors,
   type MapBounds,
   type MapZoom,
@@ -545,6 +546,49 @@ export function ReciprocalProjection(props: {
     };
     for (const poly of plannedPolys) drawRegion(poly, "#1c31771c", "#1c3177", 1.9, [6, 3]);
     for (const poly of acquiredPolys) drawRegion(poly, "#b8480d1e", "#b8480d", 1.8, []);
+    const strainGuide =
+      props.frame === "sample" && (plane === "xz" || plane === "radial")
+        ? strainRelaxationGuide(props.sample, props.wavelength)
+        : undefined;
+    if (strainGuide) {
+      ctx.save();
+      ctx.lineWidth = 1.25;
+      // Coherent line (R = 0%, constant Qx)
+      ctx.strokeStyle = "#435ea5bb";
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(v.X(strainGuide.coherentStart[0]), v.Y(strainGuide.coherentStart[1]));
+      ctx.lineTo(v.X(strainGuide.coherentEnd[0]), v.Y(strainGuide.coherentEnd[1]));
+      ctx.stroke();
+      // Relaxation line (R = 100%, constant Qx / Qz)
+      ctx.strokeStyle = "#0d9488bb";
+      ctx.setLineDash([6, 3]);
+      ctx.beginPath();
+      ctx.moveTo(v.X(strainGuide.relaxStart[0]), v.Y(strainGuide.relaxStart[1]));
+      ctx.lineTo(v.X(strainGuide.relaxEnd[0]), v.Y(strainGuide.relaxEnd[1]));
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = "600 10px system-ui, sans-serif";
+      const plotRight = v.w - v.r;
+      const plotBottom = v.h - v.b;
+      const cohX = v.X(strainGuide.coherentStart[0]);
+      const cohY = v.Y(strainGuide.coherentStart[1]);
+      if (cohX > v.l + 8 && cohX < plotRight - 8 && cohY > v.t + 8 && cohY < plotBottom - 6) {
+        ctx.fillStyle = "#435ea5";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText("R=0% 歪み", cohX + 4, cohY - 12);
+      }
+      const relX = v.X(strainGuide.relaxStart[0]);
+      const relY = v.Y(strainGuide.relaxStart[1]);
+      if (relX > v.l + 20 && relX < plotRight - 8 && relY > v.t + 8 && relY < plotBottom - 6) {
+        ctx.fillStyle = "#0d9488";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "top";
+        ctx.fillText("R=100% 緩和", relX - 4, relY - 12);
+      }
+      ctx.restore();
+    }
     for (const [rows, color, width, dash] of [
       [props.axis, "#595959", 1.6, [4, 3]],
       [props.acquired, hasAcquiredRegion ? "#b8480d40" : "#b8480d", hasAcquiredRegion ? 0.85 : 2.6, []],

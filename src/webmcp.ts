@@ -54,7 +54,13 @@ import {
   type RsmScan,
   type Scan,
 } from "./scans.ts";
-import { phaseName, sampleName, samplePhases } from "./stack.ts";
+import {
+  layerStrainMetrics,
+  phaseName,
+  sampleName,
+  samplePhases,
+  type LayerStrain,
+} from "./stack.ts";
 import { halfCutZ, unalignedMount, unalignedStartPose } from "./workflow.ts";
 import type { View } from "./Instrument";
 
@@ -131,7 +137,8 @@ export interface WebMcpBridge {
     speed: number;
     view: View;
   };
-  setSample: (sample: "film" | "silicon") => void;
+  setSample: (sample: "film" | "silicon" | "pto") => void;
+  setStrain?: (patch: Partial<LayerStrain>) => void;
   setSpectrum: (spectrum: Spectrum) => void;
   setMount: (mount: SampleMount, moveTo?: Pose) => Promise<void>;
   setReturnToStart: (enabled: boolean) => void;
@@ -550,6 +557,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           returnToStart: { type: "boolean" },
           playbackSpeed: { type: "number" },
           view: { type: "string" },
+          strain: { type: "object" },
           plan: { type: "object" },
           scanCount: { type: "number" },
           currentScanIndex: { type: "number" },
@@ -563,6 +571,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         const g = geometry(st.pose, K_ALPHA1, st.mount);
         const rateCps = intensity(st.pose, st.sample, st.spectrum, st.plan.slit, st.mount);
         const train = mountedTrain(st.plan.optics);
+        const strain = layerStrainMetrics(st.sample);
         return {
           sample: sampleName(st.sample),
           phases: samplePhases(st.sample).map((p) => phaseName(st.sample, p)),
@@ -585,6 +594,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           returnToStart: st.returnToStart,
           playbackSpeed: st.speed,
           view: st.view,
+          ...(strain ? { strain } : {}),
           plan: serializePlan(st.plan),
           scanCount: st.scans.length,
           currentScanIndex: st.scanIndex,
@@ -785,11 +795,29 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
       name: "smartlab_set_sample_and_source",
       title: "試料・線源・マウント・表示設定の変更",
       description:
-        "Configure the specimen preset ('film' = LCO/SRO/STO thin film, 'silicon' = Si (100) wafer), X-ray source ('ka1' = monochromated Cu Kα₁, 'doublet' = Cu Kα₁+Kα₂), specimen mount ('aligned', 'unaligned' for alignment workflow, or custom z/rx/ry/miscutY), post-scan return-to-start toggle, playback speed, or 3D camera view.",
+        "Configure the specimen preset ('film' = LCO/SRO/STO thin film, 'pto' = PbTiO₃/SrTiO₃ (001) biaxial strain & relaxation model, 'silicon' = Si (100) wafer), lattice relaxation parameters (relaxation 0..1, poisson 0..0.49, mosaicMaxDeg 0..5), X-ray source ('ka1' = monochromated Cu Kα₁, 'doublet' = Cu Kα₁+Kα₂), specimen mount ('aligned', 'unaligned', or custom z/rx/ry/miscutY), post-scan return-to-start toggle, playback speed, or 3D camera view.",
       inputSchema: {
         type: "object",
         properties: {
-          sample: { type: "string", enum: ["film", "silicon"] },
+          sample: { type: "string", enum: ["film", "pto", "silicon"] },
+          relaxation: {
+            type: "number",
+            minimum: 0,
+            maximum: 1,
+            description: "Lattice relaxation degree R (0 = fully coherent to substrate, 1 = fully relaxed bulk).",
+          },
+          poisson: {
+            type: "number",
+            minimum: 0,
+            maximum: 0.49,
+            description: "Poisson's ratio ν for biaxial out-of-plane coupling.",
+          },
+          mosaicMaxDeg: {
+            type: "number",
+            minimum: 0,
+            maximum: 5,
+            description: "Maximum transverse mosaic broadening FWHM (deg) at R = 1.",
+          },
           spectrum: { type: "string", enum: ["ka1", "doublet"] },
           mountPreset: {
             type: "string",
@@ -823,6 +851,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           pose: { type: "object" },
           returnToStart: { type: "boolean" },
           view: { type: "string" },
+          strain: { type: "object" },
         },
         required: ["sample", "spectrum", "mount", "pose"],
       },
@@ -831,13 +860,44 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         checkNotAborted(options?.signal);
         assertAllowedKeys(
           input,
-          new Set(["sample", "spectrum", "mountPreset", "mount", "returnToStart", "playbackSpeed", "view"]),
+          new Set([
+            "sample",
+            "relaxation",
+            "poisson",
+            "mosaicMaxDeg",
+            "spectrum",
+            "mountPreset",
+            "mount",
+            "returnToStart",
+            "playbackSpeed",
+            "view",
+          ]),
           "試料・線源設定",
         );
         const initial = bridge.getState();
         if (initial.busy) throw Error("走査中は条件を変更できません。先に停止してください。");
         // Validate every argument before mutating any state so partial failures cannot occur.
-        const sampleChoice = readEnum(input, "sample", ["film", "silicon"] as const);
+        const sampleChoice = readEnum(input, "sample", ["film", "pto", "silicon"] as const);
+        const relaxation = readFiniteNumber(input, "relaxation");
+        const poisson = readFiniteNumber(input, "poisson");
+        const mosaicMaxDeg = readFiniteNumber(input, "mosaicMaxDeg");
+        if (relaxation !== undefined && (relaxation < 0 || relaxation > 1))
+          throw Error("relaxation は 0 ～ 1 の範囲で指定してください。");
+        if (poisson !== undefined && (poisson < 0 || poisson > 0.49))
+          throw Error("poisson は 0 ～ 0.49 の範囲で指定してください。");
+        if (mosaicMaxDeg !== undefined && (mosaicMaxDeg < 0 || mosaicMaxDeg > 5))
+          throw Error("mosaicMaxDeg は 0 ～ 5° の範囲で指定してください。");
+        const hasStrainPatch =
+          relaxation !== undefined || poisson !== undefined || mosaicMaxDeg !== undefined;
+        const willHaveStrain =
+          sampleChoice === "pto"
+            ? true
+            : sampleChoice === "film" || sampleChoice === "silicon"
+              ? false
+              : layerStrainMetrics(initial.sample) !== undefined;
+        if (hasStrainPatch && (!willHaveStrain || !bridge.setStrain)) {
+          throw Error("格子歪み・緩和パラメータは歪み設定のある試料（例: sample='pto'）でのみ変更できます。");
+        }
         const spectrumChoice = readEnum(input, "spectrum", ["ka1", "doublet"] as const);
         const mountPreset = readEnum(input, "mountPreset", ["aligned", "unaligned"] as const);
         if (mountPreset !== undefined && input.mount !== undefined) {
@@ -879,8 +939,22 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         const view = readEnum(input, "view", VIEW_KEYS);
 
         // Apply validated mutations. Only reset sample/mount when sample actually changes.
-        if (sampleChoice && initial.sample !== sampleChoice) {
+        const alreadySameSample =
+          sampleChoice === "pto"
+            ? typeof initial.sample === "object" &&
+              initial.sample.layers[0]?.id === "PTO" &&
+              initial.sample.layers[1]?.id === "STO" &&
+              initial.sample.layers.length === 2
+            : initial.sample === sampleChoice;
+        if (sampleChoice && !alreadySameSample) {
           bridge.setSample(sampleChoice);
+        }
+        if (hasStrainPatch && bridge.setStrain) {
+          bridge.setStrain({
+            ...(relaxation !== undefined ? { relaxation } : {}),
+            ...(poisson !== undefined ? { poisson } : {}),
+            ...(mosaicMaxDeg !== undefined ? { mosaicMaxDeg } : {}),
+          });
         }
         if (spectrumChoice) bridge.setSpectrum(spectrumChoice);
         if (mountPreset === "aligned") {
@@ -900,6 +974,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         if (playbackSpeed !== undefined) bridge.setPlaybackSpeed(playbackSpeed);
         if (view) bridge.setView(view);
         const st = bridge.getState();
+        const strain = layerStrainMetrics(st.sample);
         return {
           sample: sampleName(st.sample),
           spectrum: st.spectrum,
@@ -907,6 +982,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           pose: st.destination,
           returnToStart: st.returnToStart,
           view: st.view,
+          ...(strain ? { strain } : {}),
         };
       },
     },

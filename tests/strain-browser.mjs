@@ -1,0 +1,64 @@
+import assert from "node:assert/strict";
+import { expect } from "@playwright/test";
+
+/**
+ * Verify the PbTiO3 / SrTiO3 (001) lattice strain & relaxation workflow in Chromium:
+ * - Preset selection shows live relaxation slider & a∥ / c⊥ metrics
+ * - 0% -> 50% -> 100% updates strained lattice parameters and reciprocal-space map live
+ * - RSM mode automatically targets the (103) asymmetric reflection
+ * - Stack editor exposes per-layer strain / Poisson / mosaic settings cleanly
+ */
+export async function checkStrainRelaxation(page) {
+  await page.setViewportSize({ width: 1320, height: 960 });
+  await page.getByLabel("試料", { exact: true }).selectOption("pto");
+
+  const slider = page.getByLabel("格子緩和率 R", { exact: true });
+  await expect(slider).toBeVisible();
+  await expect(slider).toHaveValue("0");
+  const metrics = page.getByLabel("歪み格子定数", { exact: true });
+  await expect(metrics).toContainText("a∥ 3.905 Å");
+  await expect(metrics).toContainText("c⊥ 4.048 Å");
+
+  // Desktop 1280x720 must remain horizontally overflow-free even with the strain control visible.
+  await page.setViewportSize({ width: 1280, height: 720 });
+  assert.ok(
+    await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+    "1280x720 has no horizontal overflow with strain control visible",
+  );
+  await page.setViewportSize({ width: 1320, height: 960 });
+
+  // Switch relaxation to 50% and 100% via quick buttons and verify live metric updates.
+  await page.locator(".strain-presets").getByRole("button", { name: "50%" }).click();
+  await expect(slider).toHaveValue("50");
+  await expect(metrics).toContainText("a∥ 3.944 Å");
+  await expect(metrics).toContainText("c⊥ 4.015 Å");
+
+  await page.locator(".strain-presets").getByRole("button", { name: "100%" }).click();
+  await expect(slider).toHaveValue("100");
+  await expect(metrics).toContainText("a∥ 3.982 Å");
+  await expect(metrics).toContainText("c⊥ 3.982 Å");
+
+  // Switch to RSM mode and verify it frames the (103) asymmetric reflection (~73–78°).
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("rsm");
+  const startVal = Number(await page.getByLabel("2θ 開始 (°)", { exact: true }).inputValue());
+  const endVal = Number(await page.getByLabel("2θ 終了 (°)", { exact: true }).inputValue());
+  assert.ok(startVal < 74 && endVal > 77.5, `PTO RSM spans (103): ${startVal}..${endVal}`);
+
+  // Open Stack Editor and verify per-layer strain controls & live readout.
+  await page.getByRole("button", { name: "薄膜スタックを編集" }).click();
+  const dialog = page.locator("dialog.stack-editor");
+  await expect(dialog).toBeVisible();
+  const poissonInput = dialog.getByLabel("ポアソン比 ν", { exact: true });
+  await expect(poissonInput).toHaveValue("0.3");
+  await dialog.getByLabel("緩和率 R (%)", { exact: true }).fill("0");
+  await poissonInput.fill("0.4");
+  await expect(dialog.locator(".stack-strain-readout")).toContainText("a∥ = 3.905 Å");
+  await expect(dialog.locator(".stack-strain-readout")).toContainText("c⊥ = 4.085 Å");
+  await dialog.getByRole("button", { name: "スタックを適用" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(metrics).toContainText("c⊥ 4.085 Å");
+
+  // Restore default sample so subsequent checks start cleanly.
+  await page.getByLabel("試料", { exact: true }).selectOption("film");
+  await expect(slider).toHaveCount(0);
+}

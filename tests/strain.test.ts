@@ -1,0 +1,144 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { braggAngle, reciprocalVector } from "../src/crystal.ts";
+import { flat, K_ALPHA1 } from "../src/geometry.ts";
+import { strainRelaxationGuide } from "../src/reciprocal.ts";
+import { sampleArchive, sampleReader } from "../src/sample-session.ts";
+import { measure, peakWidth, planPoints, preset } from "../src/scans.ts";
+import {
+  hasStrainedLayer,
+  layerStrainMetrics,
+  ptoStack,
+  validateStack,
+  withLayerStrain,
+} from "../src/stack.ts";
+
+test("PbTiO3 / SrTiO3 (001) biaxial strain and lattice relaxation follow elasticity and RSM trajectories", () => {
+  const coherent = ptoStack(0, 0.3, 40, 0.35);
+  const partial = ptoStack(0.5, 0.3, 40, 0.35);
+  const relaxed = ptoStack(1, 0.3, 40, 0.35);
+
+  assert.equal(hasStrainedLayer(coherent), true);
+  assert.equal(hasStrainedLayer("film"), false);
+
+  const m0 = layerStrainMetrics(coherent)!;
+  const m5 = layerStrainMetrics(partial)!;
+  const m1 = layerStrainMetrics(relaxed)!;
+
+  // Coherent (R=0%): in-plane matches STO (3.905 Å), c-axis expands via Poisson's ratio ν=0.30.
+  assert.ok(Math.abs(m0.inPlaneA - 3.905) < 1e-6);
+  const expectedMisfit = (3.905 - 3.982) / 3.982;
+  const expectedEpsPerp = -((2 * 0.3) / (1 - 0.3)) * expectedMisfit;
+  assert.ok(Math.abs(m0.inPlaneStrain - expectedMisfit) < 1e-9);
+  assert.ok(Math.abs(m0.outOfPlaneStrain - expectedEpsPerp) < 1e-9);
+  assert.ok(Math.abs(m0.outOfPlaneA - 3.982 * (1 + expectedEpsPerp)) < 1e-6);
+
+  // Partial (R=50%): midpoint between coherent and bulk.
+  assert.ok(Math.abs(m5.inPlaneA - (3.905 + 3.982) / 2) < 1e-6);
+  assert.ok(m5.outOfPlaneA < m0.outOfPlaneA && m5.outOfPlaneA > m1.outOfPlaneA);
+
+  // Fully relaxed (R=100%): returns to bulk pseudocubic lattice (3.982 Å).
+  assert.ok(Math.abs(m1.inPlaneA - 3.982) < 1e-6);
+  assert.ok(Math.abs(m1.outOfPlaneA - 3.982) < 1e-6);
+  assert.ok(Math.abs(m1.inPlaneStrain) < 1e-12);
+  assert.ok(Math.abs(m1.outOfPlaneStrain) < 1e-12);
+
+  // Reciprocal-space (103) coordinates:
+  // R=0% aligns vertically with STO (103) (same Qx); R=100% lands on Qx/Qz = 1/3 relaxation line.
+  const qSto103 = reciprocalVector("STO", [1, 0, 3], coherent);
+  const qPto0 = reciprocalVector("PTO", [1, 0, 3], coherent);
+  const qPto5 = reciprocalVector("PTO", [1, 0, 3], partial);
+  const qPto1 = reciprocalVector("PTO", [1, 0, 3], relaxed);
+
+  assert.ok(Math.abs(qPto0[0] - qSto103[0]) < 1e-6, "coherent PTO (103) shares Qx with STO (103)");
+  assert.ok(qPto0[2] < qPto5[2] && qPto5[2] < qPto1[2] && qPto1[2] < qSto103[2]);
+  assert.ok(qPto1[0] < qPto5[0] && qPto5[0] < qPto0[0]);
+  assert.ok(Math.abs(qPto1[0] / qPto1[2] - 1 / 3) < 1e-6, "relaxed PTO (103) lies on Qx/Qz = 1/3");
+
+  // (002) Bragg angle shifts upward as c contracts during relaxation.
+  const tth0 = braggAngle("PTO", [0, 0, 2], K_ALPHA1, coherent);
+  const tth1 = braggAngle("PTO", [0, 0, 2], K_ALPHA1, relaxed);
+  assert.ok(tth1 - tth0 > 0.6 && tth1 - tth0 < 1.0);
+
+  // Higher Poisson's ratio produces larger out-of-plane expansion under compressive strain.
+  const highNu = withLayerStrain(coherent, "PTO", { poisson: 0.4 });
+  assert.ok(layerStrainMetrics(highNu)!.outOfPlaneA > m0.outOfPlaneA);
+});
+
+test("Relaxation-induced dislocation mosaicity broadens omega rocking curve while conserving integrated area", () => {
+  const measureRocking = (relaxation: number) => {
+    const sample = ptoStack(relaxation, 0.3, 40, 0.4);
+    const twoTheta = braggAngle("PTO", [0, 0, 2], K_ALPHA1, sample);
+    const omega0 = twoTheta / 2;
+    const base = { ...flat, twoTheta, omega: omega0 };
+    const plan = {
+      ...preset("rocking", sample, base),
+      base,
+      range: "relative" as const,
+      start: -0.8,
+      end: 0.8,
+      step: 0.005,
+      points: 321,
+    };
+    const data = planPoints(plan).map((pt) => measure(pt, sample, "ka1", plan.slit));
+    const peak = peakWidth(data);
+    assert.ok(peak && peak.width !== undefined, "rocking curve should have a clear peak");
+    const area = data.reduce((sum, pt) => sum + Math.max(0, pt.rate - 2), 0) * 0.005;
+    return { fwhm: peak.width, rate: peak.rate, area };
+  };
+
+  const r0 = measureRocking(0);
+  const r50 = measureRocking(0.5);
+  const r100 = measureRocking(1.0);
+
+  assert.ok(r50.fwhm > r0.fwhm, `R=50% FWHM (${r50.fwhm}) > R=0% (${r0.fwhm})`);
+  assert.ok(r100.fwhm > r50.fwhm, `R=100% FWHM (${r100.fwhm}) > R=50% (${r50.fwhm})`);
+  assert.ok(r100.rate < r0.rate, "broader mosaic peak has lower maximum cps");
+  const areaRatio = r100.area / r0.area;
+  assert.ok(areaRatio > 0.8 && areaRatio < 1.25, `integrated rocking area stays conserved (${areaRatio})`);
+});
+
+test("RSM preset & guide lines for PTO/STO (001) target (103), and strain settings validate & round-trip in sessions", () => {
+  const sample = ptoStack(0.25, 0.32, 50, 0.4);
+  const rsmPlan = preset("rsm", sample, flat);
+  assert.ok(rsmPlan.start < 74 && rsmPlan.end > 77.5, "RSM preset spans both PTO and STO (103)");
+
+  const guide = strainRelaxationGuide(sample, K_ALPHA1);
+  assert.ok(guide, "strainRelaxationGuide returns coherent and relaxation lines");
+  assert.equal(guide.hklLabel, "1 0 3");
+  assert.ok(Math.abs(guide.coherentStart[0] - guide.subQ[0]) < 1e-6);
+  assert.ok(Math.abs(guide.relaxEnd[0] / guide.relaxEnd[1] - guide.subQ[0] / guide.subQ[1]) < 1e-6);
+
+  // Session archive round-trip preserves layer.strain cleanly.
+  const archive = sampleArchive();
+  const ref = archive.reference(sample);
+  const read = sampleReader(2, JSON.parse(JSON.stringify(archive.stacks)));
+  const restored = read(ref);
+  assert.equal(typeof restored, "object");
+  const restoredMetrics = layerStrainMetrics(restored)!;
+  assert.ok(Math.abs(restoredMetrics.relaxation - 0.25) < 1e-9);
+  assert.ok(Math.abs(restoredMetrics.poisson - 0.32) < 1e-9);
+  assert.ok(Math.abs(restoredMetrics.mosaicMaxDeg - 0.4) < 1e-9);
+
+  // Validation rejects strain on substrate or out-of-range parameters.
+  assert.throws(() =>
+    validateStack({
+      kind: "stack",
+      name: "Bad substrate strain",
+      layers: [
+        {
+          id: "STO",
+          name: "STO",
+          source: { builtin: "STO" },
+          normal: [0, 0, 1],
+          incident: [1, 0, 0],
+          thicknessNm: null,
+          strain: { relaxation: 0, poisson: 0.3 },
+        },
+      ],
+    }),
+  );
+  assert.throws(() => withLayerStrain(sample, "PTO", { relaxation: 1.5 }));
+  assert.throws(() => withLayerStrain(sample, "PTO", { poisson: 0.52 }));
+  assert.throws(() => withLayerStrain(sample, "PTO", { mosaicMaxDeg: 6 }));
+});

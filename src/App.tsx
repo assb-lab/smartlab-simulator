@@ -14,7 +14,17 @@ import {
   validatePose,
 } from "./geometry.ts";
 import { braggAngle, hklAt, reflectionInfo, type Phase, type Sample } from "./crystal.ts";
-import { defaultStack, phaseName, sampleName, samplePhases, type FilmStack } from "./stack.ts";
+import {
+  defaultStack,
+  layerStrainMetrics,
+  phaseName,
+  ptoStack,
+  sampleName,
+  samplePhases,
+  withLayerStrain,
+  type FilmStack,
+  type LayerStrain,
+} from "./stack.ts";
 import { sampleArchive, sampleReader } from "./sample-session.ts";
 import { StackEditor } from "./StackEditor";
 import cifNotice from "./cif-data/NOTICE.txt?raw";
@@ -79,6 +89,7 @@ const workspaceViews = {
 } as const;
 const samples = {
   film: "LiCoO₂ / SrRuO₃ / SrTiO₃ (100)",
+  pto: "PbTiO₃ / SrTiO₃ (001) 歪み・緩和",
   silicon: "Si (100) 単結晶",
 };
 const spectra: Record<Spectrum, string> = { ka1: "Cu Kα₁", doublet: "Cu Kα₁ + Kα₂" };
@@ -113,10 +124,12 @@ export function App() {
   const train = createMemo(() => mountedTrain(plan().optics));
   const [sample, setSample] = createSignal<Sample>("film");
   const [mount, setMount] = createSignal<SampleMount>(alignedMount);
+  const [ptoSample, setPtoSample] = createSignal<FilmStack>(ptoStack(0));
   const [customSample, setCustomSample] = createSignal<FilmStack>();
+  const activeStrain = createMemo(() => layerStrainMetrics(sample()));
   const recordedSample = createMemo(() => {
     const s = sample();
-    return typeof s === "object" && s !== customSample() ? s : undefined;
+    return typeof s === "object" && s !== customSample() && s !== ptoSample() ? s : undefined;
   });
   const [editing, setEditing] = createSignal<FilmStack>();
   const [spectrum, setSpectrum] = createSignal<Spectrum>("ka1");
@@ -286,11 +299,23 @@ export function App() {
     }
     setSample(s);
   }
-  function chooseSample(s: Sample) {
+  function chooseSample(s: Sample, options?: { isPto?: boolean }) {
     setMount(alignedMount);
     chooseMode(plan().mode, s);
-    if (typeof s === "object") setCustomSample(s);
+    if (typeof s === "object" && !options?.isPto) setCustomSample(s);
     activateSample(s);
+  }
+  function updateStrainLive(patch: Partial<LayerStrain>) {
+    flush();
+    if (busy()) return;
+    const cur = sample();
+    const metrics = activeStrain();
+    if (typeof cur !== "object" || !metrics)
+      throw Error("現在の試料には格子歪み・緩和設定を持つ層がありません。");
+    const next = withLayerStrain(cur, metrics.layerId, patch);
+    if (cur === ptoSample()) setPtoSample(next);
+    else if (cur === customSample()) setCustomSample(next);
+    setSample(next);
   }
   function preparePlan(next: Plan) {
     setPlan(next);
@@ -779,7 +804,11 @@ export function App() {
         view: view(),
       };
     },
-    setSample: (s) => chooseSample(s),
+    setSample: (s) => {
+      if (s === "pto") chooseSample(ptoSample(), { isPto: true });
+      else chooseSample(s);
+    },
+    setStrain: (patch) => updateStrainLive(patch),
     setSpectrum: (sp) => setSpectrum(sp),
     setMount: async (nextMount, targetPose) => {
       setMount(nextMount);
@@ -1120,13 +1149,19 @@ export function App() {
                     value={
                       recordedSample()
                         ? "recorded"
-                        : typeof sample() === "object"
-                          ? "custom"
-                          : String(sample())
+                        : sample() === ptoSample()
+                          ? "pto"
+                          : typeof sample() === "object"
+                            ? "custom"
+                            : String(sample())
                     }
                     onChange={(e) => {
                       const value = e.currentTarget.value;
                       if (value === "recorded") return;
+                      if (value === "pto") {
+                        attempt(() => chooseSample(ptoSample(), { isPto: true }));
+                        return;
+                      }
                       const s =
                         value === "custom"
                           ? customSample()
@@ -1147,6 +1182,55 @@ export function App() {
                     )}
                   </select>
                 </label>
+                {activeStrain() && (
+                  <div class="strain-control">
+                    <div class="strain-head">
+                      <label for="relaxation-slider">
+                        格子緩和率 R ({activeStrain()!.layerName})
+                      </label>
+                      <strong>{Math.round(activeStrain()!.relaxation * 100)}%</strong>
+                    </div>
+                    <div class="strain-slider-row">
+                      <input
+                        id="relaxation-slider"
+                        aria-label="格子緩和率 R"
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        value={Math.round(activeStrain()!.relaxation * 100)}
+                        onInput={(e) =>
+                          attempt(() =>
+                            updateStrainLive({ relaxation: e.currentTarget.valueAsNumber / 100 }),
+                          )
+                        }
+                      />
+                      <div class="strain-presets">
+                        {[0, 50, 100].map((pct) => (
+                          <button
+                            type="button"
+                            class={
+                              Math.round(activeStrain()!.relaxation * 100) === pct ? "active" : ""
+                            }
+                            onClick={() =>
+                              attempt(() => updateStrainLive({ relaxation: pct / 100 }))
+                            }
+                          >
+                            {pct}%
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <output class="strain-metrics" aria-label="歪み格子定数">
+                      a∥ {activeStrain()!.inPlaneA.toFixed(3)} Å (
+                      {(activeStrain()!.inPlaneStrain * 100).toFixed(2)}%) · c⊥{" "}
+                      {activeStrain()!.outOfPlaneA.toFixed(3)} Å (
+                      {(activeStrain()!.outOfPlaneStrain * 100 >= 0 ? "+" : "") +
+                        (activeStrain()!.outOfPlaneStrain * 100).toFixed(2)}
+                      %)
+                    </output>
+                  </div>
+                )}
                 <button class="secondary stack-open" onClick={editSample}>
                   薄膜スタックを編集
                 </button>
@@ -1737,12 +1821,15 @@ export function App() {
             Cu Kα₁ は 1.540593 Å、Kα₂ は 1.544427 Å。二重線は強度比 2:1、Q と HKL は Kα₁
             基準です。回折は運動学的モデル、反射率は Parratt 法、計数は相対的な模擬 cps です。
           </p>
-          <h3>薄膜スタックと CIF</h3>
+          <h3>薄膜スタックと CIF・格子歪み緩和</h3>
           <p>
             各層の面法線を (hkl)、面内の入射方向を [uvw] で指定します。CIF
-            の占有率と等方性変位を含む
-            構造因子から層ごとの回折強度を求め、層間は非干渉和で合成します。XRR
-            は界面の多重反射を含み、 CIF から追加した層の吸収係数は 0 として計算します。
+            の占有率と等方性変位を含む構造因子から層ごとの回折強度を求め、層間は非干渉和で合成します。
+            二軸格子歪み・緩和モデルでは、基板との面内ミスマッチ ε₀ と緩和率 R（0–100%）から面内歪み
+            ε∥ = (1 − R)ε₀ とポアソン弾性による面外歪み ε⊥ = −(2ν/(1 − ν))ε∥
+            を計算し、緩和の進行に応じた転位モザイク広がり（ω 方向）とラウエフリンジ減衰を反映します。
+            プリセット「PbTiO₃ / SrTiO₃ (001)」では PbTiO₃ の擬立方晶等価体積基準（a_pc = 3.982 Å,
+            ν = 0.30）と SrTiO₃（3.905 Å）を用い、RSM (103) の完全歪み線から完全緩和線への移動を再現します。
           </p>
           <h3>WebMCP（AI エージェント連携）</h3>
           <p>

@@ -11,8 +11,8 @@ interface Crystal {
   domains: number;
   thickness: number;
 }
-const perovskite = (b: "Ru" | "Ti"): Atom[] => [
-  ["Sr", 0, 0, 0],
+const perovskite = (a: "Sr" | "Pb", b: "Ru" | "Ti"): Atom[] => [
+  [a, 0, 0, 0],
   [b, 0.5, 0.5, 0.5],
   ["O", 0.5, 0.5, 0],
   ["O", 0.5, 0, 0.5],
@@ -63,7 +63,7 @@ export const crystals: Record<BuiltinPhase, Crystal> = {
   STO: {
     phase: "STO",
     basis: perovBasis(3.905, 3.905, 3.905),
-    atoms: perovskite("Ti"),
+    atoms: perovskite("Sr", "Ti"),
     volume: 3.905 ** 3,
     domains: 1,
     thickness: 0,
@@ -71,10 +71,19 @@ export const crystals: Record<BuiltinPhase, Crystal> = {
   SRO: {
     phase: "SRO",
     basis: perovBasis(3.94, 3.905, 3.905),
-    atoms: perovskite("Ru"),
+    atoms: perovskite("Sr", "Ru"),
     volume: 3.94 * 3.905 ** 2,
     domains: 4,
     thickness: 25,
+  },
+  PTO: {
+    phase: "PTO",
+    // Volume-equivalent pseudocubic bulk reference of PbTiO3 (a_pc = (3.899^2 * 4.153)^(1/3) ≈ 3.982 Å).
+    basis: perovBasis(3.982, 3.982, 3.982),
+    atoms: perovskite("Pb", "Ti"),
+    volume: 3.982 ** 3,
+    domains: 1,
+    thickness: 40,
   },
   LCO: {
     phase: "LCO",

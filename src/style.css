@@ -913,6 +913,63 @@ dialog ul {
   justify-self: start;
   padding-block: 3px;
 }
+.strain-control {
+  display: grid;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: var(--panel-tint);
+}
+.strain-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+.strain-head label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--science-blue);
+}
+.strain-head strong {
+  font-size: 12px;
+  color: var(--science-blue);
+  font-variant-numeric: tabular-nums;
+}
+.strain-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.strain-slider-row input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--science-blue);
+}
+.strain-presets {
+  display: flex;
+  gap: 3px;
+}
+.strain-presets button {
+  padding: 1px 5px;
+  font-size: 10px;
+  line-height: 1.3;
+  border-radius: 4px;
+}
+.strain-presets button.active {
+  background: var(--science-blue);
+  border-color: var(--science-blue);
+  color: #fff;
+}
+.strain-metrics {
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
 .optics-condition {
   display: grid;
   grid-template-columns: minmax(0, 0.9fr) minmax(0, 1fr);

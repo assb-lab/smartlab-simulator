@@ -3,15 +3,19 @@ import { parseCrystalCif } from "./cif.ts";
 import type { Vec } from "./geometry.ts";
 import {
   builtinOrientation,
+  DEFAULT_MOSAIC_MAX_DEG,
+  DEFAULT_POISSON,
+  layerStrainMetrics,
   MAX_STACK_LAYERS,
   validateStack,
   type BuiltinPhase,
   type FilmLayer,
   type FilmStack,
+  type LayerStrain,
 } from "./stack.ts";
 import "./stack-editor.css";
 
-const materials: BuiltinPhase[] = ["LCO", "SRO", "STO", "Si"];
+const materials: BuiltinPhase[] = ["LCO", "SRO", "PTO", "STO", "Si"];
 
 export function StackEditor(props: {
   initial: FilmStack;
@@ -25,6 +29,22 @@ export function StackEditor(props: {
   const index = () => draft().layers.findIndex((entry) => entry.id === selected());
   const layer = () => draft().layers[index()];
   const substrate = () => layer().thicknessNm === null;
+  const strainPreview = () => {
+    if (substrate() || !layer().strain) return undefined;
+    try {
+      return layerStrainMetrics(validateStack(draft()), selected());
+    } catch {
+      return undefined;
+    }
+  };
+  function editStrain(patch: Partial<LayerStrain>) {
+    const cur = layer().strain ?? {
+      relaxation: 0,
+      poisson: DEFAULT_POISSON,
+      mosaicMaxDeg: DEFAULT_MOSAIC_MAX_DEG,
+    };
+    edit(selected(), { strain: { ...cur, ...patch } });
+  }
   let dialog!: HTMLDialogElement;
 
   let opener: HTMLElement | null = null;
@@ -326,6 +346,106 @@ export function StackEditor(props: {
               <p class="stack-note">
                 入射方向は直接格子の指数で指定します。面内方向の条件は hu + kv + lw = 0 です。
               </p>
+              {!substrate() && (
+                <fieldset class="stack-strain">
+                  <legend>格子歪み・緩和（二軸歪み＋ポアソン弾性）</legend>
+                  <label class="stack-strain-toggle">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(layer().strain)}
+                      onChange={(event) => {
+                        if (event.currentTarget.checked) {
+                          edit(selected(), {
+                            strain: {
+                              relaxation: 0,
+                              poisson: DEFAULT_POISSON,
+                              mosaicMaxDeg: DEFAULT_MOSAIC_MAX_DEG,
+                            },
+                          });
+                        } else {
+                          edit(selected(), { strain: undefined });
+                        }
+                      }}
+                    />
+                    基板に対する格子歪み・緩和を有効にする
+                  </label>
+                  {layer().strain && (
+                    <>
+                      <div class="stack-strain-grid">
+                        <label>
+                          緩和率 R (%)
+                          <input
+                            aria-label="緩和率 R (%)"
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="1"
+                            value={Number((layer().strain!.relaxation * 100).toFixed(1))}
+                            onInput={(event) => {
+                              const pct = event.currentTarget.valueAsNumber;
+                              if (Number.isFinite(pct)) {
+                                editStrain({ relaxation: Math.max(0, Math.min(1, pct / 100)) });
+                              }
+                            }}
+                          />
+                        </label>
+                        <label>
+                          ポアソン比 ν
+                          <input
+                            aria-label="ポアソン比 ν"
+                            type="number"
+                            min="0"
+                            max="0.49"
+                            step="0.01"
+                            value={layer().strain!.poisson}
+                            onInput={(event) => {
+                              const v = event.currentTarget.valueAsNumber;
+                              if (Number.isFinite(v)) editStrain({ poisson: v });
+                            }}
+                          />
+                        </label>
+                        <label>
+                          緩和モザイク最大幅 (°)
+                          <input
+                            aria-label="緩和モザイク最大幅"
+                            type="number"
+                            min="0"
+                            max="5"
+                            step="0.05"
+                            value={layer().strain!.mosaicMaxDeg ?? DEFAULT_MOSAIC_MAX_DEG}
+                            onInput={(event) => {
+                              const v = event.currentTarget.valueAsNumber;
+                              if (Number.isFinite(v)) editStrain({ mosaicMaxDeg: v });
+                            }}
+                          />
+                        </label>
+                      </div>
+                      <input
+                        class="stack-strain-slider"
+                        aria-label="緩和率スライダー"
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        value={Math.round(layer().strain!.relaxation * 100)}
+                        onInput={(event) =>
+                          editStrain({ relaxation: event.currentTarget.valueAsNumber / 100 })
+                        }
+                      />
+                      {strainPreview() && (
+                        <p class="stack-strain-readout">
+                          a∥ = {strainPreview()!.inPlaneA.toFixed(3)} Å（ε∥{" "}
+                          {(strainPreview()!.inPlaneStrain * 100).toFixed(2)}%）· c⊥ ={" "}
+                          {strainPreview()!.outOfPlaneA.toFixed(3)} Å（ε⊥{" "}
+                          {(strainPreview()!.outOfPlaneStrain * 100 >= 0 ? "+" : "") +
+                            (strainPreview()!.outOfPlaneStrain * 100).toFixed(2)}
+                          %）· Δω = {strainPreview()!.mosaicFwhmDeg.toFixed(2)}°
+                        </p>
+                      )}
+                    </>
+                  )}
+                </fieldset>
+              )}
             </section>
           </div>
           {error() && (

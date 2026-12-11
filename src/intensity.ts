@@ -96,11 +96,51 @@ function rate(
     : grazing
       ? 0.035
       : 0.0025;
-  const binSpan = broadening ? Math.max(1, Math.ceil((4 * sigmaT) / 0.1)) : 1;
+  const maxMosaicRad = compiledLayers(sample).reduce((m, l) => Math.max(m, l.mosaicRad), 0);
+  const maxMosaicQ = maxMosaicRad * Math.hypot(g.q[0], g.q[1], g.q[2]);
+  const binSpan =
+    broadening || maxMosaicQ > 0
+      ? Math.max(1, Math.ceil((4 * Math.hypot(sigmaT, maxMosaicQ)) / 0.1))
+      : 1;
   for (const r of nearby(sample, g.q, binSpan)) {
     const dx = g.q[0] - r.q[0],
       dy = g.q[1] - r.q[1],
       dz = g.q[2] - r.q[2];
+    if (r.mosaicRad > 0 || r.relaxation > 0) {
+      const qLen = Math.hypot(r.q[0], r.q[1], r.q[2]);
+      const ux = r.q[0] / qLen,
+        uy = r.q[1] / qLen,
+        uz = r.q[2] / qLen;
+      // Tilt mosaicity broadens tangentially (perpendicular to Q, i.e. along ω rocking);
+      // relaxation microstrain broadens radially along Q and smoothly damps coherent Laue fringes.
+      const qRad = dx * ux + dy * uy + dz * uz;
+      const qPerp = Math.hypot(dx - qRad * ux, dy - qRad * uy, dz - qRad * uz);
+      const sigmaAng = Math.hypot(sigmaT, qLen * r.mosaicRad);
+      const transverse = gaussian(qPerp, sigmaAng);
+      if (transverse < 1e-10) continue;
+      const sigmaMicro = 0.0012 * r.relaxation * qLen;
+      const sigmaRad = r.thickness
+        ? Math.hypot(sigmaZ, sigmaMicro, 2.36 / (r.thickness * 10))
+        : Math.hypot(sigmaZ, sigmaMicro);
+      let radial = gaussian(qRad, sigmaRad);
+      if (r.thickness && !broadening) {
+        const coh = Math.exp(-((r.relaxation / 0.35) ** 2));
+        if (coh > 1e-4) {
+          const t = r.thickness * 10;
+          const sinc2 = (q: number) => (Math.abs(q) < 1e-8 ? 1 : (Math.sin(q) / q) ** 2);
+          const laue =
+            (sinc2(((qRad - sigmaZ) * t) / 2) +
+              2 * sinc2((qRad * t) / 2) +
+              sinc2(((qRad + sigmaZ) * t) / 2)) /
+            4;
+          radial = coh * laue + (1 - coh) * radial;
+        }
+      }
+      // Conserve rocking-curve integrated intensity as dislocation mosaicity widens the peak.
+      const areaScale = sigmaT / sigmaAng;
+      diffracted += r.amplitude * areaScale * radial * transverse;
+      continue;
+    }
     const transverse = gaussian(Math.hypot(dx, dy), sigmaT);
     if (transverse < 1e-10) continue;
     let axial: number;

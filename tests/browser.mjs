@@ -2,6 +2,7 @@ import { canvasFrame } from "./canvas-frame.mjs";
 // Exercise the shipped HTML in Chromium, including local file access without a server.
 import { checkMapInteractions } from "./map-interactions.mjs";
 import { checkStackEditor } from "./stack-browser.mjs";
+import { checkStrainRelaxation } from "./strain-browser.mjs";
 import { checkWebMcp } from "./webmcp-browser.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -372,6 +373,7 @@ try {
   }
   assert.deepEqual(errors, []);
   await checkStackEditor(page);
+  await checkStrainRelaxation(page);
   await checkMapInteractions(page);
   await checkWebMcp(browser, url);
   assert.deepEqual(errors, []);

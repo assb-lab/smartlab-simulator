@@ -1,8 +1,37 @@
 import { builtinFactor, crystals } from "./builtin-crystals.ts";
 import { cifStructureFactor, orientedBasis, parseCrystalCif, type CifCrystal } from "./cif.ts";
-import { cross, dot, scale, type Vec } from "./geometry.ts";
+import { add, cross, dot, scale, type Vec } from "./geometry.ts";
 
-export type BuiltinPhase = "STO" | "SRO" | "LCO" | "Si";
+export type BuiltinPhase = "STO" | "SRO" | "LCO" | "PTO" | "Si";
+export const DEFAULT_POISSON = 0.3;
+export const DEFAULT_MOSAIC_MAX_DEG = 0.35;
+
+export interface LayerStrain {
+  /** Degree of lattice relaxation R in [0, 1]: 0 = fully coherent to substrate, 1 = fully relaxed bulk. */
+  relaxation: number;
+  /** Poisson's ratio ν in [0, 0.49]: ε⊥ = -(2ν / (1 - ν)) ε∥. */
+  poisson: number;
+  /** Optional explicit coherent in-plane misfit (a_sub - a_film0) / a_film0; auto-computed from substrate when omitted. */
+  misfit?: number;
+  /** Transverse mosaic FWHM (deg) at full relaxation R = 1 (default 0.35°). */
+  mosaicMaxDeg?: number;
+}
+export interface LayerStrainMetrics {
+  layerId: string;
+  layerName: string;
+  relaxation: number;
+  poisson: number;
+  mosaicMaxDeg: number;
+  mosaicFwhmDeg: number;
+  misfit: number;
+  inPlaneStrain: number;
+  outOfPlaneStrain: number;
+  substrateInPlaneA: number;
+  bulkInPlaneA: number;
+  inPlaneA: number;
+  bulkOutOfPlaneA: number;
+  outOfPlaneA: number;
+}
 export interface FilmLayer {
   id: string;
   name: string;
@@ -10,6 +39,7 @@ export interface FilmLayer {
   normal: Vec;
   incident: Vec;
   thicknessNm: number | null;
+  strain?: LayerStrain;
 }
 export interface FilmStack {
   kind: "stack";
@@ -24,6 +54,7 @@ const tau = 2 * Math.PI;
 export const catalogRadius = 8.2;
 
 export function builtinOrientation(key: BuiltinPhase): { normal: Vec; incident: Vec } {
+  if (key === "PTO") return { normal: [0, 0, 1], incident: [1, 0, 0] };
   return {
     normal: key === "LCO" ? [1, 0, 4] : [1, 0, 0],
     incident: key === "Si" ? [0, 1, -1] : [0, 1, 0],
@@ -38,6 +69,57 @@ export function defaultStack(): FilmStack {
     name: "LCO / SRO / STO",
     layers: [presetLayer("LCO", 80), presetLayer("SRO", 25), presetLayer("STO", null)],
   };
+}
+export function ptoStack(
+  relaxation = 0,
+  poisson = DEFAULT_POISSON,
+  thicknessNm = 40,
+  mosaicMaxDeg = DEFAULT_MOSAIC_MAX_DEG,
+): FilmStack {
+  return validateStack({
+    kind: "stack",
+    name: "PbTiO₃ / SrTiO₃ (001)",
+    layers: [
+      {
+        id: "PTO",
+        name: "PTO",
+        source: { builtin: "PTO" },
+        normal: [0, 0, 1],
+        incident: [1, 0, 0],
+        thicknessNm,
+        strain: { relaxation, poisson, mosaicMaxDeg },
+      },
+      {
+        id: "STO",
+        name: "STO",
+        source: { builtin: "STO" },
+        normal: [0, 0, 1],
+        incident: [1, 0, 0],
+        thicknessNm: null,
+      },
+    ],
+  });
+}
+export function withLayerStrain(
+  stack: FilmStack,
+  layerId: string,
+  patch: Partial<LayerStrain>,
+): FilmStack {
+  return validateStack({
+    ...stack,
+    layers: stack.layers.map((layer) => {
+      if (layer.id !== layerId) return layer;
+      const base: LayerStrain = layer.strain ?? {
+        relaxation: 0,
+        poisson: DEFAULT_POISSON,
+        mosaicMaxDeg: DEFAULT_MOSAIC_MAX_DEG,
+      };
+      return {
+        ...layer,
+        strain: { ...base, ...patch },
+      };
+    }),
+  });
 }
 const film = defaultStack();
 const silicon: FilmStack = { kind: "stack", name: "Si (100)", layers: [presetLayer("Si", null)] };
@@ -63,7 +145,16 @@ interface CompiledLayer {
   domains: number;
   density: number;
   absorption: number;
+  mosaicRad: number;
+  relaxation: number;
+  strainMetrics?: LayerStrainMetrics;
   factor: (hkl: Vec, q: Vec) => number;
+}
+function combineVec(vectors: Vec[], coeffs: Vec): Vec {
+  return add(
+    add(scale(vectors[0], coeffs[0]), scale(vectors[1], coeffs[1])),
+    scale(vectors[2], coeffs[2]),
+  );
 }
 function builtinCell(key: BuiltinPhase): CifCrystal {
   const crystal = crystals[key];
@@ -75,7 +166,7 @@ function builtinCell(key: BuiltinPhase): CifCrystal {
     volume: crystal.volume,
     direct: [scale(cross(b, c), factor), scale(cross(c, a), factor), scale(cross(a, b), factor)],
     reciprocal: [a, b, c],
-    electronDensity: { STO: 84, SRO: 106, LCO: 138, Si: 112 }[key] / crystal.volume,
+    electronDensity: { STO: 84, SRO: 106, LCO: 138, PTO: 128, Si: 112 }[key] / crystal.volume,
     atoms: crystal.atoms.map(([element, x, y, z]) => ({
       element,
       frac: [x, y, z],
@@ -90,19 +181,72 @@ export function compiledLayers(sample: Sample) {
   const known = compiled.get(stack);
   if (known) return known;
   const cells = new Map<string, CifCrystal>();
+  const resolveCrystal = (source: FilmLayer["source"]): CifCrystal => {
+    if ("cif" in source) {
+      const text = source.cif;
+      const hit = cells.get(text) ?? parseCrystalCif(text);
+      cells.set(text, hit);
+      return hit;
+    }
+    return builtinCell(source.builtin);
+  };
+  const substrateLayer = stack.layers[stack.layers.length - 1];
+  const substrateCrystal = resolveCrystal(substrateLayer.source);
+  const substrateInPlaneA = Math.hypot(...combineVec(substrateCrystal.direct, substrateLayer.incident));
+
   let candidateCount = 0,
     atomTerms = 0;
   const layers = stack.layers.map((layer) => {
     const builtin = "builtin" in layer.source ? layer.source.builtin : undefined;
-    let crystal: CifCrystal;
-    if ("cif" in layer.source) {
-      const text = layer.source.cif;
-      crystal = cells.get(text) ?? parseCrystalCif(text);
-      cells.set(text, crystal);
-    } else crystal = builtinCell(layer.source.builtin);
-    const basis = orientedBasis(crystal, layer.normal, layer.incident);
+    const crystal = resolveCrystal(layer.source);
+    let basis = orientedBasis(crystal, layer.normal, layer.incident);
+    let volume = crystal.volume;
+    let density = crystal.electronDensity;
+    let mosaicRad = 0;
+    let relaxation = 0;
+    let strainMetrics: LayerStrainMetrics | undefined;
+    let scaleBound = 1;
+    if (layer.strain) {
+      const bulkInPlaneA = Math.hypot(...combineVec(crystal.direct, layer.incident));
+      const bulkOutOfPlaneA = tau / Math.hypot(...combineVec(crystal.reciprocal, layer.normal));
+      const misfit =
+        layer.strain.misfit ?? (substrateInPlaneA - bulkInPlaneA) / bulkInPlaneA;
+      relaxation = layer.strain.relaxation;
+      const poisson = layer.strain.poisson;
+      const inPlaneStrain = (1 - relaxation) * misfit;
+      const outOfPlaneStrain = -((2 * poisson) / (1 - poisson)) * inPlaneStrain;
+      const sPar = 1 + inPlaneStrain;
+      const sPerp = 1 + outOfPlaneStrain;
+      if (!(sPar > 0.5 && sPar < 2 && sPerp > 0.5 && sPerp < 2)) {
+        throw Error("格子歪み量が有効範囲を超えています。ミスマッチまたはポアソン比を確認してください。");
+      }
+      basis = basis.map(([x, y, z]) => [x / sPar, y / sPar, z / sPerp]) as [Vec, Vec, Vec];
+      const volScale = sPar * sPar * sPerp;
+      volume = crystal.volume * volScale;
+      density = crystal.electronDensity / volScale;
+      scaleBound = Math.max(1, sPar, sPerp);
+      const mosaicMaxDeg = layer.strain.mosaicMaxDeg ?? DEFAULT_MOSAIC_MAX_DEG;
+      const mosaicFwhmDeg = mosaicMaxDeg * relaxation;
+      mosaicRad = (mosaicFwhmDeg / 2.355) * (Math.PI / 180);
+      strainMetrics = {
+        layerId: layer.id,
+        layerName: layer.name,
+        relaxation,
+        poisson,
+        mosaicMaxDeg,
+        mosaicFwhmDeg,
+        misfit,
+        inPlaneStrain,
+        outOfPlaneStrain,
+        substrateInPlaneA,
+        bulkInPlaneA,
+        inPlaneA: bulkInPlaneA * sPar,
+        bulkOutOfPlaneA,
+        outOfPlaneA: bulkOutOfPlaneA * sPerp,
+      };
+    }
     const limits = crystal.direct.map((v) =>
-      Math.floor((catalogRadius * Math.hypot(...v)) / tau + 1e-9),
+      Math.floor((catalogRadius * Math.hypot(...v) * scaleBound) / tau + 1e-9),
     ) as Vec;
     const box = limits.reduce((n, m) => n * (2 * m + 1), 1);
     const domains = builtin ? crystals[builtin].domains : 1;
@@ -116,21 +260,34 @@ export function compiledLayers(sample: Sample) {
       phase: layer.id,
       basis,
       limits,
-      volume: crystal.volume,
+      volume,
       thickness: layer.thicknessNm ?? 0,
       domains,
-      density: crystal.electronDensity,
+      density,
       absorption: builtin
-        ? { STO: 200000, SRO: 100000, LCO: 150000, Si: 650000 }[builtin]
+        ? { STO: 200000, SRO: 100000, LCO: 150000, PTO: 60000, Si: 650000 }[builtin]
         : Infinity,
+      mosaicRad,
+      relaxation,
+      strainMetrics,
       factor: (hkl: Vec, q: Vec) =>
         builtin
           ? builtinFactor(crystals[builtin], hkl, q)
-          : cifStructureFactor(crystal, hkl).squared,
+          : cifStructureFactor(crystal, hkl, q).squared,
     };
   });
   compiled.set(stack, layers);
   return layers;
+}
+export function layerStrainMetrics(sample: Sample, layerId?: string): LayerStrainMetrics | undefined {
+  const layers = compiledLayers(sample);
+  const target = layerId
+    ? layers.find((l) => l.phase === layerId)
+    : layers.find((l) => l.strainMetrics);
+  return target?.strainMetrics;
+}
+export function hasStrainedLayer(sample: Sample): boolean {
+  return compiledLayers(sample).some((l) => l.strainMetrics !== undefined);
 }
 
 function indexTriplet(value: unknown): Vec {
@@ -215,6 +372,34 @@ export function validateStack(value: unknown): FilmStack {
           !Number.isFinite((10 * t) ** 2)
     )
       throw Error("最後の層を半無限基板とし、上の各層には正の有限な膜厚（nm）を指定してください。");
+    let strain: LayerStrain | undefined;
+    if ("strain" in row && row.strain !== undefined) {
+      if (t === null) throw Error("基板層には格子歪み・緩和を設定できません。");
+      const raw = row.strain as Record<string, unknown>;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw))
+        throw Error("格子歪み・緩和の設定を確認してください。");
+      const r = raw.relaxation;
+      const p = raw.poisson;
+      if (typeof r !== "number" || !Number.isFinite(r) || r < 0 || r > 1)
+        throw Error("緩和率 R は 0 ～ 1（0 ～ 100%）で指定してください。");
+      if (typeof p !== "number" || !Number.isFinite(p) || p < 0 || p > 0.49)
+        throw Error("ポアソン比 ν は 0 ～ 0.49 の範囲で指定してください。");
+      const m = raw.misfit;
+      if (m !== undefined && (typeof m !== "number" || !Number.isFinite(m) || m < -0.25 || m > 0.25))
+        throw Error("格子ミスマッチは -25% ～ +25% の範囲で指定してください。");
+      const mosaic = raw.mosaicMaxDeg;
+      if (
+        mosaic !== undefined &&
+        (typeof mosaic !== "number" || !Number.isFinite(mosaic) || mosaic < 0 || mosaic > 5)
+      )
+        throw Error("緩和モザイク幅は 0 ～ 5° の範囲で指定してください。");
+      strain = {
+        relaxation: r,
+        poisson: p,
+        ...(m !== undefined ? { misfit: m } : {}),
+        ...(mosaic !== undefined ? { mosaicMaxDeg: mosaic } : {}),
+      };
+    }
     return {
       id: row.id,
       name: row.name.trim(),
@@ -222,6 +407,7 @@ export function validateStack(value: unknown): FilmStack {
       normal: indexTriplet(row.normal),
       incident: indexTriplet(row.incident),
       thicknessNm: t as number | null,
+      ...(strain ? { strain } : {}),
     };
   });
   const stack: FilmStack = { kind: "stack", name: value.name.trim(), layers };
@@ -231,6 +417,7 @@ export function validateStack(value: unknown): FilmStack {
     Object.freeze(layer.normal);
     Object.freeze(layer.incident);
     Object.freeze(layer.source);
+    if (layer.strain) Object.freeze(layer.strain);
     Object.freeze(layer);
   }
   Object.freeze(layers);
