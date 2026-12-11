@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from "solid-js";
-import { phaseName, type Sample } from "./stack.ts";
+import type { Sample } from "./stack.ts";
 import { type Reflection } from "./crystal.ts";
 import {
   applyRotation,
@@ -12,13 +12,15 @@ import {
 } from "./geometry.ts";
 import {
   braggTwoTheta,
+  domainColor,
   formatStructureFactor,
   isOnOpticalPlane,
   isOnSampleSection,
   LIVE_SLICE_TOLERANCE,
-  phaseColor,
   projectQ,
+  reflectionName,
   projectionAxes,
+  strainRelaxationGuide,
   vectorColors,
   type MapBounds,
   type MapZoom,
@@ -28,7 +30,7 @@ import {
 
 type Pixel = readonly [number, number];
 type MapHover =
-  | { kind: "reflection"; px: number; py: number; r: Reflection; q: Vec }
+  | { kind: "reflection"; px: number; py: number; r: Reflection; q: Vec; coincident: Reflection[] }
   | { kind: "coord"; px: number; py: number; x: number; y: number };
 
 const fmtQ = (n: number) => (Math.abs(n) < 0.0005 ? 0 : n).toFixed(3);
@@ -251,7 +253,7 @@ export function ReciprocalProjection(props: {
   const latticeEntries = createMemo(() =>
     props.lattice.map((r) => ({
       r,
-      color: phaseColor(props.sample, r.phase),
+      color: domainColor(props.sample, r.phase, r.domain),
       radius: Math.min(3.7, Math.max(1.5, 1.25 + 0.42 * Math.log10(1 + r.amplitude))),
     })),
   );
@@ -379,12 +381,33 @@ export function ReciprocalProjection(props: {
     ctx.beginPath();
     ctx.rect(v.X(v.xmin), v.Y(v.ymax), (v.xmax - v.xmin) * v.s, (v.ymax - v.ymin) * v.s);
     ctx.clip();
-    for (const { color, radius, xy } of projected()) {
-      ctx.fillStyle = color;
-      ctx.globalAlpha = 0.72;
-      ctx.beginPath();
-      ctx.arc(v.X(xy[0]), v.Y(xy[1]), radius, 0, Math.PI * 2);
-      ctx.fill();
+    for (const { r, color, radius, xy } of projected()) {
+      if (r.grade) {
+        const pBot = projectQ(r.grade.qBottom, props.plane);
+        const pTop = projectQ(r.grade.qTop, props.plane);
+        const x0 = v.X(pBot[0]),
+          y0 = v.Y(pBot[1]),
+          x1 = v.X(pTop[0]),
+          y1 = v.Y(pTop[1]);
+        const grad = ctx.createLinearGradient(x0, y0, x1, y1);
+        grad.addColorStop(0, color + "dd");
+        grad.addColorStop(1, color + "55");
+        ctx.save();
+        ctx.strokeStyle = grad;
+        ctx.lineCap = "round";
+        ctx.lineWidth = Math.max(3, radius * 2.1);
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.72;
+        ctx.beginPath();
+        ctx.arc(v.X(xy[0]), v.Y(xy[1]), radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     ctx.restore();
     return { canvas: base };
@@ -545,6 +568,49 @@ export function ReciprocalProjection(props: {
     };
     for (const poly of plannedPolys) drawRegion(poly, "#1c31771c", "#1c3177", 1.9, [6, 3]);
     for (const poly of acquiredPolys) drawRegion(poly, "#b8480d1e", "#b8480d", 1.8, []);
+    const strainGuide =
+      props.frame === "sample" && (plane === "xz" || plane === "radial")
+        ? strainRelaxationGuide(props.sample, props.wavelength)
+        : undefined;
+    if (strainGuide) {
+      ctx.save();
+      ctx.lineWidth = 1.25;
+      // Coherent line (R = 0%, constant Qx)
+      ctx.strokeStyle = "#435ea5bb";
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(v.X(strainGuide.coherentStart[0]), v.Y(strainGuide.coherentStart[1]));
+      ctx.lineTo(v.X(strainGuide.coherentEnd[0]), v.Y(strainGuide.coherentEnd[1]));
+      ctx.stroke();
+      // Relaxation line (R = 100%, constant Qx / Qz)
+      ctx.strokeStyle = "#0d9488bb";
+      ctx.setLineDash([6, 3]);
+      ctx.beginPath();
+      ctx.moveTo(v.X(strainGuide.relaxStart[0]), v.Y(strainGuide.relaxStart[1]));
+      ctx.lineTo(v.X(strainGuide.relaxEnd[0]), v.Y(strainGuide.relaxEnd[1]));
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = "600 10px system-ui, sans-serif";
+      const plotRight = v.w - v.r;
+      const plotBottom = v.h - v.b;
+      const cohX = v.X(strainGuide.coherentStart[0]);
+      const cohY = v.Y(strainGuide.coherentStart[1]);
+      if (cohX > v.l + 8 && cohX < plotRight - 8 && cohY > v.t + 8 && cohY < plotBottom - 6) {
+        ctx.fillStyle = "#435ea5";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText("R=0% 歪み", cohX + 4, cohY - 12);
+      }
+      const relX = v.X(strainGuide.relaxStart[0]);
+      const relY = v.Y(strainGuide.relaxStart[1]);
+      if (relX > v.l + 20 && relX < plotRight - 8 && relY > v.t + 8 && relY < plotBottom - 6) {
+        ctx.fillStyle = "#0d9488";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "top";
+        ctx.fillText("R=100% 緩和", relX - 4, relY - 12);
+      }
+      ctx.restore();
+    }
     for (const [rows, color, width, dash] of [
       [props.axis, "#595959", 1.6, [4, 3]],
       [props.acquired, hasAcquiredRegion ? "#b8480d40" : "#b8480d", hasAcquiredRegion ? 0.85 : 2.6, []],
@@ -646,8 +712,7 @@ export function ReciprocalProjection(props: {
         ctx.beginPath();
         ctx.arc(...p, 7, 0, 2 * Math.PI);
         ctx.stroke();
-        const label =
-          phaseName(props.sample, props.selected.phase) + " " + props.selected.hkl.join(" ");
+        const label = reflectionName(props.sample, props.selected, true);
         ctx.font = "600 11px system-ui, sans-serif";
         const width = ctx.measureText(label).width;
         const tx = p[0] + width + 13 > v.X(v.xmax) ? p[0] - width - 10 : p[0] + 10;
@@ -740,15 +805,16 @@ export function ReciprocalProjection(props: {
   function findReflection(
     [x, y]: Pixel,
     maxDistance = 12,
-  ): { r: Reflection; q: Vec } | undefined {
+  ): { r: Reflection; q: Vec; coincident: Reflection[] } | undefined {
     const v = viewport(),
       rot = rotation(),
       plane = props.plane,
       inPlane = Boolean(props.inPlaneOptics);
-    let best: { r: Reflection; q: Vec } | undefined,
+    let best: { r: Reflection; q: Vec; px: number; py: number } | undefined,
       min = maxDistance,
       depth = Infinity;
     const tq = props.triangle.q;
+    const candidates: { r: Reflection; px: number; py: number }[] = [];
     if (rot) {
       const checkZ = plane === "xy" || (plane === "radial" && inPlane);
       const checkX = plane === "yz";
@@ -780,28 +846,34 @@ export function ReciprocalProjection(props: {
         const py = plane === "xy" ? ly : lz;
         if (px < v.xmin || px > v.xmax || py < v.ymin || py > v.ymax) continue;
         const distance = Math.hypot(v.X(px) - x, v.Y(py) - y);
+        if (distance <= maxDistance + 1e-6) candidates.push({ r, px, py });
         if (distance > min + 1e-6) continue;
         const d = Math.hypot(lx - tq[0], ly - tq[1], lz - tq[2]);
         if (distance < min - 1e-6 || (Math.abs(distance - min) < 1e-6 && d < depth)) {
-          best = { r, q: [lx, ly, lz] };
+          best = { r, q: [lx, ly, lz], px, py };
           min = distance;
           depth = d;
         }
       }
-      return best;
-    }
-    for (const { r, xy } of projected()) {
-      if (xy[0] < v.xmin || xy[0] > v.xmax || xy[1] < v.ymin || xy[1] > v.ymax) continue;
-      const distance = Math.hypot(v.X(xy[0]) - x, v.Y(xy[1]) - y);
-      if (distance > min + 1e-6) continue;
-      const d = Math.hypot(r.q[0] - tq[0], r.q[1] - tq[1], r.q[2] - tq[2]);
-      if (distance < min - 1e-6 || (Math.abs(distance - min) < 1e-6 && d < depth)) {
-        best = { r, q: r.q };
-        min = distance;
-        depth = d;
+    } else {
+      for (const { r, xy } of projected()) {
+        if (xy[0] < v.xmin || xy[0] > v.xmax || xy[1] < v.ymin || xy[1] > v.ymax) continue;
+        const distance = Math.hypot(v.X(xy[0]) - x, v.Y(xy[1]) - y);
+        if (distance <= maxDistance + 1e-6) candidates.push({ r, px: xy[0], py: xy[1] });
+        if (distance > min + 1e-6) continue;
+        const d = Math.hypot(r.q[0] - tq[0], r.q[1] - tq[1], r.q[2] - tq[2]);
+        if (distance < min - 1e-6 || (Math.abs(distance - min) < 1e-6 && d < depth)) {
+          best = { r, q: r.q, px: xy[0], py: xy[1] };
+          min = distance;
+          depth = d;
+        }
       }
     }
-    return best;
+    if (!best) return undefined;
+    const coincident = candidates
+      .filter((c) => c.r !== best!.r && Math.hypot(c.px - best!.px, c.py - best!.py) < 0.015)
+      .map((c) => c.r);
+    return { r: best.r, q: best.q, coincident };
   }
   function pick(point: Pixel) {
     const found = findReflection(point);
@@ -815,7 +887,14 @@ export function ReciprocalProjection(props: {
     }
     const found = findReflection(pos, 8);
     if (found) {
-      setHover({ kind: "reflection", px: pos[0], py: pos[1], r: found.r, q: found.q });
+      setHover({
+        kind: "reflection",
+        px: pos[0],
+        py: pos[1],
+        r: found.r,
+        q: found.q,
+        coincident: found.coincident,
+      });
       return;
     }
     const v = viewport();
@@ -935,13 +1014,17 @@ export function ReciprocalProjection(props: {
               style={{
                 background:
                   hover()?.kind === "reflection"
-                    ? phaseColor(props.sample, (hover() as Extract<MapHover, { kind: "reflection" }>).r.phase)
+                    ? domainColor(
+                        props.sample,
+                        (hover() as Extract<MapHover, { kind: "reflection" }>).r.phase,
+                        (hover() as Extract<MapHover, { kind: "reflection" }>).r.domain,
+                      )
                     : "transparent",
               }}
             />
             <strong>
               {hover()?.kind === "reflection"
-                ? `${phaseName(props.sample, (hover() as Extract<MapHover, { kind: "reflection" }>).r.phase)} ${(hover() as Extract<MapHover, { kind: "reflection" }>).r.hkl.join(" ")}`
+                ? reflectionName(props.sample, (hover() as Extract<MapHover, { kind: "reflection" }>).r)
                 : ""}
             </strong>
           </div>
@@ -952,7 +1035,11 @@ export function ReciprocalProjection(props: {
               if (h.kind === "reflection") {
                 const qLen = Math.hypot(...h.r.q);
                 const d = (2 * Math.PI) / qLen;
-                return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å`;
+                const share =
+                  h.r.domainFraction !== undefined
+                    ? ` · 体積分率 ${(h.r.domainFraction * 100).toFixed(1)}%`
+                    : "";
+                return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å${share}`;
               }
               return `${projectionAxes[props.plane][0]} = ${fmtQ(h.x)}, ${projectionAxes[props.plane][1]} = ${fmtQ(h.y)} Å⁻¹`;
             })()}
@@ -990,6 +1077,25 @@ export function ReciprocalProjection(props: {
               const len = Math.hypot(h.x, h.y);
               if (len <= 1e-4) return "";
               return `|Q| = ${len.toFixed(3)} Å⁻¹ · d = ${((2 * Math.PI) / len).toFixed(4)} Å`;
+            })()}
+          </div>
+          <div
+            style={{
+              display: (() => {
+                const h = hover();
+                return h?.kind === "reflection" && h.coincident.length > 0 ? "block" : "none";
+              })(),
+            }}
+          >
+            {(() => {
+              const h = hover();
+              if (h?.kind !== "reflection" || !h.coincident.length) return "";
+              const shown = h.coincident
+                .slice(0, 3)
+                .map((c) => reflectionName(props.sample, c, true))
+                .join(", ");
+              const more = h.coincident.length > 3 ? ` ほか${h.coincident.length - 3}件` : "";
+              return `重複: ${shown}${more}`;
             })()}
           </div>
         </div>

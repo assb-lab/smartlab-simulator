@@ -14,7 +14,22 @@ import {
   validatePose,
 } from "./geometry.ts";
 import { braggAngle, hklAt, reflectionInfo, type Phase, type Sample } from "./crystal.ts";
-import { defaultStack, phaseName, sampleName, samplePhases, type FilmStack } from "./stack.ts";
+import {
+  defaultStack,
+  layerStrainMetrics,
+  phaseName,
+  ptoCaStack,
+  ptoStack,
+  sampleFilmLayers,
+  sampleName,
+  samplePhases,
+  strainLabel,
+  withLayerEnabled,
+  withLayerStrain,
+  type FilmStack,
+  type LayerStrain,
+} from "./stack.ts";
+import { phaseColor } from "./reciprocal.ts";
 import { sampleArchive, sampleReader } from "./sample-session.ts";
 import { StackEditor } from "./StackEditor";
 import cifNotice from "./cif-data/NOTICE.txt?raw";
@@ -35,6 +50,7 @@ import {
   opticsForMode,
   planPoints,
   planSummary,
+  pointExposureSeconds,
   normalizePlan,
   preset,
   rsm2DBroadening,
@@ -79,6 +95,8 @@ const workspaceViews = {
 } as const;
 const samples = {
   film: "LiCoO₂ / SrRuO₃ / SrTiO₃ (100)",
+  pto: "PbTiO₃ / SrTiO₃ (001) 歪み・緩和",
+  ptoCa: "PbTiO₃ / SrTiO₃ (001) c/a ドメイン共存",
   silicon: "Si (100) 単結晶",
 };
 const spectra: Record<Spectrum, string> = { ka1: "Cu Kα₁", doublet: "Cu Kα₁ + Kα₂" };
@@ -94,11 +112,12 @@ function saveFile(name: string, text: string, type: string) {
 }
 function initialScan(): Scan {
   const plan = preset("symmetric", "film", flat);
+  const noiseExp = pointExposureSeconds(plan, planSummary(plan));
   return {
     plan,
     sample: "film",
     spectrum: "ka1",
-    data: planPoints(plan).map((p) => measure(p, "film", "ka1", plan.slit)),
+    data: planPoints(plan).map((p) => measure(p, "film", "ka1", plan.slit, alignedMount, undefined, noiseExp)),
     complete: true,
   };
 }
@@ -113,10 +132,21 @@ export function App() {
   const train = createMemo(() => mountedTrain(plan().optics));
   const [sample, setSample] = createSignal<Sample>("film");
   const [mount, setMount] = createSignal<SampleMount>(alignedMount);
+  const [filmSample, setFilmSample] = createSignal<Sample>("film");
+  const [ptoSample, setPtoSample] = createSignal<FilmStack>(ptoStack(0));
+  const [ptoCaSample, setPtoCaSample] = createSignal<FilmStack>(ptoCaStack());
   const [customSample, setCustomSample] = createSignal<FilmStack>();
+  const activeStrain = createMemo(() => layerStrainMetrics(sample()));
+  const activeFilmLayers = createMemo(() => sampleFilmLayers(sample()));
   const recordedSample = createMemo(() => {
     const s = sample();
-    return typeof s === "object" && s !== customSample() ? s : undefined;
+    return typeof s === "object" &&
+      s !== filmSample() &&
+      s !== customSample() &&
+      s !== ptoSample() &&
+      s !== ptoCaSample()
+      ? s
+      : undefined;
   });
   const [editing, setEditing] = createSignal<FilmStack>();
   const [spectrum, setSpectrum] = createSignal<Spectrum>("ka1");
@@ -125,6 +155,11 @@ export function App() {
   const current = createMemo(() => scans()[scanIndex()]);
   const [selected, setSelected] = createSignal(-1);
   const [view, setView] = createSignal<View>("goniometer");
+  const [expandedPanel, setExpandedPanel] = createSignal<"instrument" | "map" | "profile" | null>(
+    null,
+  );
+  const toggleExpandPanel = (target: "instrument" | "map" | "profile") =>
+    setExpandedPanel((cur) => (cur === target ? null : target));
   const [panel, setPanel] = createSignal<"axes" | "hkl" | "workflow" | "command">("axes");
   const [busy, setBusy] = createSignal(false),
     [error, setError] = createSignal("");
@@ -143,6 +178,7 @@ export function App() {
   const [axisMode, setAxisMode] = createSignal<"scan" | "physical" | "coupled">("scan");
   const [speed, setSpeed] = createSignal(120);
   const [returnToStart, setReturnToStart] = createSignal(true);
+  const [countingNoise, setCountingNoise] = createSignal(true);
   const [webMcpCount, setWebMcpCount] = createSignal(0);
   const controlPose = () => (busy() ? pose() : destination());
   const draftPlan = createMemo(() => (busy() ? plan() : { ...plan(), base: destination() }));
@@ -286,11 +322,37 @@ export function App() {
     }
     setSample(s);
   }
-  function chooseSample(s: Sample) {
+  function chooseSample(s: Sample, options?: { isPto?: boolean }) {
     setMount(alignedMount);
     chooseMode(plan().mode, s);
-    if (typeof s === "object") setCustomSample(s);
+    if (typeof s === "object" && !options?.isPto) setCustomSample(s);
     activateSample(s);
+  }
+  function updateStrainLive(patch: Partial<LayerStrain>) {
+    flush();
+    if (busy()) return;
+    const cur = sample();
+    const metrics = activeStrain();
+    if (typeof cur !== "object" || !metrics)
+      throw Error("現在の試料には格子歪み・緩和設定を持つ層がありません。");
+    const next = withLayerStrain(cur, metrics.layerId, patch);
+    if (cur === ptoSample()) setPtoSample(next);
+    else if (cur === ptoCaSample()) setPtoCaSample(next);
+    else if (cur === customSample()) setCustomSample(next);
+    setSample(next);
+  }
+  function toggleLayerLive(layerId: string) {
+    if (busy()) return;
+    const cur = sample();
+    const target = sampleFilmLayers(cur).find((l) => l.id === layerId);
+    if (!target) return;
+    const next = withLayerEnabled(cur, layerId, !target.enabled);
+    if (cur === filmSample()) setFilmSample(next);
+    else if (cur === ptoSample()) setPtoSample(next);
+    else if (cur === ptoCaSample()) setPtoCaSample(next);
+    else if (cur === customSample()) setCustomSample(next);
+    else setCustomSample(next);
+    activateSample(next);
   }
   function preparePlan(next: Plan) {
     setPlan(next);
@@ -334,7 +396,8 @@ export function App() {
     const timing = planSummary(actual);
     const s = sample(),
       sp = spectrum(),
-      m = mount();
+      m = mount(),
+      noiseExp = countingNoise() ? pointExposureSeconds(actual, timing) : undefined;
     const scan: Scan = { plan: actual, data: [], sample: s, spectrum: sp, complete: false };
     const history = scans().slice(-11);
     const twoDimOr1dOmega = is1DOmegaRsm(actual) || is2DRsm(actual);
@@ -398,7 +461,7 @@ export function App() {
               const fromIdx = acquiredRows * timing.channels;
               const toIdx = nextRows * timing.channels;
               for (let i = fromIdx; i < toIdx; i++)
-                scan.data.push(measure(points[i], s, sp, actual.slit, m, broadening));
+                scan.data.push(measure(points[i], s, sp, actual.slit, m, broadening, noiseExp));
               acquiredRows = nextRows;
               scan.complete = acquiredRows === timing.rows;
               setScans([...history, { ...scan, data: [...scan.data] }]);
@@ -471,7 +534,7 @@ export function App() {
           const next = Math.min(end, due, total + 512);
           if (next > total) {
             for (let i = total; i < next; i++)
-              scan.data.push(measure(points[i], s, sp, actual.slit, m));
+              scan.data.push(measure(points[i], s, sp, actual.slit, m, undefined, noiseExp));
             total = next;
             scan.complete = total === points.length;
             setScans([...history, { ...scan, data: [...scan.data] }]);
@@ -687,9 +750,12 @@ export function App() {
       const timing = planSummary(actual);
       const s = sample(),
         sp = spectrum(),
-        m = mount();
+        m = mount(),
+        noiseExp = countingNoise() ? pointExposureSeconds(actual, timing) : undefined;
       const broadening = rsm2DBroadening(actual);
-      const data = points.map((pt) => measure(pt, s, sp, actual.slit, m, broadening));
+      const data = points.map((pt) =>
+        measure(pt, s, sp, actual.slit, m, broadening, noiseExp),
+      );
       const scan: Scan = { plan: actual, data, sample: s, spectrum: sp, complete: true };
       const history = scans().slice(-11);
       const nextIndex = history.length;
@@ -775,17 +841,27 @@ export function App() {
         busy: busy(),
         moving: moving(),
         returnToStart: returnToStart(),
+        countingNoise: countingNoise(),
         speed: speed(),
         view: view(),
       };
     },
-    setSample: (s) => chooseSample(s),
+    setSample: (s) => {
+      if (s === "pto") chooseSample(ptoSample(), { isPto: true });
+      else if (s === "ptoCa") chooseSample(ptoCaSample(), { isPto: true });
+      else {
+        if (s === "film") setFilmSample("film");
+        chooseSample(s);
+      }
+    },
+    setStrain: (patch) => updateStrainLive(patch),
     setSpectrum: (sp) => setSpectrum(sp),
     setMount: async (nextMount, targetPose) => {
       setMount(nextMount);
       if (targetPose) await moveToForMcp(targetPose, { instant: true });
     },
     setReturnToStart: (enabled) => setReturnToStart(enabled),
+    setCountingNoise: (enabled) => setCountingNoise(enabled),
     setPlaybackSpeed: (v) => setSpeed(v),
     setView: (v) => setView(v),
     setPlan: (nextPlan) => setPlan(nextPlan),
@@ -1120,13 +1196,31 @@ export function App() {
                     value={
                       recordedSample()
                         ? "recorded"
-                        : typeof sample() === "object"
-                          ? "custom"
-                          : String(sample())
+                        : sample() === filmSample()
+                          ? "film"
+                          : sample() === ptoSample()
+                            ? "pto"
+                            : sample() === ptoCaSample()
+                              ? "ptoCa"
+                              : typeof sample() === "object"
+                                ? "custom"
+                                : String(sample())
                     }
                     onChange={(e) => {
                       const value = e.currentTarget.value;
                       if (value === "recorded") return;
+                      if (value === "film") {
+                        attempt(() => chooseSample(filmSample(), { isPto: true }));
+                        return;
+                      }
+                      if (value === "pto") {
+                        attempt(() => chooseSample(ptoSample(), { isPto: true }));
+                        return;
+                      }
+                      if (value === "ptoCa") {
+                        attempt(() => chooseSample(ptoCaSample(), { isPto: true }));
+                        return;
+                      }
                       const s =
                         value === "custom"
                           ? customSample()
@@ -1147,6 +1241,111 @@ export function App() {
                     )}
                   </select>
                 </label>
+                {activeStrain() && (
+                  <div class="strain-control">
+                    <div class="strain-head">
+                      <label for="relaxation-slider">
+                        格子緩和率 R ({activeStrain()!.layerName})
+                      </label>
+                      <strong>{Math.round(activeStrain()!.relaxation * 100)}%</strong>
+                    </div>
+                    <div class="strain-slider-row">
+                      <input
+                        id="relaxation-slider"
+                        aria-label="格子緩和率 R"
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        value={Math.round(activeStrain()!.relaxation * 100)}
+                        onInput={(e) =>
+                          attempt(() =>
+                            updateStrainLive({ relaxation: e.currentTarget.valueAsNumber / 100 }),
+                          )
+                        }
+                      />
+                      <div class="strain-presets">
+                        {[0, 50, 100].map((pct) => (
+                          <button
+                            type="button"
+                            class={
+                              Math.round(activeStrain()!.relaxation * 100) === pct ? "active" : ""
+                            }
+                            onClick={() =>
+                              attempt(() => updateStrainLive({ relaxation: pct / 100 }))
+                            }
+                          >
+                            {pct}%
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div class="strain-slider-row strain-grade-row">
+                      <label for="gradient-slider">緩和勾配</label>
+                      <input
+                        id="gradient-slider"
+                        aria-label="緩和勾配"
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="5"
+                        value={Math.round(activeStrain()!.gradient * 100)}
+                        onInput={(e) => {
+                          const g = e.currentTarget.valueAsNumber / 100;
+                          attempt(() => {
+                            const curR = activeStrain()!.relaxation;
+                            updateStrainLive(
+                              g > 0 && curR < 0.05
+                                ? { gradient: g, relaxation: 0.8 }
+                                : { gradient: g },
+                            );
+                          });
+                        }}
+                      />
+                      <strong class="strain-grade-val">
+                        {Math.round(activeStrain()!.gradient * 100)}%
+                      </strong>
+                    </div>
+                    <output class="strain-metrics" aria-label="歪み格子定数">
+                      {activeStrain()!.gradient > 0 && activeStrain()!.relaxation > 0 ? (
+                        <>
+                          界面 R={Math.round(activeStrain()!.relaxationBottom * 100)}%→表面{" "}
+                          {Math.round(activeStrain()!.relaxationTop * 100)}% · a∥{" "}
+                          {activeStrain()!.inPlaneABottom.toFixed(3)}–
+                          {activeStrain()!.inPlaneATop.toFixed(3)} Å · c⊥{" "}
+                          {activeStrain()!.outOfPlaneABottom.toFixed(3)}–
+                          {activeStrain()!.outOfPlaneATop.toFixed(3)} Å
+                        </>
+                      ) : (
+                        <>
+                          a∥ {activeStrain()!.inPlaneA.toFixed(3)} Å (
+                          {(activeStrain()!.inPlaneStrain * 100).toFixed(2)}%) · c⊥{" "}
+                          {activeStrain()!.outOfPlaneA.toFixed(3)} Å (
+                          {(activeStrain()!.outOfPlaneStrain * 100 >= 0 ? "+" : "") +
+                            (activeStrain()!.outOfPlaneStrain * 100).toFixed(2)}
+                          %)
+                        </>
+                      )}
+                    </output>
+                  </div>
+                )}
+                {activeFilmLayers().length > 0 && (
+                  <div class="layer-toggles" role="group" aria-label="薄膜層の有効切替">
+                    <span class="layer-toggles-label">層</span>
+                    {activeFilmLayers().map((layer) => (
+                      <button
+                        type="button"
+                        class="layer-toggle-chip"
+                        aria-pressed={layer.enabled ? "true" : "false"}
+                        title={`${layer.name} 層を一時的に${layer.enabled ? "オフ" : "オン"}にする`}
+                        onClick={() => attempt(() => toggleLayerLive(layer.id))}
+                      >
+                        <i style={{ background: phaseColor(sample(), layer.id) }} />
+                        {layer.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <button class="secondary stack-open" onClick={editSample}>
                   薄膜スタックを編集
                 </button>
@@ -1580,7 +1779,7 @@ export function App() {
               />
             </section>
           </aside>
-          <div class="main-col">
+          <div class="main-col" data-expanded={expandedPanel() ?? ""}>
             <Instrument
               pose={pose()}
               mount={mount()}
@@ -1595,6 +1794,8 @@ export function App() {
               pathPlan={current().sample === sample() ? current().plan : undefined}
               view={view()}
               onView={setView}
+              expandedPanel={expandedPanel()}
+              onToggleExpand={toggleExpandPanel}
               onPlanError={handlePlanError}
             />
             <div class="readouts card">
@@ -1645,14 +1846,23 @@ export function App() {
                       ))}
                     </select>
                   </label>
-                  <label class="return-toggle">
+                  <label class="return-toggle" title="測定終了後に開始前の姿勢へ自動で戻します">
                     <input
                       type="checkbox"
                       aria-label="測定後に元位置へ戻す"
                       checked={returnToStart()}
                       onChange={(e) => setReturnToStart(e.currentTarget.checked)}
                     />
-                    測定後に元位置へ戻す
+                    元位置へ戻す
+                  </label>
+                  <label class="return-toggle" title="露光時間に応じたポアソン統計ノイズを付加します">
+                    <input
+                      type="checkbox"
+                      aria-label="測定ノイズ（ポアソン統計）"
+                      checked={countingNoise()}
+                      onChange={(e) => setCountingNoise(e.currentTarget.checked)}
+                    />
+                    ノイズ
                   </label>
                 </div>
                 {busy() ? (
@@ -1667,7 +1877,18 @@ export function App() {
               </div>
             </section>
             <div class="results-group">
-              <Profile scan={current()} selected={selected()} choose={selectPoint} />
+              <Profile
+                scan={current()}
+                scans={scans()}
+                scanIndex={scanIndex()}
+                selected={selected()}
+                choose={selectPoint}
+                selectScan={(i) => {
+                  if (!busy()) chooseScan(i);
+                }}
+                expanded={expandedPanel() === "profile"}
+                onToggleExpand={() => toggleExpandPanel("profile")}
+              />
               <div class="history flex flex-wrap items-center justify-between gap-3">
                 <label>
                   測定履歴{" "}
@@ -1678,20 +1899,59 @@ export function App() {
                   >
                     {scans().map((s, i) => (
                       <option value={i}>
-                        {i + 1} · {modes[s.plan.mode].name} · {s.data.length} 点
-                        {s.complete ? "" : "（途中）"}
+                        {i + 1} · {modes[s.plan.mode].name}
+                        {strainLabel(s.sample) ? ` (${strainLabel(s.sample)})` : ""} ·{" "}
+                        {s.data.length} 点{s.complete ? "" : "（途中）"}
                       </option>
                     ))}
                   </select>
                 </label>
-                <button
-                  disabled={!current().data.length}
-                  onClick={() =>
-                    saveFile("smartlab-scan.csv", csv(current()), "text/csv;charset=utf-8")
-                  }
-                >
-                  CSV 出力 ↓
-                </button>
+                <div class="history-actions">
+                  <button
+                    type="button"
+                    aria-label="選択中の履歴を削除"
+                    title="現在選択中の履歴を削除"
+                    disabled={busy() || (scans().length <= 1 && !current().data.length)}
+                    onClick={() => {
+                      const list = scans();
+                      const idx = scanIndex();
+                      if (list.length > 1) {
+                        const next = list.filter((_, j) => j !== idx);
+                        const nextIdx = Math.min(idx, next.length - 1);
+                        setScans(next);
+                        setScanIndex(nextIdx);
+                        setSelected(-1);
+                      } else {
+                        setScans([{ ...current(), data: [], complete: true }]);
+                        setScanIndex(0);
+                        setSelected(-1);
+                      }
+                    }}
+                  >
+                    削除
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="履歴をすべて消去"
+                    title="履歴をすべて消去"
+                    disabled={busy() || (scans().length <= 1 && !current().data.length)}
+                    onClick={() => {
+                      setScans([{ ...current(), data: [], complete: true }]);
+                      setScanIndex(0);
+                      setSelected(-1);
+                    }}
+                  >
+                    全消去
+                  </button>
+                  <button
+                    disabled={!current().data.length}
+                    onClick={() =>
+                      saveFile("smartlab-scan.csv", csv(current()), "text/csv;charset=utf-8")
+                    }
+                  >
+                    CSV 出力 ↓
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1737,12 +1997,23 @@ export function App() {
             Cu Kα₁ は 1.540593 Å、Kα₂ は 1.544427 Å。二重線は強度比 2:1、Q と HKL は Kα₁
             基準です。回折は運動学的モデル、反射率は Parratt 法、計数は相対的な模擬 cps です。
           </p>
-          <h3>薄膜スタックと CIF</h3>
+          <h3>薄膜スタックと CIF・格子歪み緩和</h3>
           <p>
             各層の面法線を (hkl)、面内の入射方向を [uvw] で指定します。CIF
-            の占有率と等方性変位を含む
-            構造因子から層ごとの回折強度を求め、層間は非干渉和で合成します。XRR
-            は界面の多重反射を含み、 CIF から追加した層の吸収係数は 0 として計算します。
+            の占有率と等方性変位を含む構造因子から層ごとの回折強度を求め、層間は非干渉和で合成します。
+            二軸格子歪み・緩和モデルでは、基板との面内ミスマッチ ε₀ と緩和率 R（0–100%）から面内歪み
+            ε∥ = (1 − R)ε₀ とポアソン弾性による面外歪み ε⊥ = −(2ν/(1 − ν))ε∥
+            を計算し、緩和の進行に応じた転位モザイク広がり（ω 方向）とラウエフリンジ減衰を反映します。
+            プリセット「PbTiO₃ / SrTiO₃ (001)」では PbTiO₃ の擬立方晶等価体積基準（a_pc = 3.982 Å,
+            ν = 0.30）と SrTiO₃（3.905 Å）を用い、RSM (103) の完全歪み線から完全緩和線への移動を再現します。
+          </p>
+          <h3>同一層内の配向ドメイン</h3>
+          <p>
+            1つの層に最大 8 個の配向ドメイン（面法線 (hkl)・入射方向 [uvw]・体積分率・任意の面内回転とあおり）を設定できます。
+            ドメイン間は運動学的な非干渉和で、各ドメインの強度は正規化した体積分率に比例します。90° 面内回転ドメインや
+            ペロブスカイト向けの c/a ドメイン（正方晶では双晶傾角 ±(2·arctan(c/a) − 90°) の a1±・a2± を自動設定）をワンクリックで追加できます。
+            プリセット「PbTiO₃ / SrTiO₃ (001) c/a ドメイン共存」では正方晶 PbTiO₃（P4mm: a = 3.899 Å, c = 4.153 Å）の c / a1± / a2±
+            共存（双晶傾角 ±3.61°）を収録し、Qx–Qz マップで c (002) と a1± (200) の分離を確認できます。逆格子マップではドメインごとに色分けし、表示相トグルで個別に表示・非表示を切り替えられます。
           </p>
           <h3>WebMCP（AI エージェント連携）</h3>
           <p>

@@ -14,7 +14,7 @@ import {
   type Vec,
   validatePose,
 } from "./geometry.ts";
-import { sampleName, type FilmStack } from "./stack.ts";
+import { compiledLayers, hasStrainedLayer, sampleName, type FilmStack } from "./stack.ts";
 import { reflections, braggAngle, reciprocalVector, type Phase, type Sample } from "./crystal.ts";
 import { intensity, type ResolutionBroadening, type Spectrum } from "./intensity.ts";
 
@@ -390,6 +390,98 @@ function stackCentres(stack: FilmStack) {
   }
   return { peak, planePeak, azimuth };
 }
+function asymmetricRsmCenter(sample: Sample) {
+  const layers = compiledLayers(sample);
+  const sub = layers[layers.length - 1];
+  const film = layers.find((l) => l.strainMetrics);
+  if (!sub || !film) return undefined;
+  const k = (2 * Math.PI) / K_ALPHA1;
+  const toPose = (q: Vec) => {
+    const qLen = Math.hypot(q[0], q[1], q[2]);
+    const sine = (qLen * K_ALPHA1) / (4 * Math.PI);
+    if (sine <= 0 || sine >= 0.96) return undefined;
+    const twoTheta = (2 * Math.asin(sine)) / rad;
+    const tilt = Math.atan2(q[0], q[2]) / rad;
+    const omega = twoTheta / 2 - tilt;
+    const beta = twoTheta - omega;
+    if (omega < 2 || beta < 2 || twoTheta > 150) return undefined;
+    return { twoTheta, omega };
+  };
+  let best: { q: Vec; score: number } | undefined;
+  for (const r of reflections(sample)) {
+    if (r.phase !== sub.phase) continue;
+    if (r.q[0] < 0.5 || Math.abs(r.q[1]) > 1e-4 || r.q[2] < 1) continue;
+    const qLen = Math.hypot(...r.q);
+    if (qLen > 1.85 * k) continue;
+    const p = toPose(r.q);
+    if (!p) continue;
+    const is103 = r.hkl[0] === 1 && r.hkl[1] === 0 && r.hkl[2] === 3;
+    const score = (is103 ? 100 : 0) + Math.log10(1 + r.amplitude) - Math.abs(p.twoTheta - 75) * 0.05;
+    if (!best || score > best.score) best = { q: r.q, score };
+  }
+  if (!best) return undefined;
+  const subPose = toPose(best.q);
+  if (!subPose) return undefined;
+  // Also find the corresponding film reflection to center between strained & relaxed bounds.
+  const m = film.strainMetrics!;
+  const sPar0 = 1 + m.misfit;
+  const sPerp0 = 1 - ((2 * m.poisson) / (1 - m.poisson)) * m.misfit;
+  const filmQ0: Vec = [best.q[0] * (m.substrateInPlaneA / (m.bulkInPlaneA * sPar0)), 0, best.q[2] * (m.substrateInPlaneA / (m.bulkOutOfPlaneA * sPerp0))];
+  const filmQ1: Vec = [best.q[0] * (m.substrateInPlaneA / m.bulkInPlaneA), 0, best.q[2] * (m.substrateInPlaneA / m.bulkOutOfPlaneA)];
+  const p0 = toPose(filmQ0) ?? subPose;
+  const p1 = toPose(filmQ1) ?? subPose;
+  const min2t = Math.min(subPose.twoTheta, p0.twoTheta, p1.twoTheta);
+  const max2t = Math.max(subPose.twoTheta, p0.twoTheta, p1.twoTheta);
+  const minOm = Math.min(subPose.omega, p0.omega, p1.omega);
+  const maxOm = Math.max(subPose.omega, p0.omega, p1.omega);
+  const center2t = Number(((min2t + max2t) / 2).toFixed(3));
+  const centerOm = Number(((minOm + maxOm) / 2).toFixed(3));
+  const half2t = Math.max(1.2, Math.min(8, Number(((max2t - min2t) / 2 + 1.0).toFixed(2))));
+  const halfOm = Math.max(0.8, Math.min(5, Number(((maxOm - minOm) / 2 + 0.8).toFixed(2))));
+  return { center2t, centerOm, half2t, halfOm };
+}
+function multiDomainRsmCenter(
+  sample: Sample,
+  subPeakTwoTheta: number,
+): { center2t: number; centerOm: number; half2t: number; halfOm: number } | undefined {
+  if (typeof sample !== "object") return undefined;
+  const layers = compiledLayers(sample);
+  const sub = layers[layers.length - 1];
+  const hasMulti = layers.slice(0, -1).some((l) => l.domains.length > 1);
+  if (!sub || !hasMulti) return undefined;
+  const subQz = ((4 * Math.PI) / K_ALPHA1) * Math.sin(((subPeakTwoTheta / 2) * Math.PI) / 180);
+  let min2t = subPeakTwoTheta,
+    max2t = subPeakTwoTheta,
+    minOm = subPeakTwoTheta / 2,
+    maxOm = subPeakTwoTheta / 2;
+  let foundFilm = 0;
+  for (const r of reflections(sample)) {
+    if (r.phase === sub.phase) continue;
+    const [qx, qy, qz] = r.q;
+    if (Math.abs(qy) > 0.06 || qz <= 0) continue;
+    if (Math.abs(qx) > 0.65 || Math.abs(qz - subQz) > 0.65) continue;
+    const qMag = Math.hypot(qx, qz);
+    const sine = (qMag * K_ALPHA1) / (4 * Math.PI);
+    if (sine <= 0 || sine >= 1) continue;
+    const twoTheta = (2 * Math.asin(sine)) / rad;
+    const omega = twoTheta / 2 + Math.atan2(qx, qz) / rad;
+    if (omega < 0.5 || twoTheta - omega < 0.5) continue;
+    min2t = Math.min(min2t, twoTheta);
+    max2t = Math.max(max2t, twoTheta);
+    minOm = Math.min(minOm, omega);
+    maxOm = Math.max(maxOm, omega);
+    foundFilm++;
+  }
+  if (!foundFilm) return undefined;
+  const spread2t = max2t - min2t;
+  const spreadOm = maxOm - minOm;
+  if (spread2t < 0.35 && spreadOm < 0.35) return undefined;
+  const center2t = Number(((min2t + max2t) / 2).toFixed(3));
+  const centerOm = Number(((minOm + maxOm) / 2).toFixed(3));
+  const half2t = Math.max(0.8, Math.min(6, Number((spread2t / 2 + 0.9).toFixed(2))));
+  const halfOm = Math.max(0.6, Math.min(8, Number((spreadOm / 2 + 1.0).toFixed(2))));
+  return { center2t, centerOm, half2t, halfOm };
+}
 export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics?: Optics): Plan {
   const silicon = sample === "silicon",
     phase = silicon ? "Si" : "STO";
@@ -404,7 +496,10 @@ export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics
   let base = { ...flat },
     start = peak - 2.2,
     end = peak + 2.2,
-    points = 241;
+    points = 241,
+    rsmOmegaSpan = 0.3,
+    rsmTwoThetaSpan = 0.4,
+    rsmRows = 31;
   switch (mode) {
     case "symmetric":
       base.twoTheta = peak;
@@ -460,13 +555,28 @@ export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics
       end = Z_HALF_CUT + 0.5;
       points = 101;
       break;
-    case "rsm":
-      base.omega = peak / 2;
-      base.twoTheta = peak;
-      start = peak - 0.4;
-      end = peak + 0.4;
-      points = 61;
+    case "rsm": {
+      const targetRsm = hasStrainedLayer(sample)
+        ? asymmetricRsmCenter(sample)
+        : multiDomainRsmCenter(sample, peak);
+      if (targetRsm) {
+        base.omega = targetRsm.centerOm;
+        base.twoTheta = targetRsm.center2t;
+        start = Number((targetRsm.center2t - targetRsm.half2t).toFixed(3));
+        end = Number((targetRsm.center2t + targetRsm.half2t).toFixed(3));
+        points = Math.max(61, Math.min(121, Math.round((end - start) / 0.05) + 1));
+        rsmOmegaSpan = targetRsm.halfOm;
+        rsmTwoThetaSpan = targetRsm.half2t;
+        rsmRows = Math.max(35, Math.min(55, Math.round((targetRsm.halfOm * 2) / 0.2) + 1));
+      } else {
+        base.omega = peak / 2;
+        base.twoTheta = peak;
+        start = peak - 0.4;
+        end = peak + 0.4;
+        points = 61;
+      }
       break;
+    }
     case "inplaneRsm":
       base = {
         ...flat,
@@ -493,8 +603,8 @@ export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics
     start,
     end,
     points,
-    omegaSpan: mode === "inplaneRsm" ? 2 : 0.3,
-    twoThetaSpan: isRsmMode(mode) ? (mode === "inplaneRsm" ? 2 : 0.4) : undefined,
+    omegaSpan: mode === "inplaneRsm" ? 2 : rsmOmegaSpan,
+    twoThetaSpan: isRsmMode(mode) ? (mode === "inplaneRsm" ? 2 : rsmTwoThetaSpan) : undefined,
     rsmScan:
       mode === "rsm"
         ? "omegaStepTwoTheta"
@@ -502,9 +612,9 @@ export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics
           ? "phiStepTwoThetaChiPhi"
           : undefined,
     stepRange: isRsmMode(mode) ? "relative" : undefined,
-    stepStart: isRsmMode(mode) ? (mode === "inplaneRsm" ? -2 : -0.3) : undefined,
-    stepEnd: isRsmMode(mode) ? (mode === "inplaneRsm" ? 2 : 0.3) : undefined,
-    rows: mode === "inplaneRsm" ? 21 : 31,
+    stepStart: isRsmMode(mode) ? (mode === "inplaneRsm" ? -2 : -rsmOmegaSpan) : undefined,
+    stepEnd: isRsmMode(mode) ? (mode === "inplaneRsm" ? 2 : rsmOmegaSpan) : undefined,
+    rows: mode === "inplaneRsm" ? 21 : rsmRows,
     acquisition: "continuous",
     range: "absolute",
     step:
@@ -1221,6 +1331,43 @@ export function planPoints(plan: Plan) {
     }
   return result;
 }
+/** Sample a non-negative integer from Poisson(lambda) (exact Knuth for small λ, Gaussian approx for λ >= 30). */
+export function samplePoisson(lambda: number, rng: () => number = Math.random): number {
+  if (!(lambda > 0)) return 0;
+  if (lambda < 30) {
+    const l = Math.exp(-lambda);
+    let k = 0,
+      p = 1;
+    do {
+      k++;
+      p *= Math.max(1e-12, rng());
+    } while (p > l);
+    return k - 1;
+  }
+  const u1 = Math.max(1e-12, rng());
+  const u2 = rng();
+  const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+  return Math.max(0, Math.round(lambda + Math.sqrt(lambda) * z));
+}
+
+/** Apply realistic photon-counting Poisson shot noise for a given per-point exposure time (seconds). */
+export function applyCountingNoise(
+  rateCps: number,
+  exposureSeconds: number,
+  rng: () => number = Math.random,
+): number {
+  const t = Math.max(1e-3, exposureSeconds);
+  return samplePoisson(Math.max(0, rateCps) * t, rng) / t;
+}
+
+export function pointExposureSeconds(plan: Plan, summary: ReturnType<typeof planSummary>): number {
+  if (plan.acquisition === "1d-single") return summary.intervalSeconds;
+  if (is1DTwoThetaRsm(plan) || (plan.acquisition === "1d" && plan.mode === "grazing")) {
+    return summary.effectiveExposureSeconds;
+  }
+  return summary.intervalSeconds;
+}
+
 export function measure(
   point: { x: number; row: number; pose: Pose },
   sample: Sample,
@@ -1228,14 +1375,20 @@ export function measure(
   slit = 0.1,
   mount: SampleMount = alignedMount,
   broadening?: ResolutionBroadening,
+  noiseExposureSeconds?: number,
 ): ScanPoint {
   const g = geometry(point.pose, K_ALPHA1, mount);
+  const expected = intensity(point.pose, sample, spectrum, slit, mount, broadening);
+  const rate =
+    noiseExposureSeconds !== undefined && noiseExposureSeconds > 0
+      ? applyCountingNoise(expected, noiseExposureSeconds)
+      : expected;
   return {
     ...point,
     q: g.q,
     alpha: g.alpha,
     beta: g.beta,
-    rate: intensity(point.pose, sample, spectrum, slit, mount, broadening),
+    rate,
   };
 }
 // Exact flat-mount inverse with equal incident and exit angles. Resolve both detector branches.
@@ -1418,4 +1571,58 @@ export function peakWidth(data: ScanPoint[]) {
     rate: peak.rate,
     width: left === undefined || right === undefined ? undefined : Math.abs(right - left),
   };
+}
+
+export const OVERLAY_COLORS = [
+  "#6b7280",
+  "#9ca3af",
+  "#b8480d",
+  "#00798a",
+  "#874b83",
+  "#377a44",
+  "#946b16",
+] as const;
+
+export interface OverlayEntry {
+  index: number;
+  scan: Scan;
+  color: string;
+  /** True for the up to 2 most recent compatible scans immediately preceding the active scan. */
+  defaultVisible: boolean;
+}
+
+/** Return compatible non-RSM history scans sharing the active scan's mode and axis for 1D overlay. */
+export function compatibleOverlayScans(scans: readonly Scan[], activeIndex: number): OverlayEntry[] {
+  const active = scans[activeIndex];
+  if (!active || isRsmMode(active.plan.mode)) return [];
+  const preceding: { index: number; scan: Scan }[] = [];
+  const following: { index: number; scan: Scan }[] = [];
+  for (let i = scans.length - 1; i >= 0; i--) {
+    if (i === activeIndex) continue;
+    const sc = scans[i];
+    if (
+      !sc.data.length ||
+      isRsmMode(sc.plan.mode) ||
+      sc.plan.mode !== active.plan.mode ||
+      sc.plan.axis !== active.plan.axis
+    )
+      continue;
+    if (i < activeIndex) preceding.push({ index: i, scan: sc });
+    else following.push({ index: i, scan: sc });
+  }
+  const ordered = [...preceding, ...following];
+  let defaultCount = 0;
+  let accentCount = 0;
+  return ordered.map((item) => {
+    const isDefault = item.index < activeIndex && defaultCount < 2;
+    const color = isDefault
+      ? OVERLAY_COLORS[defaultCount++]
+      : OVERLAY_COLORS[2 + (accentCount++ % (OVERLAY_COLORS.length - 2))];
+    return {
+      index: item.index,
+      scan: item.scan,
+      color,
+      defaultVisible: isDefault,
+    };
+  });
 }

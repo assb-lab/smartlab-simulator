@@ -1,4 +1,5 @@
 import { nearby, reflections, type Reflection, type Sample } from "./crystal.ts";
+import { compiledLayers, hasStrainedLayer, phaseDomainCount, phaseName } from "./stack.ts";
 import {
   alignedMount,
   asinDeg,
@@ -44,16 +45,86 @@ export function qLimit(wavelength: number) {
 }
 
 const layerColors = ["#435ea5", "#b8480d", "#00798a", "#874b83", "#394b70", "#946b16", "#377a44"];
+const domainPalette = ["#00798a", "#2a7b4f", "#874b83", "#b07a14", "#c24163", "#0f6e99", "#6b5b95"];
 const presetColors: Record<string, string> = {
   Si: "#435ea5",
   STO: "#435ea5",
   SRO: "#b8480d",
+  PTO: "#b8480d",
+  PTO_TET: "#b8480d",
   LCO: "#00798a",
 };
 export function phaseColor(sample: Sample, id: string) {
-  if (typeof sample === "string") return presetColors[id] ?? layerColors[0];
+  if (Object.hasOwn(presetColors, id)) return presetColors[id];
+  if (typeof sample === "string") return layerColors[0];
   const index = sample.layers.findIndex((layer) => layer.id === id);
   return layerColors[Math.max(index, 0) % layerColors.length];
+}
+/** Distinct color per orientation domain inside a multi-domain layer (domain 0 keeps phaseColor). */
+export function domainColor(sample: Sample, id: string, domain?: number) {
+  const base = phaseColor(sample, id);
+  if (domain === undefined || domain <= 0 || phaseDomainCount(sample, id) <= 1) return base;
+  const choices = domainPalette.filter((c) => c !== base);
+  return choices[(domain - 1) % choices.length];
+}
+/**
+ * Human-readable reflection name, e.g. "PTO 1 0 3" or "PTO 1 0 3（a1 ドメイン）" for
+ * multi-domain layers ("PTO 1 0 3 · a1" when `compact`, for canvas labels).
+ */
+export function reflectionName(
+  sample: Sample,
+  r: Pick<Reflection, "phase" | "hkl" | "domainLabel">,
+  compact = false,
+): string {
+  const base = `${phaseName(sample, r.phase)} ${r.hkl.join(" ")}`;
+  if (!r.domainLabel) return base;
+  return compact ? `${base} · ${r.domainLabel}` : `${base}（${r.domainLabel} ドメイン）`;
+}
+export interface StrainGuide {
+  hklLabel: string;
+  subQ: [number, number];
+  coherentStart: [number, number];
+  coherentEnd: [number, number];
+  relaxStart: [number, number];
+  relaxEnd: [number, number];
+}
+/**
+ * For samples with a strained epitaxial layer, return coherent (R=0%, vertical Qx=const)
+ * and fully relaxed (R=100%, radial Qx/Qz=const) reference guide segments through the
+ * substrate's primary asymmetric reflection (e.g. 103).
+ */
+export function strainRelaxationGuide(sample: Sample, wavelength: number): StrainGuide | undefined {
+  if (!hasStrainedLayer(sample)) return undefined;
+  const layers = compiledLayers(sample);
+  const sub = layers[layers.length - 1];
+  if (!sub) return undefined;
+  const limit = qLimit(wavelength);
+  let best: { r: Reflection; score: number } | undefined;
+  for (const r of accessibleReflections(sample, wavelength)) {
+    if (r.phase !== sub.phase) continue;
+    const [qx, qy, qz] = r.q;
+    if (qx < 0.5 || Math.abs(qy) > 1e-4 || qz < 1) continue;
+    if (coplanarBlind(qx, qz, wavelength)) continue;
+    const is103 = r.hkl[0] === 1 && r.hkl[1] === 0 && r.hkl[2] === 3;
+    const score = (is103 ? 100 : 0) + Math.log10(1 + r.amplitude);
+    if (!best || score > best.score) best = { r, score };
+  }
+  if (!best) return undefined;
+  const qx = best.r.q[0],
+    qz = best.r.q[2];
+  const qMag = Math.hypot(qx, qz);
+  const zLow = Math.max(0.2, qz * 0.78);
+  const zHigh = Math.min(Math.sqrt(Math.max(0, limit * limit - qx * qx)), qz * 1.12);
+  const sLow = 0.78;
+  const sHigh = Math.min(limit / qMag, 1.12);
+  return {
+    hklLabel: best.r.hkl.join(" "),
+    subQ: [qx, qz],
+    coherentStart: [qx, zLow],
+    coherentEnd: [qx, zHigh],
+    relaxStart: [qx * sLow, qz * sLow],
+    relaxEnd: [qx * sHigh, qz * sHigh],
+  };
 }
 export function accessibleReflections(sample: Sample, wavelength: number) {
   const limit = qLimit(wavelength);
@@ -61,8 +132,8 @@ export function accessibleReflections(sample: Sample, wavelength: number) {
   return reflections(sample).filter((r) => {
     if (Math.hypot(...r.q) > limit + 1e-9 || r.q[2] < -1e-9) return false;
     // Keep physically distinct domain directions and equivalent HKLs, while
-    // collapsing duplicates where the same domain rotation leaves Q unchanged.
-    const key = [r.phase, ...r.hkl, ...r.q.map((x) => Math.round(x * 1e8))].join(",");
+    // collapsing duplicates where the same domain's built-in variant rotation leaves Q unchanged.
+    const key = [r.phase, r.domain ?? "", ...r.hkl, ...r.q.map((x) => Math.round(x * 1e8))].join(",");
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -596,35 +667,98 @@ export function identifyPeak(
           ["ka2", 1 / 3, K_ALPHA1 / K_ALPHA2],
         ]
       : [["ka1", 1, 1]];
-  const binSpan = broadening ? Math.max(1, Math.ceil((4 * sigmaT) / 0.1)) : 1;
+  const maxMosaicRad = compiledLayers(sample).reduce((m, l) => Math.max(m, l.mosaicRad), 0);
+  const maxMosaicQ = maxMosaicRad * Math.hypot(point.q[0], point.q[1], point.q[2]);
+  const binSpan =
+    broadening || maxMosaicQ > 0
+      ? Math.max(1, Math.ceil((4 * Math.hypot(sigmaT, maxMosaicQ)) / 0.1))
+      : 1;
   let best: IdentifiedPeak | undefined;
   for (const [line, weight, ratio] of lines) {
     const q = ratio === 1 ? point.q : scale(point.q, ratio);
     for (const r of nearby(sample, q, binSpan)) {
-      const dx = q[0] - r.q[0],
-        dy = q[1] - r.q[1],
-        dz = q[2] - r.q[2];
-      const transverse = peakGaussian(Math.hypot(dx, dy), sigmaT);
-      if (transverse < 1e-6) continue;
-      let axial: number;
-      if (r.thickness && broadening) {
-        const sigmaEffZ = Math.hypot(sigmaZ, 2.36 / (r.thickness * 10));
-        axial = peakGaussian(dz, sigmaEffZ);
-      } else if (r.thickness) {
-        if (Math.abs(dz) > Math.max(0.08, (2 * Math.PI) / (r.thickness * 10))) continue;
-        const t = r.thickness * 10;
-        const sinc2 = (v: number) => (Math.abs(v) < 1e-8 ? 1 : (Math.sin(v) / v) ** 2);
-        axial =
-          (sinc2(((dz - sigmaZ) * t) / 2) +
-            2 * sinc2((dz * t) / 2) +
-            sinc2(((dz + sigmaZ) * t) / 2)) /
-          4;
+      let contribution = 0;
+      let refQ = r.q;
+      if (r.grade) {
+        const { qBottom, qTop, rBottom, rTop, mosaicMaxRad } = r.grade;
+        const sx = qTop[0] - qBottom[0],
+          sy = qTop[1] - qBottom[1],
+          sz = qTop[2] - qBottom[2];
+        const segLen2 = sx * sx + sy * sy + sz * sz;
+        const ox = q[0] - qBottom[0],
+          oy = q[1] - qBottom[1],
+          oz = q[2] - qBottom[2];
+        const u = segLen2 > 1e-12 ? Math.max(0, Math.min(1, (ox * sx + oy * sy + oz * sz) / segLen2)) : 0;
+        const qx = qBottom[0] + u * sx,
+          qy = qBottom[1] + u * sy,
+          qz = qBottom[2] + u * sz;
+        refQ = [qx, qy, qz];
+        const qLen = Math.hypot(qx, qy, qz);
+        const rLocal = rBottom + (rTop - rBottom) * u;
+        const ux = qx / qLen,
+          uy = qy / qLen,
+          uz = qz / qLen;
+        const ldx = q[0] - qx,
+          ldy = q[1] - qy,
+          ldz = q[2] - qz;
+        const qRad = ldx * ux + ldy * uy + ldz * uz;
+        const qPerp = Math.hypot(ldx - qRad * ux, ldy - qRad * uy, ldz - qRad * uz);
+        const sigmaAng = Math.hypot(sigmaT, qLen * mosaicMaxRad * rLocal);
+        const sigmaRad = Math.hypot(
+          sigmaZ,
+          0.0012 * rLocal * qLen,
+          r.thickness ? 2.36 / (r.thickness * 10) : 0,
+        );
+        const transverse = peakGaussian(qPerp, sigmaAng);
+        if (transverse < 1e-6) continue;
+        contribution =
+          weight * r.amplitude * (sigmaT / sigmaAng) * peakGaussian(qRad, sigmaRad) * transverse;
+      } else if (r.mosaicRad > 0 || r.relaxation > 0) {
+        const qLen = Math.hypot(r.q[0], r.q[1], r.q[2]);
+        const ux = r.q[0] / qLen,
+          uy = r.q[1] / qLen,
+          uz = r.q[2] / qLen;
+        const dx = q[0] - r.q[0],
+          dy = q[1] - r.q[1],
+          dz = q[2] - r.q[2];
+        const qRad = dx * ux + dy * uy + dz * uz;
+        const qPerp = Math.hypot(dx - qRad * ux, dy - qRad * uy, dz - qRad * uz);
+        const sigmaAng = Math.hypot(sigmaT, qLen * r.mosaicRad);
+        const transverse = peakGaussian(qPerp, sigmaAng);
+        if (transverse < 1e-6) continue;
+        const sigmaRad = Math.hypot(
+          sigmaZ,
+          0.0012 * r.relaxation * qLen,
+          r.thickness ? 2.36 / (r.thickness * 10) : 0,
+        );
+        contribution =
+          weight * r.amplitude * (sigmaT / sigmaAng) * peakGaussian(qRad, sigmaRad) * transverse;
       } else {
-        axial = peakGaussian(dz, sigmaZ);
+        const dx = q[0] - r.q[0],
+          dy = q[1] - r.q[1],
+          dz = q[2] - r.q[2];
+        const transverse = peakGaussian(Math.hypot(dx, dy), sigmaT);
+        if (transverse < 1e-6) continue;
+        let axial: number;
+        if (r.thickness && broadening) {
+          const sigmaEffZ = Math.hypot(sigmaZ, 2.36 / (r.thickness * 10));
+          axial = peakGaussian(dz, sigmaEffZ);
+        } else if (r.thickness) {
+          if (Math.abs(dz) > Math.max(0.08, (2 * Math.PI) / (r.thickness * 10))) continue;
+          const t = r.thickness * 10;
+          const sinc2 = (v: number) => (Math.abs(v) < 1e-8 ? 1 : (Math.sin(v) / v) ** 2);
+          axial =
+            (sinc2(((dz - sigmaZ) * t) / 2) +
+              2 * sinc2((dz * t) / 2) +
+              sinc2(((dz + sigmaZ) * t) / 2)) /
+            4;
+        } else {
+          axial = peakGaussian(dz, sigmaZ);
+        }
+        contribution = weight * r.amplitude * axial * transverse;
       }
-      const contribution = weight * r.amplitude * axial * transverse;
       if (contribution >= 15 && (!best || contribution > best.contribution)) {
-        const qLen = Math.hypot(...r.q);
+        const qLen = Math.hypot(...refQ);
         const lambda = line === "ka2" ? K_ALPHA2 : K_ALPHA1;
         best = {
           reflection: r,

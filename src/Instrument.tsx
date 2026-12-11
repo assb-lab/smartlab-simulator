@@ -1,4 +1,4 @@
-import { phaseName, samplePhases } from "./stack.ts";
+import { phaseDomainCount, phaseDomainInfos, phaseName, samplePhases } from "./stack.ts";
 import { bindRig } from "./rig.ts";
 import modelUrl from "../models/smartlab.glb.gz?url";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from "solid-js";
@@ -44,12 +44,14 @@ import {
   braggTwoTheta,
   coplanarBlind,
   detectorArc,
+  domainColor,
   formatStructureFactor,
   isSampleHorizontal,
   LIVE_SLICE_TOLERANCE,
   measuredRegions,
   measuredTrace,
   phaseColor,
+  reflectionName,
   plannedTrace,
   qLimit,
   resolveReflectionPose,
@@ -103,6 +105,8 @@ export function Instrument(props: {
   movingDisabled?: boolean;
   view: View;
   onView: (v: View) => void;
+  expandedPanel?: "instrument" | "map" | "profile" | null;
+  onToggleExpand?: (target: "instrument" | "map" | "profile") => void;
   onPlanError?: (msg: string) => void;
 }) {
   let host!: HTMLDivElement;
@@ -163,14 +167,51 @@ export function Instrument(props: {
     [planVisible, setPlanVisible] = createSignal(true),
     [dataVisible, setDataVisible] = createSignal(true);
   const [expanded, setExpanded] = createSignal(true);
-  const [phase, setPhase] = createSignal<Phase | "all">("all");
-  const phases = createMemo<Phase[]>(() => samplePhases(props.sample));
-  const shownPhase = () => (phases().includes(phase() as Phase) ? phase() : "all");
-  const points = createMemo(() =>
-    accessibleReflections(props.sample, wavelength())
-      .filter((r) => shownPhase() === "all" || shownPhase() === r.phase)
-      .sort((a, b) => Math.hypot(...a.q) - Math.hypot(...b.q)),
+  const [hiddenKeys, setHiddenKeys] = createSignal<ReadonlySet<string>>(new Set());
+  createEffect(
+    () => props.sample,
+    () => {
+      setHiddenKeys(new Set<string>());
+    },
   );
+  const phases = createMemo<Phase[]>(() => samplePhases(props.sample));
+  const toggleKey = (key: string) => {
+    setHiddenKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+  const togglePhaseDomains = (p: Phase) => {
+    const doms = phaseDomainInfos(props.sample, p);
+    if (!doms.length) {
+      toggleKey(p);
+      return;
+    }
+    const keys = doms.map((d) => `${p}::${d.index}`);
+    setHiddenKeys((prev) => {
+      const next = new Set(prev);
+      const allShown = keys.every((k) => !next.has(k));
+      for (const k of keys) {
+        if (allShown) next.add(k);
+        else next.delete(k);
+      }
+      return next;
+    });
+  };
+  const isReflectionVisible = (r: Reflection, hidden: ReadonlySet<string>) => {
+    if (r.domain !== undefined && phaseDomainCount(props.sample, r.phase) > 1) {
+      return !hidden.has(`${r.phase}::${r.domain}`);
+    }
+    return !hidden.has(r.phase);
+  };
+  const points = createMemo(() => {
+    const hidden = hiddenKeys();
+    return accessibleReflections(props.sample, wavelength())
+      .filter((r) => isReflectionVisible(r, hidden))
+      .sort((a, b) => Math.hypot(...a.q) - Math.hypot(...b.q));
+  });
   const [clicked, setClicked] = createSignal<Reflection>();
   const selection = createMemo(() => {
     const list = points(),
@@ -615,16 +656,17 @@ export function Instrument(props: {
       phaseRgbCache: Map<string, [number, number, number]> = new Map(),
       phaseRgbSample: Sample | undefined,
       alive = true;
-    const rgbForPhase = (sample: Sample, id: string): [number, number, number] => {
+    const rgbForPhase = (sample: Sample, id: string, domain?: number): [number, number, number] => {
       if (sample !== phaseRgbSample) {
         phaseRgbSample = sample;
         phaseRgbCache = new Map();
       }
-      let rgb = phaseRgbCache.get(id);
+      const key = domain === undefined ? id : `${id}::${domain}`;
+      let rgb = phaseRgbCache.get(key);
       if (!rgb) {
-        const c = new THREE.Color(phaseColor(sample, id));
+        const c = new THREE.Color(domainColor(sample, id, domain));
         rgb = [c.r, c.g, c.b];
-        phaseRgbCache.set(id, rgb);
+        phaseRgbCache.set(key, rgb);
       }
       return rgb;
     };
@@ -767,7 +809,7 @@ export function Instrument(props: {
             latticePositions[o] = r.q[0];
             latticePositions[o + 1] = r.q[2];
             latticePositions[o + 2] = -r.q[1];
-            const rgb = rgbForPhase(props.sample, r.phase);
+            const rgb = rgbForPhase(props.sample, r.phase, r.domain);
             latticeColors[o] = rgb[0];
             latticeColors[o + 1] = rgb[1];
             latticeColors[o + 2] = rgb[2];
@@ -971,16 +1013,38 @@ export function Instrument(props: {
       <section class="card instrument">
         <div class="panel-title flex items-center justify-between gap-2">
           <h2>装置ビュー</h2>
-          <div class="segmented">
-            {(Object.keys(views) as View[]).map((v) => (
+          <div class="instrument-head-actions">
+            <div class="segmented">
+              {(Object.keys(views) as View[]).map((v) => (
+                <button
+                  class={props.view === v ? "active" : ""}
+                  aria-pressed={props.view === v ? "true" : "false"}
+                  onClick={() => props.onView(v)}
+                >
+                  {views[v]}
+                </button>
+              ))}
+            </div>
+            {props.onToggleExpand && (
               <button
-                class={props.view === v ? "active" : ""}
-                aria-pressed={props.view === v ? "true" : "false"}
-                onClick={() => props.onView(v)}
+                type="button"
+                class={"panel-expand" + (props.expandedPanel === "instrument" ? " active" : "")}
+                aria-pressed={props.expandedPanel === "instrument" ? "true" : "false"}
+                aria-label={
+                  props.expandedPanel === "instrument"
+                    ? "装置ビューの全体表示を戻す"
+                    : "装置ビューを全体表示"
+                }
+                title={
+                  props.expandedPanel === "instrument"
+                    ? "元のレイアウトに戻す"
+                    : "装置ビューを全体表示"
+                }
+                onClick={() => props.onToggleExpand?.("instrument")}
               >
-                {views[v]}
+                {props.expandedPanel === "instrument" ? "戻す" : "全体表示"}
               </button>
-            ))}
+            )}
           </div>
         </div>
         <div
@@ -1099,14 +1163,14 @@ export function Instrument(props: {
                   style={{
                     background: (() => {
                       const h = stageHover();
-                      return h ? phaseColor(props.sample, h.r.phase) : "transparent";
+                      return h ? domainColor(props.sample, h.r.phase, h.r.domain) : "transparent";
                     })(),
                   }}
                 />
                 <strong>
                   {(() => {
                     const h = stageHover();
-                    return h ? `${phaseName(props.sample, h.r.phase)} ${h.r.hkl.join(" ")}` : "";
+                    return h ? reflectionName(props.sample, h.r) : "";
                   })()}
                 </strong>
               </div>
@@ -1115,7 +1179,11 @@ export function Instrument(props: {
                   const h = stageHover();
                   if (!h) return "";
                   const d = (2 * Math.PI) / Math.hypot(...h.r.q);
-                  return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å`;
+                  const share =
+                    h.r.domainFraction !== undefined
+                      ? ` · 体積分率 ${(h.r.domainFraction * 100).toFixed(1)}%`
+                      : "";
+                  return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å${share}`;
                 })()}
               </div>
               <div
@@ -1217,6 +1285,29 @@ export function Instrument(props: {
             >
               {expanded() ? "折りたたむ" : "表示する"}
             </button>
+            {props.onToggleExpand && (
+              <button
+                type="button"
+                class={"panel-expand" + (props.expandedPanel === "map" ? " active" : "")}
+                aria-pressed={props.expandedPanel === "map" ? "true" : "false"}
+                aria-label={
+                  props.expandedPanel === "map"
+                    ? "逆格子マップの全体表示を戻す"
+                    : "逆格子マップを全体表示"
+                }
+                title={
+                  props.expandedPanel === "map"
+                    ? "元のレイアウトに戻す"
+                    : "逆格子マップを全体表示"
+                }
+                onClick={() => {
+                  if (props.expandedPanel !== "map" && !expanded()) setExpanded(true);
+                  props.onToggleExpand?.("map");
+                }}
+              >
+                {props.expandedPanel === "map" ? "戻す" : "全体表示"}
+              </button>
+            )}
           </div>
         </div>
         {expanded() && (
@@ -1246,19 +1337,68 @@ export function Instrument(props: {
                   {props.spectrum === "doublet" && <option value="ka2">Cu Kα₂</option>}
                 </select>
               </label>
-              <label>
-                表示相
-                <select
-                  aria-label="逆格子の表示相"
-                  value={shownPhase()}
-                  onChange={(e) => setPhase(e.currentTarget.value as Phase | "all")}
-                >
-                  <option value="all">全相</option>
-                  {phases().map((p) => (
-                    <option value={p}>{phaseName(props.sample, p)}</option>
-                  ))}
-                </select>
-              </label>
+              <div class="recip-phase-toggles" role="group" aria-label="逆格子の表示相">
+                <span class="recip-phase-label">表示相</span>
+                {phases().map((p) => {
+                  const doms = phaseDomainInfos(props.sample, p);
+                  const name = phaseName(props.sample, p);
+                  if (!doms.length) {
+                    const active = () => !hiddenKeys().has(p);
+                    return (
+                      <button
+                        type="button"
+                        class="recip-phase-toggle"
+                        aria-pressed={active() ? "true" : "false"}
+                        onClick={() => toggleKey(p)}
+                      >
+                        <i style={{ background: phaseColor(props.sample, p) }} />
+                        {name}
+                      </button>
+                    );
+                  }
+                  const allShown = () => doms.every((d) => !hiddenKeys().has(`${p}::${d.index}`));
+                  const anyShown = () => doms.some((d) => !hiddenKeys().has(`${p}::${d.index}`));
+                  return (
+                    <span class="recip-domain-group" role="group" aria-label={`${name} のドメイン表示`}>
+                      <button
+                        type="button"
+                        class="recip-phase-group-btn"
+                        aria-pressed={allShown() ? "true" : anyShown() ? "mixed" : "false"}
+                        title={`${name} の全ドメインを一括切替`}
+                        onClick={() => togglePhaseDomains(p)}
+                      >
+                        {name}
+                      </button>
+                      {doms.map((d) => {
+                        const key = `${p}::${d.index}`;
+                        const active = () => !hiddenKeys().has(key);
+                        return (
+                          <button
+                            type="button"
+                            class="recip-phase-toggle"
+                            aria-pressed={active() ? "true" : "false"}
+                            aria-label={`${name} ${d.label} ドメイン`}
+                            title={`${name} ${d.label}（体積分率 ${(d.fraction * 100).toFixed(1)}%）`}
+                            onClick={() => toggleKey(key)}
+                          >
+                            <i style={{ background: domainColor(props.sample, p, d.index) }} />
+                            {d.label}
+                          </button>
+                        );
+                      })}
+                    </span>
+                  );
+                })}
+                {hiddenKeys().size > 0 && (
+                  <button
+                    type="button"
+                    class="recip-phase-reset"
+                    onClick={() => setHiddenKeys(new Set<string>())}
+                  >
+                    全表示
+                  </button>
+                )}
+              </div>
               <span class="recip-limit">
                 {liveMap()
                   ? `光学面上（${
@@ -1305,14 +1445,32 @@ export function Instrument(props: {
                 onPick={setClicked}
               />
               <div class="recip-legend">
-                {phases()
-                  .filter((p) => shownPhase() === "all" || shownPhase() === p)
-                  .map((p) => (
+                {phases().flatMap((p) => {
+                  const doms = phaseDomainInfos(props.sample, p);
+                  const hidden = hiddenKeys();
+                  if (!doms.length) {
+                    if (hidden.has(p)) return [];
+                    return [
+                      <span>
+                        <i style={{ background: phaseColor(props.sample, p) }} />
+                        {phaseName(props.sample, p)}
+                      </span>,
+                    ];
+                  }
+                  const visibleDoms = doms.filter((d) => !hidden.has(`${p}::${d.index}`));
+                  if (!visibleDoms.length) return [];
+                  return [
                     <span>
-                      <i style={{ background: phaseColor(props.sample, p) }} />
-                      {phaseName(props.sample, p)}
-                    </span>
-                  ))}
+                      {phaseName(props.sample, p)}（{phaseDomainCount(props.sample, p)} ドメイン）
+                    </span>,
+                    ...visibleDoms.map((d) => (
+                      <span>
+                        <i style={{ background: domainColor(props.sample, p, d.index) }} />
+                        {d.label}
+                      </span>
+                    )),
+                  ];
+                })}
                 <span>＋ 現在Q</span>
                 {showTriangle() && (
                   <span class="scattering-key">
@@ -1409,7 +1567,7 @@ export function Instrument(props: {
                 >
                   {points().map((r, i) => (
                     <option value={i}>
-                      {phaseName(props.sample, r.phase)} {r.hkl.join(" ")} · Q (
+                      {reflectionName(props.sample, r)} · Q (
                       {r.q.map((x) => (Math.abs(x) < 0.0005 ? 0 : x).toFixed(2)).join(", ")})
                     </option>
                   ))}

@@ -79,8 +79,21 @@ export async function checkStackEditor(page) {
   await hkl.getByLabel("h", { exact: true }).press("Tab");
   await expect(factor).toContainText("d = 4.0000 Å");
   assert.ok(Number((await factor.textContent()).match(/² = ([\d.eE+-]+)/)[1]) < 1e-12);
-  await page.getByLabel("逆格子の表示相").selectOption({ label: "Fe film" });
+  const phaseGroup = page.getByRole("group", { name: "逆格子の表示相" });
+  for (const label of ["SRO", "STO"]) {
+    await phaseGroup.getByRole("button", { name: label, exact: true }).click();
+  }
   await expect(page.getByLabel("逆格子の反射").locator("option").first()).toContainText("Fe film");
+  // Temporarily disable and re-enable the Fe film layer from the main settings panel.
+  const layerGroup = page.getByRole("group", { name: "薄膜層の有効切替" });
+  const feToggle = layerGroup.getByRole("button", { name: "Fe film", exact: true });
+  await expect(feToggle).toHaveAttribute("aria-pressed", "true");
+  await feToggle.click();
+  await expect(feToggle).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator(".recip-legend")).not.toContainText("Fe film");
+  await feToggle.click();
+  await expect(feToggle).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".recip-legend")).toContainText("Fe film");
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("xrr");
   for (const [name, value] of [
     ["開始 (°)", "0.2"],

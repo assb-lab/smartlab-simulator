@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { alignedMount, flat, validatePose, type Pose, type SampleMount } from "../src/geometry.ts";
-import { type Sample } from "../src/crystal.ts";
+import {
+  layerStrainMetrics,
+  ptoStack,
+  withLayerStrain,
+  type LayerStrain,
+  type Sample,
+} from "../src/stack.ts";
 import { type Spectrum } from "../src/intensity.ts";
 import {
   is1DOmegaRsm,
@@ -65,11 +71,16 @@ function createTestHarness() {
       view,
     }),
     setSample(s) {
-      sample = s;
+      sample = s === "pto" ? ptoStack(0) : s;
       mount = alignedMount;
-      plan = preset(plan.mode, s, destination, plan.optics);
+      plan = preset(plan.mode, sample, destination, plan.optics);
       pose = { ...plan.base };
       destination = { ...plan.base };
+    },
+    setStrain(patch: Partial<LayerStrain>) {
+      const m = layerStrainMetrics(sample);
+      if (typeof sample !== "object" || !m) throw Error("no strain layer");
+      sample = withLayerStrain(sample, m.layerId, patch);
     },
     setSpectrum(sp) {
       spectrum = sp;
@@ -398,6 +409,17 @@ test("WebMCP alignment workflow (unaligned mount -> half-cut Z scan) and 2D/In-p
 
   const cmd = (await h.call("smartlab_run_command", { command: "wa" })) as Record<string, any>;
   assert.equal(cmd.message, "ok: wa");
+
+  // PbTiO3 / SrTiO3 (001) lattice strain & relaxation via WebMCP
+  const pto = (await h.call("smartlab_set_sample_and_source", {
+    sample: "pto",
+    relaxation: 0.5,
+    poisson: 0.35,
+  })) as Record<string, any>;
+  assert.ok(pto.strain && Math.abs(pto.strain.relaxation - 0.5) < 1e-6);
+  assert.ok(Math.abs(pto.strain.poisson - 0.35) < 1e-6);
+  const ptoState = (await h.call("smartlab_get_state")) as Record<string, any>;
+  assert.ok(ptoState.strain && Math.abs(ptoState.strain.inPlaneA - 3.9435) < 1e-3);
 
   reg.dispose();
 });
