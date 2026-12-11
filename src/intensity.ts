@@ -103,6 +103,61 @@ function rate(
       ? Math.max(1, Math.ceil((4 * Math.hypot(sigmaT, maxMosaicQ)) / 0.1))
       : 1;
   for (const r of nearby(sample, g.q, binSpan)) {
+    if (r.grade) {
+      // Depth-graded lattice relaxation: integrate smoothly from interface (qBottom) to surface (qTop).
+      const { qBottom, qTop, rBottom, rTop, mosaicMaxRad } = r.grade;
+      const sx = qTop[0] - qBottom[0],
+        sy = qTop[1] - qBottom[1],
+        sz = qTop[2] - qBottom[2];
+      const segLen2 = sx * sx + sy * sy + sz * sz;
+      const segLen = Math.sqrt(segLen2);
+      const qMaxLen = Math.max(Math.hypot(...qBottom), Math.hypot(...qTop));
+      const maxSigmaAng = Math.hypot(sigmaT, qMaxLen * mosaicMaxRad * rTop);
+      const maxSigmaRad = Math.hypot(
+        sigmaZ,
+        0.0012 * rTop * qMaxLen,
+        r.thickness ? 2.36 / (r.thickness * 10) : 0,
+      );
+      const cutoff = 5.5 * Math.max(maxSigmaAng, maxSigmaRad);
+      const ox = g.q[0] - qBottom[0],
+        oy = g.q[1] - qBottom[1],
+        oz = g.q[2] - qBottom[2];
+      const tProj = segLen2 > 1e-12 ? Math.max(0, Math.min(1, (ox * sx + oy * sy + oz * sz) / segLen2)) : 0;
+      const distClosest = Math.hypot(ox - tProj * sx, oy - tProj * sy, oz - tProj * sz);
+      if (distClosest > cutoff) continue;
+
+      const slices = Math.max(11, Math.min(35, Math.ceil((3 * segLen) / Math.max(0.004, sigmaZ)) | 1));
+      let acc = 0;
+      const invSlices = 1 / slices;
+      for (let k = 0; k < slices; k++) {
+        const u = (k + 0.5) * invSlices;
+        const rLocal = rBottom + (rTop - rBottom) * u;
+        const qx = qBottom[0] + u * sx,
+          qy = qBottom[1] + u * sy,
+          qz = qBottom[2] + u * sz;
+        const qLen = Math.hypot(qx, qy, qz);
+        if (qLen < 1e-6) continue;
+        const ux = qx / qLen,
+          uy = qy / qLen,
+          uz = qz / qLen;
+        const ldx = g.q[0] - qx,
+          ldy = g.q[1] - qy,
+          ldz = g.q[2] - qz;
+        const qRad = ldx * ux + ldy * uy + ldz * uz;
+        const qPerp = Math.hypot(ldx - qRad * ux, ldy - qRad * uy, ldz - qRad * uz);
+        const sigmaAng = Math.hypot(sigmaT, qLen * mosaicMaxRad * rLocal);
+        const transverse = gaussian(qPerp, sigmaAng);
+        if (transverse < 1e-10) continue;
+        const sigmaMicro = 0.0012 * rLocal * qLen;
+        const sigmaRad = r.thickness
+          ? Math.hypot(sigmaZ, sigmaMicro, 2.36 / (r.thickness * 10))
+          : Math.hypot(sigmaZ, sigmaMicro);
+        const radial = gaussian(qRad, sigmaRad);
+        acc += (sigmaT / sigmaAng) * radial * transverse;
+      }
+      diffracted += r.amplitude * invSlices * acc;
+      continue;
+    }
     const dx = g.q[0] - r.q[0],
       dy = g.q[1] - r.q[1],
       dz = g.q[2] - r.q[2];

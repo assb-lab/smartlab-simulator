@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { braggAngle, reciprocalVector } from "../src/crystal.ts";
+import { braggAngle, nearby, reciprocalVector, reflections } from "../src/crystal.ts";
 import { flat, K_ALPHA1 } from "../src/geometry.ts";
-import { strainRelaxationGuide } from "../src/reciprocal.ts";
+import { intensity } from "../src/intensity.ts";
+import { identifyPeak, resolveReflectionPose, strainRelaxationGuide } from "../src/reciprocal.ts";
 import { sampleArchive, sampleReader } from "../src/sample-session.ts";
 import { measure, peakWidth, planPoints, preset } from "../src/scans.ts";
 import {
@@ -141,4 +142,76 @@ test("RSM preset & guide lines for PTO/STO (001) target (103), and strain settin
   assert.throws(() => withLayerStrain(sample, "PTO", { relaxation: 1.5 }));
   assert.throws(() => withLayerStrain(sample, "PTO", { poisson: 0.52 }));
   assert.throws(() => withLayerStrain(sample, "PTO", { mosaicMaxDeg: 6 }));
+  assert.throws(() => withLayerStrain(sample, "PTO", { gradient: 1.2 }));
+});
+
+test("Depth-graded lattice relaxation produces a continuous diagonal RSM (103) streak with fanning mosaicity", () => {
+  const coherent = ptoStack(0, 0.3, 40, 0.35, 0);
+  const relaxed = ptoStack(1, 0.3, 40, 0.35, 0);
+  const graded = ptoStack(1, 0.3, 40, 0.35, 1);
+
+  const m = layerStrainMetrics(graded)!;
+  assert.equal(m.gradient, 1);
+  assert.equal(m.relaxationBottom, 0);
+  assert.equal(m.relaxationTop, 1);
+  assert.ok(Math.abs(m.inPlaneABottom - 3.905) < 1e-6);
+  assert.ok(Math.abs(m.inPlaneATop - 3.982) < 1e-6);
+
+  // Build poses sitting directly on the coherent (R=0%), midpoint (R=50%), and relaxed (R=100%) (103) positions.
+  const r0 = reflections(coherent).find((r) => r.phase === "PTO" && r.hkl.join(",") === "1,0,3")!;
+  const r5 = reflections(ptoStack(0.5, 0.3, 40, 0.35, 0)).find(
+    (r) => r.phase === "PTO" && r.hkl.join(",") === "1,0,3",
+  )!;
+  const r1 = reflections(relaxed).find((r) => r.phase === "PTO" && r.hkl.join(",") === "1,0,3")!;
+  const p0 = resolveReflectionPose(r0, K_ALPHA1, "coplanar").pose;
+  const p5 = resolveReflectionPose(r5, K_ALPHA1, "coplanar").pose;
+  const p1 = resolveReflectionPose(r1, K_ALPHA1, "coplanar").pose;
+
+  // Uniform coherent film is bright at R=0% and near background at R=100%.
+  const uniformAt0 = intensity(p0, coherent, "ka1");
+  const uniformAt1 = intensity(p1, coherent, "ka1");
+  assert.ok(uniformAt0 > 1e5 && uniformAt1 < 50);
+
+  // Graded film produces strong continuous intensity across coherent, midpoint, and relaxed ends!
+  const gradedAt0 = intensity(p0, graded, "ka1");
+  const gradedAt5 = intensity(p5, graded, "ka1");
+  const gradedAt1 = intensity(p1, graded, "ka1");
+  assert.ok(gradedAt0 > 5e3, `graded intensity at R=0% (${gradedAt0}) should be strong`);
+  assert.ok(gradedAt5 > 5e3, `graded intensity at R=50% (${gradedAt5}) should be strong`);
+  assert.ok(gradedAt1 > 2e3, `graded intensity at R=100% (${gradedAt1}) should be strong`);
+  // Coherent end stays sharper/brighter than the broader mosaic relaxed surface end.
+  assert.ok(gradedAt0 > gradedAt1, `coherent end (${gradedAt0}) brighter than fanned relaxed end (${gradedAt1})`);
+
+  // Spatial index deduplicates graded reflections spanning multiple bins.
+  const near = nearby(graded, r5.q, 2);
+  const pto103Matches = near.filter((r) => r.phase === "PTO" && r.hkl.join(",") === "1,0,3");
+  assert.equal(pto103Matches.length, 1);
+
+  // identifyPeak recognizes PTO (103) at both ends and the midpoint of the streak.
+  for (const [pose, q] of [
+    [p0, r0.q],
+    [p5, r5.q],
+    [p1, r1.q],
+  ] as const) {
+    const hit = identifyPeak(
+      {
+        x: pose.twoTheta,
+        row: 0,
+        pose,
+        alpha: pose.omega,
+        beta: pose.twoTheta - pose.omega,
+        q: [...q],
+        rate: 5e4,
+      },
+      graded,
+      "ka1",
+    );
+    assert.ok(hit && hit.reflection.phase === "PTO" && hit.reflection.hkl.join(",") === "1,0,3");
+  }
+
+  // Session round-trip preserves gradient.
+  const archive = sampleArchive();
+  const ref = archive.reference(graded);
+  const restored = sampleReader(2, JSON.parse(JSON.stringify(archive.stacks)))(ref);
+  assert.equal(layerStrainMetrics(restored)!.gradient, 1);
 });

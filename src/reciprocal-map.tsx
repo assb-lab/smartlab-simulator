@@ -380,12 +380,33 @@ export function ReciprocalProjection(props: {
     ctx.beginPath();
     ctx.rect(v.X(v.xmin), v.Y(v.ymax), (v.xmax - v.xmin) * v.s, (v.ymax - v.ymin) * v.s);
     ctx.clip();
-    for (const { color, radius, xy } of projected()) {
-      ctx.fillStyle = color;
-      ctx.globalAlpha = 0.72;
-      ctx.beginPath();
-      ctx.arc(v.X(xy[0]), v.Y(xy[1]), radius, 0, Math.PI * 2);
-      ctx.fill();
+    for (const { r, color, radius, xy } of projected()) {
+      if (r.grade) {
+        const pBot = projectQ(r.grade.qBottom, props.plane);
+        const pTop = projectQ(r.grade.qTop, props.plane);
+        const x0 = v.X(pBot[0]),
+          y0 = v.Y(pBot[1]),
+          x1 = v.X(pTop[0]),
+          y1 = v.Y(pTop[1]);
+        const grad = ctx.createLinearGradient(x0, y0, x1, y1);
+        grad.addColorStop(0, color + "dd");
+        grad.addColorStop(1, color + "55");
+        ctx.save();
+        ctx.strokeStyle = grad;
+        ctx.lineCap = "round";
+        ctx.lineWidth = Math.max(3, radius * 2.1);
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.72;
+        ctx.beginPath();
+        ctx.arc(v.X(xy[0]), v.Y(xy[1]), radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     ctx.restore();
     return { canvas: base };

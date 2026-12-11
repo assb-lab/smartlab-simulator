@@ -1221,13 +1221,52 @@ export function App() {
                         ))}
                       </div>
                     </div>
+                    <div class="strain-slider-row strain-grade-row">
+                      <label for="gradient-slider">緩和勾配</label>
+                      <input
+                        id="gradient-slider"
+                        aria-label="緩和勾配"
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="5"
+                        value={Math.round(activeStrain()!.gradient * 100)}
+                        onInput={(e) => {
+                          const g = e.currentTarget.valueAsNumber / 100;
+                          attempt(() => {
+                            const curR = activeStrain()!.relaxation;
+                            updateStrainLive(
+                              g > 0 && curR < 0.05
+                                ? { gradient: g, relaxation: 0.8 }
+                                : { gradient: g },
+                            );
+                          });
+                        }}
+                      />
+                      <strong class="strain-grade-val">
+                        {Math.round(activeStrain()!.gradient * 100)}%
+                      </strong>
+                    </div>
                     <output class="strain-metrics" aria-label="歪み格子定数">
-                      a∥ {activeStrain()!.inPlaneA.toFixed(3)} Å (
-                      {(activeStrain()!.inPlaneStrain * 100).toFixed(2)}%) · c⊥{" "}
-                      {activeStrain()!.outOfPlaneA.toFixed(3)} Å (
-                      {(activeStrain()!.outOfPlaneStrain * 100 >= 0 ? "+" : "") +
-                        (activeStrain()!.outOfPlaneStrain * 100).toFixed(2)}
-                      %)
+                      {activeStrain()!.gradient > 0 && activeStrain()!.relaxation > 0 ? (
+                        <>
+                          界面 R={Math.round(activeStrain()!.relaxationBottom * 100)}%→表面{" "}
+                          {Math.round(activeStrain()!.relaxationTop * 100)}% · a∥{" "}
+                          {activeStrain()!.inPlaneABottom.toFixed(3)}–
+                          {activeStrain()!.inPlaneATop.toFixed(3)} Å · c⊥{" "}
+                          {activeStrain()!.outOfPlaneABottom.toFixed(3)}–
+                          {activeStrain()!.outOfPlaneATop.toFixed(3)} Å
+                        </>
+                      ) : (
+                        <>
+                          a∥ {activeStrain()!.inPlaneA.toFixed(3)} Å (
+                          {(activeStrain()!.inPlaneStrain * 100).toFixed(2)}%) · c⊥{" "}
+                          {activeStrain()!.outOfPlaneA.toFixed(3)} Å (
+                          {(activeStrain()!.outOfPlaneStrain * 100 >= 0 ? "+" : "") +
+                            (activeStrain()!.outOfPlaneStrain * 100).toFixed(2)}
+                          %)
+                        </>
+                      )}
                     </output>
                   </div>
                 )}

@@ -38,6 +38,13 @@ export async function checkStrainRelaxation(page) {
   await expect(metrics).toContainText("a∥ 3.982 Å");
   await expect(metrics).toContainText("c⊥ 3.982 Å");
 
+  // Enable graded relaxation (gradient = 100%) and verify continuous interface -> surface readout.
+  const gradSlider = page.getByLabel("緩和勾配", { exact: true });
+  await gradSlider.fill("100");
+  await expect(metrics).toContainText("界面 R=0%→表面 100%");
+  await expect(metrics).toContainText("3.905–3.982 Å");
+  await gradSlider.fill("0");
+
   // Switch to RSM mode and verify it frames the (103) asymmetric reflection (~73–78°).
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("rsm");
   const startVal = Number(await page.getByLabel("2θ 開始 (°)", { exact: true }).inputValue());

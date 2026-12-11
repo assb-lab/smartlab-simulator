@@ -7,7 +7,7 @@ export const DEFAULT_POISSON = 0.3;
 export const DEFAULT_MOSAIC_MAX_DEG = 0.35;
 
 export interface LayerStrain {
-  /** Degree of lattice relaxation R in [0, 1]: 0 = fully coherent to substrate, 1 = fully relaxed bulk. */
+  /** Surface (or uniform) lattice relaxation degree R in [0, 1]: 0 = fully coherent to substrate, 1 = fully relaxed bulk. */
   relaxation: number;
   /** Poisson's ratio ν in [0, 0.49]: ε⊥ = -(2ν / (1 - ν)) ε∥. */
   poisson: number;
@@ -15,11 +15,20 @@ export interface LayerStrain {
   misfit?: number;
   /** Transverse mosaic FWHM (deg) at full relaxation R = 1 (default 0.35°). */
   mosaicMaxDeg?: number;
+  /**
+   * Depth-graded relaxation spread in [0, 1] (default 0 = uniform strain).
+   * When > 0, relaxation varies continuously with depth from
+   * R_interface = R * (1 - gradient) at the substrate interface to R_surface = R at the top.
+   */
+  gradient?: number;
 }
 export interface LayerStrainMetrics {
   layerId: string;
   layerName: string;
   relaxation: number;
+  gradient: number;
+  relaxationBottom: number;
+  relaxationTop: number;
   poisson: number;
   mosaicMaxDeg: number;
   mosaicFwhmDeg: number;
@@ -29,8 +38,12 @@ export interface LayerStrainMetrics {
   substrateInPlaneA: number;
   bulkInPlaneA: number;
   inPlaneA: number;
+  inPlaneABottom: number;
+  inPlaneATop: number;
   bulkOutOfPlaneA: number;
   outOfPlaneA: number;
+  outOfPlaneABottom: number;
+  outOfPlaneATop: number;
 }
 export interface FilmLayer {
   id: string;
@@ -75,6 +88,7 @@ export function ptoStack(
   poisson = DEFAULT_POISSON,
   thicknessNm = 40,
   mosaicMaxDeg = DEFAULT_MOSAIC_MAX_DEG,
+  gradient = 0,
 ): FilmStack {
   return validateStack({
     kind: "stack",
@@ -87,7 +101,12 @@ export function ptoStack(
         normal: [0, 0, 1],
         incident: [1, 0, 0],
         thicknessNm,
-        strain: { relaxation, poisson, mosaicMaxDeg },
+        strain: {
+          relaxation,
+          poisson,
+          mosaicMaxDeg,
+          ...(gradient > 0 ? { gradient } : {}),
+        },
       },
       {
         id: "STO",
@@ -136,6 +155,13 @@ export function samplePhases(sample: Sample): string[] {
 export function phaseName(sample: Sample, id: string) {
   return asStack(sample).layers.find((l) => l.id === id)?.name ?? id;
 }
+interface CompiledLayerGrade {
+  basisBottom: Vec[];
+  basisTop: Vec[];
+  rBottom: number;
+  rTop: number;
+  mosaicMaxRad: number;
+}
 interface CompiledLayer {
   phase: string;
   basis: Vec[];
@@ -147,6 +173,7 @@ interface CompiledLayer {
   absorption: number;
   mosaicRad: number;
   relaxation: number;
+  grade?: CompiledLayerGrade;
   strainMetrics?: LayerStrainMetrics;
   factor: (hkl: Vec, q: Vec) => number;
 }
@@ -204,6 +231,7 @@ export function compiledLayers(sample: Sample) {
     let density = crystal.electronDensity;
     let mosaicRad = 0;
     let relaxation = 0;
+    let grade: CompiledLayerGrade | undefined;
     let strainMetrics: LayerStrainMetrics | undefined;
     let scaleBound = 1;
     if (layer.strain) {
@@ -211,38 +239,68 @@ export function compiledLayers(sample: Sample) {
       const bulkOutOfPlaneA = tau / Math.hypot(...combineVec(crystal.reciprocal, layer.normal));
       const misfit =
         layer.strain.misfit ?? (substrateInPlaneA - bulkInPlaneA) / bulkInPlaneA;
-      relaxation = layer.strain.relaxation;
+      const rTop = layer.strain.relaxation;
+      const gradient = layer.strain.gradient ?? 0;
+      const rBottom = rTop * (1 - gradient);
+      const rMid = (rBottom + rTop) / 2;
+      relaxation = rMid;
       const poisson = layer.strain.poisson;
-      const inPlaneStrain = (1 - relaxation) * misfit;
-      const outOfPlaneStrain = -((2 * poisson) / (1 - poisson)) * inPlaneStrain;
-      const sPar = 1 + inPlaneStrain;
-      const sPerp = 1 + outOfPlaneStrain;
-      if (!(sPar > 0.5 && sPar < 2 && sPerp > 0.5 && sPerp < 2)) {
-        throw Error("格子歪み量が有効範囲を超えています。ミスマッチまたはポアソン比を確認してください。");
-      }
-      basis = basis.map(([x, y, z]) => [x / sPar, y / sPar, z / sPerp]) as [Vec, Vec, Vec];
-      const volScale = sPar * sPar * sPerp;
+      const scalesAt = (rVal: number) => {
+        const epsPar = (1 - rVal) * misfit;
+        const epsPerp = -((2 * poisson) / (1 - poisson)) * epsPar;
+        const sPar = 1 + epsPar;
+        const sPerp = 1 + epsPerp;
+        if (!(sPar > 0.5 && sPar < 2 && sPerp > 0.5 && sPerp < 2)) {
+          throw Error("格子歪み量が有効範囲を超えています。ミスマッチまたはポアソン比を確認してください。");
+        }
+        return { epsPar, epsPerp, sPar, sPerp };
+      };
+      const bot = scalesAt(rBottom);
+      const mid = scalesAt(rMid);
+      const top = scalesAt(rTop);
+      const unstrainedBasis = basis;
+      const scaleBasis = (sPar: number, sPerp: number) =>
+        unstrainedBasis.map(([x, y, z]) => [x / sPar, y / sPar, z / sPerp]) as [Vec, Vec, Vec];
+      basis = scaleBasis(mid.sPar, mid.sPerp);
+      const volScale = mid.sPar * mid.sPar * mid.sPerp;
       volume = crystal.volume * volScale;
       density = crystal.electronDensity / volScale;
-      scaleBound = Math.max(1, sPar, sPerp);
+      scaleBound = Math.max(1, bot.sPar, bot.sPerp, top.sPar, top.sPerp);
       const mosaicMaxDeg = layer.strain.mosaicMaxDeg ?? DEFAULT_MOSAIC_MAX_DEG;
-      const mosaicFwhmDeg = mosaicMaxDeg * relaxation;
-      mosaicRad = (mosaicFwhmDeg / 2.355) * (Math.PI / 180);
+      const mosaicMaxRad = (mosaicMaxDeg / 2.355) * (Math.PI / 180);
+      const mosaicFwhmDeg = mosaicMaxDeg * rTop;
+      mosaicRad = mosaicMaxRad * rTop;
+      if (gradient > 1e-6 && rTop - rBottom > 1e-6 && Math.abs(misfit) > 1e-6) {
+        grade = {
+          basisBottom: scaleBasis(bot.sPar, bot.sPerp),
+          basisTop: scaleBasis(top.sPar, top.sPerp),
+          rBottom,
+          rTop,
+          mosaicMaxRad,
+        };
+      }
       strainMetrics = {
         layerId: layer.id,
         layerName: layer.name,
-        relaxation,
+        relaxation: rTop,
+        gradient,
+        relaxationBottom: rBottom,
+        relaxationTop: rTop,
         poisson,
         mosaicMaxDeg,
         mosaicFwhmDeg,
         misfit,
-        inPlaneStrain,
-        outOfPlaneStrain,
+        inPlaneStrain: top.epsPar,
+        outOfPlaneStrain: top.epsPerp,
         substrateInPlaneA,
         bulkInPlaneA,
-        inPlaneA: bulkInPlaneA * sPar,
+        inPlaneA: bulkInPlaneA * top.sPar,
+        inPlaneABottom: bulkInPlaneA * bot.sPar,
+        inPlaneATop: bulkInPlaneA * top.sPar,
         bulkOutOfPlaneA,
-        outOfPlaneA: bulkOutOfPlaneA * sPerp,
+        outOfPlaneA: bulkOutOfPlaneA * top.sPerp,
+        outOfPlaneABottom: bulkOutOfPlaneA * bot.sPerp,
+        outOfPlaneATop: bulkOutOfPlaneA * top.sPerp,
       };
     }
     const limits = crystal.direct.map((v) =>
@@ -269,6 +327,7 @@ export function compiledLayers(sample: Sample) {
         : Infinity,
       mosaicRad,
       relaxation,
+      ...(grade ? { grade } : {}),
       strainMetrics,
       factor: (hkl: Vec, q: Vec) =>
         builtin
@@ -393,11 +452,18 @@ export function validateStack(value: unknown): FilmStack {
         (typeof mosaic !== "number" || !Number.isFinite(mosaic) || mosaic < 0 || mosaic > 5)
       )
         throw Error("緩和モザイク幅は 0 ～ 5° の範囲で指定してください。");
+      const grad = raw.gradient;
+      if (
+        grad !== undefined &&
+        (typeof grad !== "number" || !Number.isFinite(grad) || grad < 0 || grad > 1)
+      )
+        throw Error("緩和勾配は 0 ～ 1（0 ～ 100%）の範囲で指定してください。");
       strain = {
         relaxation: r,
         poisson: p,
         ...(m !== undefined ? { misfit: m } : {}),
         ...(mosaic !== undefined ? { mosaicMaxDeg: mosaic } : {}),
+        ...(grad !== undefined ? { gradient: grad } : {}),
       };
     }
     return {

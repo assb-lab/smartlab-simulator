@@ -37,6 +37,13 @@ export function reflectionInfo(sample: Sample, phase: Phase, hkl: Vec) {
   const q = reciprocalVector(phase, hkl, sample);
   return { d: (2 * Math.PI) / Math.hypot(...q), fSquared: layer.factor(hkl, q) };
 }
+export interface ReflectionGrade {
+  qBottom: Vec;
+  qTop: Vec;
+  rBottom: number;
+  rTop: number;
+  mosaicMaxRad: number;
+}
 export interface Reflection {
   phase: Phase;
   hkl: Vec;
@@ -46,6 +53,7 @@ export interface Reflection {
   thickness: number;
   mosaicRad: number;
   relaxation: number;
+  grade?: ReflectionGrade;
 }
 const presetCatalogs = new Map<string, Reflection[]>();
 const stackCatalogs = new WeakMap<FilmStack, Reflection[]>();
@@ -69,6 +77,18 @@ export function reflections(sample: Sample) {
           const amplitude =
             ((f2 / cr.volume ** 2) * (cr.thickness ? (cr.thickness * 10) ** 2 : 350000)) /
             cr.domains;
+          const qBotRaw = cr.grade
+            ? add(
+                add(scale(cr.grade.basisBottom[0], h), scale(cr.grade.basisBottom[1], k)),
+                scale(cr.grade.basisBottom[2], l),
+              )
+            : undefined;
+          const qTopRaw = cr.grade
+            ? add(
+                add(scale(cr.grade.basisTop[0], h), scale(cr.grade.basisTop[1], k)),
+                scale(cr.grade.basisTop[2], l),
+              )
+            : undefined;
           for (let d = 0; d < cr.domains; d++)
             points.push({
               phase: cr.phase,
@@ -79,6 +99,17 @@ export function reflections(sample: Sample) {
               thickness: cr.thickness,
               mosaicRad: cr.mosaicRad,
               relaxation: cr.relaxation,
+              ...(cr.grade && qBotRaw && qTopRaw
+                ? {
+                    grade: {
+                      qBottom: rotZ(qBotRaw, 90 * d),
+                      qTop: rotZ(qTopRaw, 90 * d),
+                      rBottom: cr.grade.rBottom,
+                      rTop: cr.grade.rTop,
+                      mosaicMaxRad: cr.grade.mosaicMaxRad,
+                    },
+                  }
+                : {}),
             });
         }
   }
@@ -87,19 +118,41 @@ export function reflections(sample: Sample) {
   return points;
 }
 // Index xy so a scan only sums reflections within its angular resolution.
-type Bins = Map<string, Reflection[]>;
-const presetIndexes = new Map<string, Bins>();
-const stackIndexes = new WeakMap<FilmStack, Bins>();
+interface SpatialIndex {
+  bins: Map<string, Reflection[]>;
+  hasGraded: boolean;
+}
+const presetIndexes = new Map<string, SpatialIndex>();
+const stackIndexes = new WeakMap<FilmStack, SpatialIndex>();
 const binSize = 0.1;
 export function nearby(sample: Sample, q: Vec, span = 1) {
   let index = typeof sample === "string" ? presetIndexes.get(sample) : stackIndexes.get(sample);
   if (!index) {
-    index = new Map();
+    const bins = new Map<string, Reflection[]>();
+    let hasGraded = false;
+    const addToBin = (bx: number, by: number, r: Reflection) => {
+      const key = bx + "," + by;
+      let list = bins.get(key);
+      if (!list) {
+        list = [];
+        bins.set(key, list);
+      }
+      list.push(r);
+    };
     for (const r of reflections(sample)) {
-      const key = Math.floor(r.q[0] / binSize) + "," + Math.floor(r.q[1] / binSize);
-      if (!index.has(key)) index.set(key, []);
-      index.get(key)!.push(r);
+      if (r.grade) {
+        hasGraded = true;
+        const minX = Math.floor(Math.min(r.q[0], r.grade.qBottom[0], r.grade.qTop[0]) / binSize);
+        const maxX = Math.floor(Math.max(r.q[0], r.grade.qBottom[0], r.grade.qTop[0]) / binSize);
+        const minY = Math.floor(Math.min(r.q[1], r.grade.qBottom[1], r.grade.qTop[1]) / binSize);
+        const maxY = Math.floor(Math.max(r.q[1], r.grade.qBottom[1], r.grade.qTop[1]) / binSize);
+        for (let bx = minX; bx <= maxX; bx++)
+          for (let by = minY; by <= maxY; by++) addToBin(bx, by, r);
+      } else {
+        addToBin(Math.floor(r.q[0] / binSize), Math.floor(r.q[1] / binSize), r);
+      }
     }
+    index = { bins, hasGraded };
     if (typeof sample === "string") presetIndexes.set(sample, index);
     else stackIndexes.set(sample, index);
   }
@@ -107,10 +160,21 @@ export function nearby(sample: Sample, q: Vec, span = 1) {
     iy = Math.floor(q[1] / binSize);
   const r = Math.max(1, Math.ceil(span));
   const found: Reflection[] = [];
+  const seen = index.hasGraded ? new Set<Reflection>() : undefined;
   for (let x = ix - r; x <= ix + r; x++)
     for (let y = iy - r; y <= iy + r; y++) {
-      const bin = index.get(x + "," + y);
-      if (bin) found.push(...bin);
+      const bin = index.bins.get(x + "," + y);
+      if (!bin) continue;
+      if (seen) {
+        for (const item of bin) {
+          if (!seen.has(item)) {
+            seen.add(item);
+            found.push(item);
+          }
+        }
+      } else {
+        found.push(...bin);
+      }
     }
   return found;
 }

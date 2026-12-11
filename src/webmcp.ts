@@ -806,6 +806,13 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
             maximum: 1,
             description: "Lattice relaxation degree R (0 = fully coherent to substrate, 1 = fully relaxed bulk).",
           },
+          gradient: {
+            type: "number",
+            minimum: 0,
+            maximum: 1,
+            description:
+              "Depth-graded relaxation spread (0 = uniform, 1 = graded continuously from R_interface=0 to R_surface=R, creating a diagonal RSM relaxation streak).",
+          },
           poisson: {
             type: "number",
             minimum: 0,
@@ -863,6 +870,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           new Set([
             "sample",
             "relaxation",
+            "gradient",
             "poisson",
             "mosaicMaxDeg",
             "spectrum",
@@ -879,16 +887,22 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         // Validate every argument before mutating any state so partial failures cannot occur.
         const sampleChoice = readEnum(input, "sample", ["film", "pto", "silicon"] as const);
         const relaxation = readFiniteNumber(input, "relaxation");
+        const gradient = readFiniteNumber(input, "gradient");
         const poisson = readFiniteNumber(input, "poisson");
         const mosaicMaxDeg = readFiniteNumber(input, "mosaicMaxDeg");
         if (relaxation !== undefined && (relaxation < 0 || relaxation > 1))
           throw Error("relaxation は 0 ～ 1 の範囲で指定してください。");
+        if (gradient !== undefined && (gradient < 0 || gradient > 1))
+          throw Error("gradient は 0 ～ 1 の範囲で指定してください。");
         if (poisson !== undefined && (poisson < 0 || poisson > 0.49))
           throw Error("poisson は 0 ～ 0.49 の範囲で指定してください。");
         if (mosaicMaxDeg !== undefined && (mosaicMaxDeg < 0 || mosaicMaxDeg > 5))
           throw Error("mosaicMaxDeg は 0 ～ 5° の範囲で指定してください。");
         const hasStrainPatch =
-          relaxation !== undefined || poisson !== undefined || mosaicMaxDeg !== undefined;
+          relaxation !== undefined ||
+          gradient !== undefined ||
+          poisson !== undefined ||
+          mosaicMaxDeg !== undefined;
         const willHaveStrain =
           sampleChoice === "pto"
             ? true
@@ -952,6 +966,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         if (hasStrainPatch && bridge.setStrain) {
           bridge.setStrain({
             ...(relaxation !== undefined ? { relaxation } : {}),
+            ...(gradient !== undefined ? { gradient } : {}),
             ...(poisson !== undefined ? { poisson } : {}),
             ...(mosaicMaxDeg !== undefined ? { mosaicMaxDeg } : {}),
           });

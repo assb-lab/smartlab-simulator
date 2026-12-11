@@ -645,35 +645,98 @@ export function identifyPeak(
           ["ka2", 1 / 3, K_ALPHA1 / K_ALPHA2],
         ]
       : [["ka1", 1, 1]];
-  const binSpan = broadening ? Math.max(1, Math.ceil((4 * sigmaT) / 0.1)) : 1;
+  const maxMosaicRad = compiledLayers(sample).reduce((m, l) => Math.max(m, l.mosaicRad), 0);
+  const maxMosaicQ = maxMosaicRad * Math.hypot(point.q[0], point.q[1], point.q[2]);
+  const binSpan =
+    broadening || maxMosaicQ > 0
+      ? Math.max(1, Math.ceil((4 * Math.hypot(sigmaT, maxMosaicQ)) / 0.1))
+      : 1;
   let best: IdentifiedPeak | undefined;
   for (const [line, weight, ratio] of lines) {
     const q = ratio === 1 ? point.q : scale(point.q, ratio);
     for (const r of nearby(sample, q, binSpan)) {
-      const dx = q[0] - r.q[0],
-        dy = q[1] - r.q[1],
-        dz = q[2] - r.q[2];
-      const transverse = peakGaussian(Math.hypot(dx, dy), sigmaT);
-      if (transverse < 1e-6) continue;
-      let axial: number;
-      if (r.thickness && broadening) {
-        const sigmaEffZ = Math.hypot(sigmaZ, 2.36 / (r.thickness * 10));
-        axial = peakGaussian(dz, sigmaEffZ);
-      } else if (r.thickness) {
-        if (Math.abs(dz) > Math.max(0.08, (2 * Math.PI) / (r.thickness * 10))) continue;
-        const t = r.thickness * 10;
-        const sinc2 = (v: number) => (Math.abs(v) < 1e-8 ? 1 : (Math.sin(v) / v) ** 2);
-        axial =
-          (sinc2(((dz - sigmaZ) * t) / 2) +
-            2 * sinc2((dz * t) / 2) +
-            sinc2(((dz + sigmaZ) * t) / 2)) /
-          4;
+      let contribution = 0;
+      let refQ = r.q;
+      if (r.grade) {
+        const { qBottom, qTop, rBottom, rTop, mosaicMaxRad } = r.grade;
+        const sx = qTop[0] - qBottom[0],
+          sy = qTop[1] - qBottom[1],
+          sz = qTop[2] - qBottom[2];
+        const segLen2 = sx * sx + sy * sy + sz * sz;
+        const ox = q[0] - qBottom[0],
+          oy = q[1] - qBottom[1],
+          oz = q[2] - qBottom[2];
+        const u = segLen2 > 1e-12 ? Math.max(0, Math.min(1, (ox * sx + oy * sy + oz * sz) / segLen2)) : 0;
+        const qx = qBottom[0] + u * sx,
+          qy = qBottom[1] + u * sy,
+          qz = qBottom[2] + u * sz;
+        refQ = [qx, qy, qz];
+        const qLen = Math.hypot(qx, qy, qz);
+        const rLocal = rBottom + (rTop - rBottom) * u;
+        const ux = qx / qLen,
+          uy = qy / qLen,
+          uz = qz / qLen;
+        const ldx = q[0] - qx,
+          ldy = q[1] - qy,
+          ldz = q[2] - qz;
+        const qRad = ldx * ux + ldy * uy + ldz * uz;
+        const qPerp = Math.hypot(ldx - qRad * ux, ldy - qRad * uy, ldz - qRad * uz);
+        const sigmaAng = Math.hypot(sigmaT, qLen * mosaicMaxRad * rLocal);
+        const sigmaRad = Math.hypot(
+          sigmaZ,
+          0.0012 * rLocal * qLen,
+          r.thickness ? 2.36 / (r.thickness * 10) : 0,
+        );
+        const transverse = peakGaussian(qPerp, sigmaAng);
+        if (transverse < 1e-6) continue;
+        contribution =
+          weight * r.amplitude * (sigmaT / sigmaAng) * peakGaussian(qRad, sigmaRad) * transverse;
+      } else if (r.mosaicRad > 0 || r.relaxation > 0) {
+        const qLen = Math.hypot(r.q[0], r.q[1], r.q[2]);
+        const ux = r.q[0] / qLen,
+          uy = r.q[1] / qLen,
+          uz = r.q[2] / qLen;
+        const dx = q[0] - r.q[0],
+          dy = q[1] - r.q[1],
+          dz = q[2] - r.q[2];
+        const qRad = dx * ux + dy * uy + dz * uz;
+        const qPerp = Math.hypot(dx - qRad * ux, dy - qRad * uy, dz - qRad * uz);
+        const sigmaAng = Math.hypot(sigmaT, qLen * r.mosaicRad);
+        const transverse = peakGaussian(qPerp, sigmaAng);
+        if (transverse < 1e-6) continue;
+        const sigmaRad = Math.hypot(
+          sigmaZ,
+          0.0012 * r.relaxation * qLen,
+          r.thickness ? 2.36 / (r.thickness * 10) : 0,
+        );
+        contribution =
+          weight * r.amplitude * (sigmaT / sigmaAng) * peakGaussian(qRad, sigmaRad) * transverse;
       } else {
-        axial = peakGaussian(dz, sigmaZ);
+        const dx = q[0] - r.q[0],
+          dy = q[1] - r.q[1],
+          dz = q[2] - r.q[2];
+        const transverse = peakGaussian(Math.hypot(dx, dy), sigmaT);
+        if (transverse < 1e-6) continue;
+        let axial: number;
+        if (r.thickness && broadening) {
+          const sigmaEffZ = Math.hypot(sigmaZ, 2.36 / (r.thickness * 10));
+          axial = peakGaussian(dz, sigmaEffZ);
+        } else if (r.thickness) {
+          if (Math.abs(dz) > Math.max(0.08, (2 * Math.PI) / (r.thickness * 10))) continue;
+          const t = r.thickness * 10;
+          const sinc2 = (v: number) => (Math.abs(v) < 1e-8 ? 1 : (Math.sin(v) / v) ** 2);
+          axial =
+            (sinc2(((dz - sigmaZ) * t) / 2) +
+              2 * sinc2((dz * t) / 2) +
+              sinc2(((dz + sigmaZ) * t) / 2)) /
+            4;
+        } else {
+          axial = peakGaussian(dz, sigmaZ);
+        }
+        contribution = weight * r.amplitude * axial * transverse;
       }
-      const contribution = weight * r.amplitude * axial * transverse;
       if (contribution >= 15 && (!best || contribution > best.contribution)) {
-        const qLen = Math.hypot(...r.q);
+        const qLen = Math.hypot(...refQ);
         const lambda = line === "ka2" ? K_ALPHA2 : K_ALPHA1;
         best = {
           reflection: r,

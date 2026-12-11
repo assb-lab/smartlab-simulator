@@ -964,6 +964,19 @@ dialog ul {
   border-color: var(--science-blue);
   color: #fff;
 }
+.strain-grade-row label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.strain-grade-val {
+  font-size: 11px;
+  color: var(--science-blue);
+  min-width: 30px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
 .strain-metrics {
   font-size: 10px;
   line-height: 1.35;

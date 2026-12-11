@@ -390,6 +390,23 @@ export function StackEditor(props: {
                           />
                         </label>
                         <label>
+                          緩和勾配 (%)
+                          <input
+                            aria-label="緩和勾配 (%)"
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="5"
+                            value={Number(((layer().strain!.gradient ?? 0) * 100).toFixed(1))}
+                            onInput={(event) => {
+                              const pct = event.currentTarget.valueAsNumber;
+                              if (Number.isFinite(pct)) {
+                                editStrain({ gradient: Math.max(0, Math.min(1, pct / 100)) });
+                              }
+                            }}
+                          />
+                        </label>
+                        <label>
                           ポアソン比 ν
                           <input
                             aria-label="ポアソン比 ν"
@@ -434,12 +451,26 @@ export function StackEditor(props: {
                       />
                       {strainPreview() && (
                         <p class="stack-strain-readout">
-                          a∥ = {strainPreview()!.inPlaneA.toFixed(3)} Å（ε∥{" "}
-                          {(strainPreview()!.inPlaneStrain * 100).toFixed(2)}%）· c⊥ ={" "}
-                          {strainPreview()!.outOfPlaneA.toFixed(3)} Å（ε⊥{" "}
-                          {(strainPreview()!.outOfPlaneStrain * 100 >= 0 ? "+" : "") +
-                            (strainPreview()!.outOfPlaneStrain * 100).toFixed(2)}
-                          %）· Δω = {strainPreview()!.mosaicFwhmDeg.toFixed(2)}°
+                          {strainPreview()!.gradient > 0 && strainPreview()!.relaxation > 0 ? (
+                            <>
+                              界面 R={Math.round(strainPreview()!.relaxationBottom * 100)}% → 表面 R=
+                              {Math.round(strainPreview()!.relaxationTop * 100)}% · a∥ ={" "}
+                              {strainPreview()!.inPlaneABottom.toFixed(3)}–
+                              {strainPreview()!.inPlaneATop.toFixed(3)} Å · c⊥ ={" "}
+                              {strainPreview()!.outOfPlaneABottom.toFixed(3)}–
+                              {strainPreview()!.outOfPlaneATop.toFixed(3)} Å · Δω ≤{" "}
+                              {strainPreview()!.mosaicFwhmDeg.toFixed(2)}°
+                            </>
+                          ) : (
+                            <>
+                              a∥ = {strainPreview()!.inPlaneA.toFixed(3)} Å（ε∥{" "}
+                              {(strainPreview()!.inPlaneStrain * 100).toFixed(2)}%）· c⊥ ={" "}
+                              {strainPreview()!.outOfPlaneA.toFixed(3)} Å（ε⊥{" "}
+                              {(strainPreview()!.outOfPlaneStrain * 100 >= 0 ? "+" : "") +
+                                (strainPreview()!.outOfPlaneStrain * 100).toFixed(2)}
+                              %）· Δω = {strainPreview()!.mosaicFwhmDeg.toFixed(2)}°
+                            </>
+                          )}
                         </p>
                       )}
                     </>
