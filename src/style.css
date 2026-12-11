@@ -113,9 +113,9 @@ main {
   gap: 5px;
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid #8ea6d8;
-  background: #243b84;
-  color: #e4ebf6;
+  border: 1px solid var(--brand-secondary);
+  background: color-mix(in srgb, var(--science-blue) 78%, var(--navy));
+  color: var(--edge);
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;

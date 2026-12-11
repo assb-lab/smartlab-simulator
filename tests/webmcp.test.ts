@@ -261,6 +261,25 @@ test("WebMCP alignment workflow (unaligned mount -> half-cut Z scan) and 2D/In-p
   assert.ok(Math.abs(setRes.mount.z - 1.08) < 1e-6);
   assert.ok(Math.abs(setRes.pose.z - 0.7) < 1e-6);
 
+  // Specifying the same sample alongside another field must NOT reset the unaligned mount or pose.
+  const sameSample = (await h.call("smartlab_set_sample_and_source", {
+    sample: "silicon",
+    spectrum: "doublet",
+  })) as Record<string, any>;
+  assert.equal(sameSample.spectrum, "doublet");
+  assert.ok(Math.abs(sameSample.mount.z - 1.08) < 1e-6);
+  assert.ok(Math.abs(sameSample.pose.z - 0.7) < 1e-6);
+
+  // Invalid argument must fail atomically without mutating spectrum.
+  await assert.rejects(() =>
+    h.call("smartlab_set_sample_and_source", {
+      spectrum: "ka1",
+      playbackSpeed: 999,
+    }),
+  );
+  assert.equal(((await h.call("smartlab_get_state")) as Record<string, any>).spectrum, "doublet");
+  await h.call("smartlab_set_sample_and_source", { spectrum: "ka1" });
+
   const zScan = (await h.call("smartlab_run_scan", {
     config: { mode: "height", range: "absolute", start: 0.5, end: 1.5, step: 0.02 },
     instant: true,
@@ -302,8 +321,56 @@ test("WebMCP alignment workflow (unaligned mount -> half-cut Z scan) and 2D/In-p
     maxPoints: 40,
     includeCsv: true,
   })) as Record<string, any>;
+  assert.ok(typeof result.stride === "number" && result.stride >= 1);
   assert.ok(Array.isArray(result.points) && result.points.length <= 40 && result.points.length > 0);
   assert.ok(typeof result.csv === "string" && result.csv.includes("detector_window_deg"));
+
+  // Standalone range & stepRange conversion matches UI offset semantics.
+  const cfgRel = (await h.call("smartlab_configure_scan", {
+    mode: "rsm",
+    acquisition: "continuous",
+    range: "absolute",
+    start: 45,
+    end: 47,
+    stepRange: "relative",
+    stepStart: -0.3,
+    stepEnd: 0.3,
+    moveToPresetBase: true,
+    instant: true,
+  })) as Record<string, any>;
+  const base2t = cfgRel.pose.twoTheta;
+  const baseOm = cfgRel.pose.omega;
+  const converted = (await h.call("smartlab_configure_scan", {
+    range: "relative",
+    stepRange: "absolute",
+  })) as Record<string, any>;
+  assert.equal(converted.plan.range, "relative");
+  assert.ok(Math.abs(converted.plan.start - (45 - base2t)) < 1e-3);
+  assert.ok(Math.abs(converted.plan.end - (47 - base2t)) < 1e-3);
+  assert.equal(converted.plan.stepRange, "absolute");
+  assert.ok(Math.abs(converted.plan.stepStart - (baseOm - 0.3)) < 1e-3);
+  assert.ok(Math.abs(converted.plan.stepEnd - (baseOm + 0.3)) < 1e-3);
+
+  // Unknown keys and incompatible options are rejected explicitly (never silently ignored).
+  await assert.rejects(() => h.call("smartlab_configure_scan", { strat: 10 }));
+  await assert.rejects(() =>
+    h.call("smartlab_configure_scan", { mode: "symmetric", acquisition: "2d" }),
+  );
+  await assert.rejects(() =>
+    h.call("smartlab_configure_scan", { mode: "symmetric", rsmScan: "omegaStepTwoTheta" }),
+  );
+  await assert.rejects(() =>
+    h.call("smartlab_configure_scan", { mode: "symmetric", axis: "phi" }),
+  );
+  await assert.rejects(() => h.call("smartlab_configure_scan", { rows: 3.5 }));
+  await assert.rejects(() =>
+    h.call("smartlab_set_sample_and_source", { mount: { z: 999 } }),
+  );
+
+  // smartlab_run_scan exposes full config schema properties.
+  const runScanTool = h.registry.get("smartlab_run_scan")?.tool;
+  const configSchema = (runScanTool?.inputSchema?.properties as any)?.config;
+  assert.ok(configSchema?.properties?.mode && configSchema?.properties?.acquisition);
 
   // In-plane RSM configuration
   const cfgIp = (await h.call("smartlab_configure_scan", {

@@ -1,4 +1,4 @@
-import { createMemo, createSignal, onCleanup } from "solid-js";
+import { createMemo, createSignal, flush, onCleanup } from "solid-js";
 import {
   alignedMount,
   axes,
@@ -149,7 +149,9 @@ export function App() {
   let dialog!: HTMLDialogElement, importFile!: HTMLInputElement;
   let frame = 0;
   let cancelMotionWait: (() => void) | undefined;
-  let finishScanWait: ((result?: { scanIndex: number; scan: Scan }) => void) | undefined;
+  let finishScanWait:
+    | ((result?: { scanIndex: number; scan: Scan }, error?: unknown) => void)
+    | undefined;
   let errorTimer: number | undefined;
   let lastPlanToast = "";
   const [toastSeq, setToastSeq] = createSignal(0);
@@ -221,8 +223,14 @@ export function App() {
       showError(e instanceof Error ? e.message : String(e));
     }
   }
+  function abortPendingMotion() {
+    const cb = cancelMotionWait;
+    cancelMotionWait = undefined;
+    cb?.();
+  }
   function travel(target: Pose, arrived?: () => void) {
     validatePose(target);
+    abortPendingMotion();
     cancelAnimationFrame(frame);
     const from = pose();
     const duration = travelMilliseconds(from, target);
@@ -251,23 +259,18 @@ export function App() {
   }
   function move(p: Pose) {
     if (busy()) return;
-    const prevAbort = cancelMotionWait;
-    cancelMotionWait = undefined;
-    prevAbort?.();
     travel(p);
     setSelected(-1);
   }
-  function halt() {
+  function halt(reason?: Error) {
     cancelAnimationFrame(frame);
     setDestination(pose());
     setMoving(false);
     setBusy(false);
-    const abortMove = cancelMotionWait;
-    cancelMotionWait = undefined;
-    abortMove?.();
+    abortPendingMotion();
     const abortScan = finishScanWait;
     finishScanWait = undefined;
-    abortScan?.(undefined);
+    abortScan?.(undefined, reason);
   }
   function chooseMode(m: Mode, s = sample()) {
     const next = preset(m, s, destination(), plan().optics);
@@ -323,9 +326,9 @@ export function App() {
   }
   function startScan(
     options = plan(),
-    onDone?: (result?: { scanIndex: number; scan: Scan }) => void,
-  ) {
-    if (busy()) return;
+    onDone?: (result?: { scanIndex: number; scan: Scan }, error?: unknown) => void,
+  ): boolean {
+    if (busy()) return false;
     const actual = { ...options, base: destination() };
     const points = planPoints(actual);
     const timing = planSummary(actual);
@@ -334,6 +337,15 @@ export function App() {
       m = mount();
     const scan: Scan = { plan: actual, data: [], sample: s, spectrum: sp, complete: false };
     const history = scans().slice(-11);
+    const twoDimOr1dOmega = is1DOmegaRsm(actual) || is2DRsm(actual);
+    const increment = Math.sign(timing.end - timing.start) * timing.step;
+    const coordAt = (stepIdx: number) =>
+      stepIdx === timing.points - 1 ? timing.end : timing.start + stepIdx * increment;
+    const gonioPose = (band: number, stepIdx: number) =>
+      scanPoseAt(actual, coordAt(stepIdx), band, 0);
+    // Validate the initial target pose before flipping busy so errors never strand busy=true.
+    const firstTarget = twoDimOr1dOmega ? gonioPose(0, 0) : points[0].pose;
+    validatePose(firstTarget);
     finishScanWait = onDone;
     setPlan(actual);
     setBusy(true);
@@ -358,12 +370,7 @@ export function App() {
         notifyDone();
       }
     };
-    if (is1DOmegaRsm(actual) || is2DRsm(actual)) {
-      const increment = Math.sign(timing.end - timing.start) * timing.step;
-      const coordAt = (stepIdx: number) =>
-        stepIdx === timing.points - 1 ? timing.end : timing.start + stepIdx * increment;
-      const gonioPose = (band: number, stepIdx: number) =>
-        scanPoseAt(actual, coordAt(stepIdx), band, 0);
+    if (twoDimOr1dOmega) {
       const maxStepsPerFrame = Math.max(1, Math.floor(512 / timing.channels));
       const singleExposure = actual.acquisition === "1d-single";
       const broadening = rsm2DBroadening(actual);
@@ -428,14 +435,19 @@ export function App() {
             );
             frame = requestAnimationFrame(tick);
           } catch (e) {
-            halt();
+            halt(e instanceof Error ? e : Error(String(e)));
             showError(e instanceof Error ? e.message : String(e));
           }
         }
         frame = requestAnimationFrame(tick);
       }
-      travel(gonioPose(0, 0), acquireBand);
-      return;
+      try {
+        travel(firstTarget, acquireBand);
+      } catch (e) {
+        halt(e instanceof Error ? e : Error(String(e)));
+        throw e;
+      }
+      return true;
     }
     let total = 0;
     function acquireRow() {
@@ -488,13 +500,19 @@ export function App() {
           );
           frame = requestAnimationFrame(tick);
         } catch (e) {
-          halt();
+          halt(e instanceof Error ? e : Error(String(e)));
           showError(e instanceof Error ? e.message : String(e));
         }
       }
       frame = requestAnimationFrame(tick);
     }
-    travel(points[0].pose, acquireRow);
+    try {
+      travel(firstTarget, acquireRow);
+    } catch (e) {
+      halt(e instanceof Error ? e : Error(String(e)));
+      throw e;
+    }
+    return true;
   }
   function setNumber(key: Axis, value: number, el?: HTMLInputElement) {
     attempt(() => move({ ...destination(), [key]: value }));
@@ -597,6 +615,7 @@ export function App() {
     target: Pose,
     options?: { instant?: boolean; signal?: AbortSignal },
   ): Promise<Pose> {
+    flush();
     if (busy()) return Promise.reject(Error("走査中は軸移動できません。先に停止してください。"));
     validatePose(target);
     if (options?.signal?.aborted) {
@@ -605,10 +624,8 @@ export function App() {
         reason instanceof Error ? reason : new DOMException("Tool execution was aborted.", "AbortError"),
       );
     }
-    const prevAbort = cancelMotionWait;
-    cancelMotionWait = undefined;
-    prevAbort?.();
     if (options?.instant) {
+      abortPendingMotion();
       cancelAnimationFrame(frame);
       setPose(target);
       setDestination(target);
@@ -642,7 +659,6 @@ export function App() {
             : new DOMException("Tool execution was aborted.", "AbortError"),
         );
       };
-      cancelMotionWait = onCancel;
       signal?.addEventListener("abort", onAbort, { once: true });
       travel(target, () => {
         if (settled) return;
@@ -650,12 +666,14 @@ export function App() {
         cleanup();
         resolve(target);
       });
+      if (!settled) cancelMotionWait = onCancel;
     });
   }
   function runScanForMcp(
     actualPlan: Plan,
     options?: { instant?: boolean; playbackSpeed?: number; signal?: AbortSignal },
   ): Promise<{ scanIndex: number; scan: Scan }> {
+    flush();
     if (busy()) return Promise.reject(Error("別のスキャンが実行中です。先に停止してください。"));
     if (options?.signal?.aborted) {
       const reason = options.signal.reason;
@@ -675,6 +693,7 @@ export function App() {
       const scan: Scan = { plan: actual, data, sample: s, spectrum: sp, complete: true };
       const history = scans().slice(-11);
       const nextIndex = history.length;
+      abortPendingMotion();
       cancelAnimationFrame(frame);
       setPlan(actual);
       setScans([...history, scan]);
@@ -692,13 +711,17 @@ export function App() {
       return Promise.resolve({ scanIndex: nextIndex, scan });
     }
     const prevSpeed = speed();
-    if (options?.playbackSpeed !== undefined) setSpeed(options.playbackSpeed);
+    const overrideSpeed = options?.playbackSpeed;
+    if (overrideSpeed !== undefined) setSpeed(overrideSpeed);
     return new Promise((resolve, reject) => {
       const signal = options?.signal;
       let settled = false;
       const restore = () => {
         signal?.removeEventListener("abort", onAbort);
-        if (options?.playbackSpeed !== undefined) setSpeed(prevSpeed);
+        if (overrideSpeed !== undefined) {
+          flush();
+          if (speed() === overrideSpeed) setSpeed(prevSpeed);
+        }
       };
       const onAbort = () => {
         if (settled) return;
@@ -714,13 +737,19 @@ export function App() {
       };
       signal?.addEventListener("abort", onAbort, { once: true });
       try {
-        startScan(actualPlan, (result) => {
+        const started = startScan(actualPlan, (result, err) => {
           if (settled) return;
           settled = true;
           restore();
           if (result) resolve(result);
+          else if (err !== undefined) reject(err instanceof Error ? err : Error(String(err)));
           else reject(Error("スキャンが中断されました。"));
         });
+        if (!started && !settled) {
+          settled = true;
+          restore();
+          reject(Error("別のスキャンが実行中です。先に停止してください。"));
+        }
       } catch (e) {
         if (!settled) {
           settled = true;
@@ -731,21 +760,25 @@ export function App() {
     });
   }
   const webMcp = registerWebMcpTools({
-    getState: () => ({
-      sample: sample(),
-      spectrum: spectrum(),
-      mount: mount(),
-      pose: pose(),
-      destination: destination(),
-      plan: plan(),
-      scans: scans(),
-      scanIndex: scanIndex(),
-      busy: busy(),
-      moving: moving(),
-      returnToStart: returnToStart(),
-      speed: speed(),
-      view: view(),
-    }),
+    getState: () => {
+      // SolidJS 2.0 batches signal updates until flush(); flush here so immediate reads reflect prior writes.
+      flush();
+      return {
+        sample: sample(),
+        spectrum: spectrum(),
+        mount: mount(),
+        pose: pose(),
+        destination: destination(),
+        plan: plan(),
+        scans: scans(),
+        scanIndex: scanIndex(),
+        busy: busy(),
+        moving: moving(),
+        returnToStart: returnToStart(),
+        speed: speed(),
+        view: view(),
+      };
+    },
     setSample: (s) => chooseSample(s),
     setSpectrum: (sp) => setSpectrum(sp),
     setMount: async (nextMount, targetPose) => {
@@ -758,7 +791,7 @@ export function App() {
     setPlan: (nextPlan) => setPlan(nextPlan),
     moveTo: moveToForMcp,
     runScan: runScanForMcp,
-    halt,
+    halt: () => halt(),
     runCommand: (cmd) => {
       setCommand(cmd);
       return runCommand(cmd);
@@ -770,6 +803,7 @@ export function App() {
   });
   onCleanup(() => {
     disposed = true;
+    halt();
     webMcp.dispose();
   });
   function saveSession() {
@@ -1030,7 +1064,7 @@ export function App() {
               <i />
               {moving() ? "軸移動中" : busy() ? "走査中" : "操作待機中"}
               {moving() && !busy() && (
-                <button class="motion-stop" onClick={halt}>
+                <button class="motion-stop" onClick={() => halt()}>
                   移動を中止
                 </button>
               )}
@@ -1622,7 +1656,7 @@ export function App() {
                   </label>
                 </div>
                 {busy() ? (
-                  <button class="primary" onClick={halt}>
+                  <button class="primary" onClick={() => halt()}>
                     ■　停止
                   </button>
                 ) : (
@@ -1714,7 +1748,7 @@ export function App() {
           <p>
             W3C WebMCP（<code>document.modelContext</code>）対応ブラウザでは、装置状態取得・反射一覧・
             軸移動・反射位置移動・スキャン設定／実行・結果取得・模擬コマンドの 10 ツールを自動登録します。
-            登録中はヘッダーに <code>WebMCP</code> バッジが表示されます。
+            登録中はデスクトップ幅のヘッダーに <code>WebMCP</code> バッジが表示されます。
           </p>
           <h3>参照資料</h3>
           <details>

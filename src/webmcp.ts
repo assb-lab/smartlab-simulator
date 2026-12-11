@@ -44,6 +44,9 @@ import {
   rsmScans,
   rsmStepBounds,
   scanPoseAt,
+  supports1D,
+  supports1DSingle,
+  supports2D,
   switchAcquisition,
   switchRsmScan,
   type Mode,
@@ -147,9 +150,65 @@ export interface WebMcpBridge {
 const AXIS_KEYS = Object.keys(axes) as Axis[];
 const MODE_KEYS = Object.keys(modes) as Mode[];
 const RSM_SCAN_KEYS = Object.keys(rsmScans) as RsmScan[];
+const IN_PLANE_RSM_SCAN_KEYS = [
+  "phiStepTwoThetaChiPhi",
+  "phiStepTwoThetaChi",
+  "twoThetaChiStepPhi",
+  "twoThetaChiPhiStepPhi",
+] as const;
+const OUT_OF_PLANE_RSM_SCAN_KEYS = [
+  "omegaStepTwoTheta",
+  "omegaStepTwoThetaOmega",
+  "twoThetaStepOmega",
+  "twoThetaOmegaStepOmega",
+  "chiStepTwoThetaOmega",
+] as const;
 const ACQUISITION_KEYS = ["continuous", "step", "1d", "1d-single", "2d"] as const;
 const COUPLED_KEYS = ["twoThetaTheta", "twoThetaOmega", "twoThetaChiPhi"] as const;
 const VIEW_KEYS = ["goniometer", "instrument", "sample", "optics", "reciprocal"] as const;
+
+const CONFIGURE_SCAN_PROPERTIES = {
+  mode: { type: "string", enum: [...MODE_KEYS] },
+  acquisition: { type: "string", enum: [...ACQUISITION_KEYS] },
+  rsmScan: { type: "string", enum: [...RSM_SCAN_KEYS] },
+  axis: { type: "string", enum: [...AXIS_KEYS], description: "Axis for 'single' mode." },
+  range: { type: "string", enum: ["absolute", "relative"] },
+  start: { type: "number" },
+  end: { type: "number" },
+  step: { type: "number" },
+  stepRange: { type: "string", enum: ["absolute", "relative"] },
+  stepStart: { type: "number" },
+  stepEnd: { type: "number" },
+  rows: { type: "integer" },
+  speed: { type: "number" },
+  dwell: { type: "number" },
+  slit: { type: "number" },
+  detectorWindow: {
+    type: "number",
+    minimum: HYPIX_1D_MIN_WINDOW,
+    maximum: HYPIX_1D_MAX_WINDOW,
+  },
+  detectorDistance: { type: "number", enum: [...HYPIX_2D_DISTANCES] },
+  moveToPresetBase: {
+    type: "boolean",
+    description:
+      "When switching mode, also move the goniometer to the mode's default preset pose (default: false — preserves current pose so you can configure a scan around a previously targeted reflection; set true when switching to modes like in-plane that expect a grazing starting pose).",
+  },
+  instant: { type: "boolean", description: "Move immediately if moveToPresetBase is true." },
+} as const;
+const CONFIGURE_SCAN_ALLOWED_KEYS = new Set<string>(Object.keys(CONFIGURE_SCAN_PROPERTIES));
+
+function assertAllowedKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  label = "入力",
+) {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw Error(`${label}に未知のパラメータ "${key}" が含まれています。`);
+    }
+  }
+}
 
 function abortError(signal?: AbortSignal) {
   if (signal?.reason instanceof Error) return signal.reason;
@@ -323,6 +382,7 @@ function buildConfiguredPlan(
   pose: Pose,
   input: Record<string, unknown>,
 ): Plan {
+  assertAllowedKeys(input, CONFIGURE_SCAN_ALLOWED_KEYS, "スキャン設定");
   let next: Plan = { ...currentPlan, base: pose };
   const mode = readEnum(input, "mode", MODE_KEYS);
   if (mode && mode !== next.mode) {
@@ -332,24 +392,73 @@ function buildConfiguredPlan(
     }
   }
   const acquisition = readEnum(input, "acquisition", ACQUISITION_KEYS);
-  if (acquisition && acquisition !== next.acquisition) {
-    next = switchAcquisition(next, acquisition, next.base);
+  if (acquisition) {
+    if (
+      (acquisition === "1d" && !supports1D(next.mode)) ||
+      (acquisition === "1d-single" && !supports1DSingle(next.mode)) ||
+      (acquisition === "2d" && !supports2D(next.mode))
+    ) {
+      throw Error(`モード "${next.mode}" ではスキャンモード "${acquisition}" は使用できません。`);
+    }
+    if (acquisition !== next.acquisition) {
+      next = switchAcquisition(next, acquisition, next.base);
+    }
   }
   const rsmScan = readEnum(input, "rsmScan", RSM_SCAN_KEYS);
-  if (rsmScan && isRsmMode(next.mode)) {
+  if (rsmScan) {
+    if (!isRsmMode(next.mode)) {
+      throw Error("rsmScan は rsm / inplaneRsm モードでのみ指定できます。");
+    }
+    if (
+      next.mode === "inplaneRsm" &&
+      !(IN_PLANE_RSM_SCAN_KEYS as readonly string[]).includes(rsmScan)
+    ) {
+      throw Error(`inplaneRsm モードでは rsmScan "${rsmScan}" は使用できません。`);
+    }
+    if (
+      next.mode === "rsm" &&
+      !(OUT_OF_PLANE_RSM_SCAN_KEYS as readonly string[]).includes(rsmScan)
+    ) {
+      throw Error(`rsm モードでは面内用の rsmScan "${rsmScan}" は使用できません。`);
+    }
+    if (next.acquisition === "2d" && rsmScan !== "chiStepTwoThetaOmega") {
+      throw Error('2D 広域 RSM では rsmScan は "chiStepTwoThetaOmega" のみ使用できます。');
+    }
+    if (next.acquisition === "1d-single" && rsmScan !== "twoThetaStepOmega") {
+      throw Error('1D シングル露光 RSM では rsmScan は "twoThetaStepOmega" のみ使用できます。');
+    }
+    if (
+      next.acquisition === "1d" &&
+      (rsmScan === "omegaStepTwoThetaOmega" || rsmScan === "twoThetaOmegaStepOmega")
+    ) {
+      throw Error(`1D RSM では連動方式 "${rsmScan}" は使用できません（0D で指定してください）。`);
+    }
     next = switchRsmScan(next, rsmScan, next.base);
   }
-  if (next.mode === "single") {
-    const axis = readEnum(input, "axis", AXIS_KEYS);
-    if (axis) next = { ...next, axis };
+  const axis = readEnum(input, "axis", AXIS_KEYS);
+  if (axis) {
+    if (next.mode !== "single") {
+      throw Error('axis は "single"（任意軸）モードでのみ指定できます。');
+    }
+    next = { ...next, axis };
   }
-  const range = readEnum(input, "range", ["absolute", "relative"] as const);
-  if (range) next = { ...next, range };
   const prevStep =
     next.step ?? Math.abs(next.end - next.start) / Math.max(1, next.points - 1);
+  const range = readEnum(input, "range", ["absolute", "relative"] as const);
   const start = readFiniteNumber(input, "start");
   const end = readFiniteNumber(input, "end");
   const step = readFiniteNumber(input, "step");
+  if (range && range !== next.range) {
+    const offset = next.base[next.axis] * (range === "relative" ? -1 : 1);
+    next = {
+      ...next,
+      range,
+      start: start ?? Number((next.start + offset).toFixed(4)),
+      end: end ?? Number((next.end + offset).toFixed(4)),
+    };
+  } else if (range) {
+    next = { ...next, range };
+  }
   if (start !== undefined) next = { ...next, start };
   if (end !== undefined) next = { ...next, end };
   if (step !== undefined) {
@@ -361,14 +470,20 @@ function buildConfiguredPlan(
   const stepRange = readEnum(input, "stepRange", ["absolute", "relative"] as const);
   const stepStart = readFiniteNumber(input, "stepStart");
   const stepEnd = readFiniteNumber(input, "stepEnd");
-  if (isRsmMode(next.mode) && (stepRange !== undefined || stepStart !== undefined || stepEnd !== undefined)) {
+  if (stepRange !== undefined || stepStart !== undefined || stepEnd !== undefined) {
+    if (!isRsmMode(next.mode)) {
+      throw Error("stepRange / stepStart / stepEnd は rsm / inplaneRsm モードでのみ指定できます。");
+    }
     const b = rsmStepBounds(next);
-    const sStart = stepStart ?? b.rawStart;
-    const sEnd = stepEnd ?? b.rawEnd;
+    const targetMode = stepRange ?? b.mode;
+    const offset =
+      targetMode !== b.mode ? next.base[b.axis] * (targetMode === "relative" ? -1 : 1) : 0;
+    const sStart = stepStart ?? Number((b.rawStart + offset).toFixed(4));
+    const sEnd = stepEnd ?? Number((b.rawEnd + offset).toFixed(4));
     const half = Math.abs(sEnd - sStart) / 2;
     next = {
       ...next,
-      stepRange: stepRange ?? b.mode,
+      stepRange: targetMode,
       stepStart: sStart,
       stepEnd: sEnd,
       ...(b.axis === "twoTheta" || b.axis === "twoThetaChi"
@@ -379,7 +494,12 @@ function buildConfiguredPlan(
     };
   }
   const rows = readFiniteNumber(input, "rows");
-  if (rows !== undefined) next = { ...next, rows };
+  if (rows !== undefined) {
+    if (!Number.isInteger(rows) || rows < 1) {
+      throw Error("rows には 1 以上の整数を指定してください。");
+    }
+    next = { ...next, rows };
+  }
   const speed = readFiniteNumber(input, "speed");
   if (speed !== undefined) next = { ...next, speed };
   const dwell = readFiniteNumber(input, "dwell");
@@ -387,9 +507,19 @@ function buildConfiguredPlan(
   const slit = readFiniteNumber(input, "slit");
   if (slit !== undefined) next = { ...next, slit };
   const detectorWindow = readFiniteNumber(input, "detectorWindow");
-  if (detectorWindow !== undefined) next = { ...next, detectorWindow };
+  if (detectorWindow !== undefined) {
+    if (!is1DAcquisition(next.acquisition)) {
+      throw Error("detectorWindow は 1D / 1D シングル露光モードでのみ指定できます。");
+    }
+    next = { ...next, detectorWindow };
+  }
   const detectorDistance = readFiniteNumber(input, "detectorDistance");
-  if (detectorDistance !== undefined) next = { ...next, detectorDistance };
+  if (detectorDistance !== undefined) {
+    if (!is2DRsm(next)) {
+      throw Error("detectorDistance は 2D 広域 RSM モードでのみ指定できます。");
+    }
+    next = { ...next, detectorDistance };
+  }
 
   const summary = validatePlanCorners(next);
   return { ...next, points: summary.points, step: summary.step };
@@ -427,7 +557,8 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         required: ["sample", "spectrum", "pose", "geometry", "rateCps", "optics", "busy", "plan"],
       },
       annotations: { readOnlyHint: true },
-      execute() {
+      execute(input) {
+        assertAllowedKeys(input ?? {}, new Set(), "状態取得");
         const st = bridge.getState();
         const g = geometry(st.pose, K_ALPHA1, st.mount);
         const rateCps = intensity(st.pose, st.sample, st.spectrum, st.plan.slit, st.mount);
@@ -501,6 +632,11 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
       },
       annotations: { readOnlyHint: true },
       execute(input) {
+        assertAllowedKeys(
+          input,
+          new Set(["phase", "line", "plane", "minTwoTheta", "maxTwoTheta", "limit"]),
+          "反射一覧フィルタ",
+        );
         const st = bridge.getState();
         const line = readEnum(input, "line", ["ka1", "ka2"] as const) ?? "ka1";
         const plane = readEnum(input, "plane", ["all", "xz", "yz", "xy"] as const) ?? "all";
@@ -543,7 +679,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
       name: "smartlab_get_scan_result",
       title: "測定データの解析・取得",
       description:
-        "Inspect a recorded scan from the history (defaults to the active scan), including peak position, FWHM, identified Bragg reflections (phase, hkl, d, 2θB), Z half-cut height (for Z scans), optional sampled data points, and optional full CSV text.",
+        "Inspect a recorded scan from the rolling history (up to 12 most recent scans; defaults to the active scan), including peak position, FWHM, identified Bragg reflections (phase, hkl, d, 2θB), Z half-cut height (for Z scans), optional sampled data points (preserving endpoints and strongest peak), and optional full CSV text.",
       inputSchema: {
         type: "object",
         properties: {
@@ -578,6 +714,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           peak: { type: "object" },
           halfCutZ: { type: "number" },
           topPeaks: { type: "array", items: { type: "object" } },
+          stride: { type: "number" },
           points: { type: "array", items: { type: "object" } },
           csv: { type: "string" },
         },
@@ -585,7 +722,13 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
       },
       annotations: { readOnlyHint: true },
       execute(input) {
+        assertAllowedKeys(
+          input,
+          new Set(["scanIndex", "includePoints", "maxPoints", "includeCsv"]),
+          "結果取得条件",
+        );
         const st = bridge.getState();
+        if (!st.scans.length) throw Error("測定履歴が空です。");
         const idx = readFiniteNumber(input, "scanIndex") ?? st.scanIndex;
         if (!Number.isInteger(idx) || idx < 0 || idx >= st.scans.length)
           throw Error(`scanIndex は 0 ～ ${st.scans.length - 1} の整数で指定してください。`);
@@ -595,14 +738,31 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         const includePoints = readBoolean(input, "includePoints") ?? false;
         const maxPoints = Math.min(2000, Math.max(1, Math.round(readFiniteNumber(input, "maxPoints") ?? 200)));
         const includeCsv = readBoolean(input, "includeCsv") ?? false;
+        let stride: number | undefined;
         let points: { x: number; row: number; q: [number, number, number]; rateCps: number }[] | undefined;
         if (includePoints && sc.data.length) {
-          const stride = Math.max(1, Math.ceil(sc.data.length / maxPoints));
-          points = [];
-          for (let i = 0; i < sc.data.length; i += stride) {
-            const p = sc.data[i];
-            points.push({ x: p.x, row: p.row, q: p.q, rateCps: p.rate });
+          stride = Math.max(1, Math.ceil(sc.data.length / maxPoints));
+          const indices = new Set<number>();
+          for (let i = 0; i < sc.data.length; i += stride) indices.add(i);
+          if (sc.data.length > 1) indices.add(sc.data.length - 1);
+          // Preserve the strongest peak index so sharp Bragg peaks are never dropped by striding.
+          let peakIdx = 0;
+          for (let i = 1; i < sc.data.length; i++) {
+            if (sc.data[i].rate > sc.data[peakIdx].rate) peakIdx = i;
           }
+          indices.add(peakIdx);
+          const sortedIndices = [...indices].sort((a, b) => a - b);
+          while (sortedIndices.length > maxPoints) {
+            const dropPos = sortedIndices.findIndex(
+              (idxVal, pos) => pos > 0 && pos < sortedIndices.length - 1 && idxVal !== peakIdx,
+            );
+            if (dropPos < 0) sortedIndices.pop();
+            else sortedIndices.splice(dropPos, 1);
+          }
+          points = sortedIndices.map((i) => {
+            const p = sc.data[i];
+            return { x: p.x, row: p.row, q: p.q, rateCps: p.rate };
+          });
         }
         return {
           scanIndex: idx,
@@ -614,6 +774,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           ...(peak ? { peak } : {}),
           ...(zHalf !== undefined ? { halfCutZ: zHalf } : {}),
           topPeaks: summarizeScanPeaks(sc),
+          ...(stride !== undefined ? { stride } : {}),
           ...(points ? { points } : {}),
           ...(includeCsv ? { csv: csv(sc) } : {}),
         };
@@ -668,35 +829,75 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
       annotations: { readOnlyHint: false },
       async execute(input, options) {
         checkNotAborted(options?.signal);
-        if (bridge.getState().busy) throw Error("走査中は条件を変更できません。先に停止してください。");
+        assertAllowedKeys(
+          input,
+          new Set(["sample", "spectrum", "mountPreset", "mount", "returnToStart", "playbackSpeed", "view"]),
+          "試料・線源設定",
+        );
+        const initial = bridge.getState();
+        if (initial.busy) throw Error("走査中は条件を変更できません。先に停止してください。");
+        // Validate every argument before mutating any state so partial failures cannot occur.
         const sampleChoice = readEnum(input, "sample", ["film", "silicon"] as const);
-        if (sampleChoice) bridge.setSample(sampleChoice);
         const spectrumChoice = readEnum(input, "spectrum", ["ka1", "doublet"] as const);
-        if (spectrumChoice) bridge.setSpectrum(spectrumChoice);
         const mountPreset = readEnum(input, "mountPreset", ["aligned", "unaligned"] as const);
+        if (mountPreset !== undefined && input.mount !== undefined) {
+          throw Error("mountPreset と mount は同時に指定できません。");
+        }
+        let customMountPatch: Partial<SampleMount> | undefined;
+        if (input.mount !== undefined) {
+          if (!input.mount || typeof input.mount !== "object" || Array.isArray(input.mount)) {
+            throw Error("mount にはオブジェクトを指定してください。");
+          }
+          const mObj = input.mount as Record<string, unknown>;
+          assertAllowedKeys(mObj, new Set(["z", "rx", "ry", "miscutY"]), "mount");
+          const z = readFiniteNumber(mObj, "z");
+          const rx = readFiniteNumber(mObj, "rx");
+          const ry = readFiniteNumber(mObj, "ry");
+          const miscutY = readFiniteNumber(mObj, "miscutY");
+          if (z !== undefined && (z < -5 || z > 10))
+            throw Error("mount.z は -5 ～ 10 mm の範囲で指定してください。");
+          for (const [k, v] of [
+            ["rx", rx],
+            ["ry", ry],
+            ["miscutY", miscutY],
+          ] as const) {
+            if (v !== undefined && (v < -10 || v > 10))
+              throw Error(`mount.${k} は -10 ～ 10° の範囲で指定してください。`);
+          }
+          customMountPatch = {
+            ...(z !== undefined ? { z } : {}),
+            ...(rx !== undefined ? { rx } : {}),
+            ...(ry !== undefined ? { ry } : {}),
+            ...(miscutY !== undefined ? { miscutY } : {}),
+          };
+        }
+        const ret = readBoolean(input, "returnToStart");
+        const playbackSpeed = readFiniteNumber(input, "playbackSpeed");
+        if (playbackSpeed !== undefined && ![1, 16, 120, 600].includes(playbackSpeed)) {
+          throw Error("playbackSpeed は 1 / 16 / 120 / 600 のいずれかを指定してください。");
+        }
+        const view = readEnum(input, "view", VIEW_KEYS);
+
+        // Apply validated mutations. Only reset sample/mount when sample actually changes.
+        if (sampleChoice && initial.sample !== sampleChoice) {
+          bridge.setSample(sampleChoice);
+        }
+        if (spectrumChoice) bridge.setSpectrum(spectrumChoice);
         if (mountPreset === "aligned") {
           await bridge.setMount(alignedMount);
         } else if (mountPreset === "unaligned") {
           await bridge.setMount(unalignedMount, unalignedStartPose);
-        } else if (input.mount && typeof input.mount === "object") {
+        } else if (customMountPatch) {
           const cur = bridge.getState().mount;
-          const mObj = input.mount as Record<string, unknown>;
           await bridge.setMount({
-            z: readFiniteNumber(mObj, "z") ?? cur.z,
-            rx: readFiniteNumber(mObj, "rx") ?? cur.rx,
-            ry: readFiniteNumber(mObj, "ry") ?? cur.ry,
-            miscutY: readFiniteNumber(mObj, "miscutY") ?? cur.miscutY,
+            z: customMountPatch.z ?? cur.z,
+            rx: customMountPatch.rx ?? cur.rx,
+            ry: customMountPatch.ry ?? cur.ry,
+            miscutY: customMountPatch.miscutY ?? cur.miscutY,
           });
         }
-        const ret = readBoolean(input, "returnToStart");
         if (ret !== undefined) bridge.setReturnToStart(ret);
-        const playbackSpeed = readFiniteNumber(input, "playbackSpeed");
-        if (playbackSpeed !== undefined) {
-          if (![1, 16, 120, 600].includes(playbackSpeed))
-            throw Error("playbackSpeed は 1 / 16 / 120 / 600 のいずれかを指定してください。");
-          bridge.setPlaybackSpeed(playbackSpeed);
-        }
-        const view = readEnum(input, "view", VIEW_KEYS);
+        if (playbackSpeed !== undefined) bridge.setPlaybackSpeed(playbackSpeed);
         if (view) bridge.setView(view);
         const st = bridge.getState();
         return {
@@ -762,13 +963,17 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
       annotations: { readOnlyHint: false },
       async execute(input, options) {
         checkNotAborted(options?.signal);
+        assertAllowedKeys(input, new Set(["axes", "coupled", "relative", "instant"]), "軸移動");
         const st = bridge.getState();
         if (st.busy) throw Error("走査中は軸を移動できません。先に停止してください。");
         const relative = readBoolean(input, "relative") ?? false;
         const instant = readBoolean(input, "instant") ?? false;
         let target: Pose = { ...st.destination };
-        if (input.coupled && typeof input.coupled === "object") {
+        if (input.coupled !== undefined) {
+          if (!input.coupled || typeof input.coupled !== "object" || Array.isArray(input.coupled))
+            throw Error("coupled にはオブジェクトを指定してください。");
           const cObj = input.coupled as Record<string, unknown>;
+          assertAllowedKeys(cObj, new Set(["kind", "value"]), "coupled");
           const kind = readEnum(cObj, "kind", COUPLED_KEYS);
           const value = readFiniteNumber(cObj, "value");
           if (!kind || value === undefined)
@@ -776,7 +981,9 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           const primary: Axis = kind === "twoThetaChiPhi" ? "twoThetaChi" : "twoTheta";
           target = coupledPose(kind, (relative ? target[primary] : 0) + value, target);
         }
-        if (input.axes && typeof input.axes === "object") {
+        if (input.axes !== undefined) {
+          if (!input.axes || typeof input.axes !== "object" || Array.isArray(input.axes))
+            throw Error("axes にはオブジェクトを指定してください。");
           const aObj = input.axes as Record<string, unknown>;
           for (const [key, raw] of Object.entries(aObj)) {
             if (!(AXIS_KEYS as string[]).includes(key)) throw Error(`未知の軸 "${key}" です。`);
@@ -850,6 +1057,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
       annotations: { readOnlyHint: false },
       async execute(input, options) {
         checkNotAborted(options?.signal);
+        assertAllowedKeys(input, new Set(["phase", "hkl", "mode", "line", "instant"]), "反射移動");
         const st = bridge.getState();
         if (st.busy) throw Error("走査中は移動できません。先に停止してください。");
         const phase = typeof input.phase === "string" ? input.phase : "";
@@ -911,34 +1119,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         "Configure the SmartLab scan plan: mode (symmetric 2θ/ω, grazing 2θ, rocking ω, inplane 2θχ/φ, detector 2θχ, azimuth φ, xrr, height Z, rsm, inplaneRsm, single), acquisition (continuous 0D, step 0D, 1d, 1d-single, 2d wide-area), RSM scan sequence, independent absolute/relative & asymmetric scan/step bounds, speed/dwell/slit, 1D detector window (0.2–7.35°), and 2D detector distance (150/200/250/300 mm). Automatically mounts the matching optical train (out-of-plane, in-plane, or 2D-XRD).",
       inputSchema: {
         type: "object",
-        properties: {
-          mode: { type: "string", enum: [...MODE_KEYS] },
-          acquisition: { type: "string", enum: [...ACQUISITION_KEYS] },
-          rsmScan: { type: "string", enum: [...RSM_SCAN_KEYS] },
-          axis: { type: "string", enum: [...AXIS_KEYS], description: "Axis for 'single' mode." },
-          range: { type: "string", enum: ["absolute", "relative"] },
-          start: { type: "number" },
-          end: { type: "number" },
-          step: { type: "number" },
-          stepRange: { type: "string", enum: ["absolute", "relative"] },
-          stepStart: { type: "number" },
-          stepEnd: { type: "number" },
-          rows: { type: "integer" },
-          speed: { type: "number" },
-          dwell: { type: "number" },
-          slit: { type: "number" },
-          detectorWindow: {
-            type: "number",
-            minimum: HYPIX_1D_MIN_WINDOW,
-            maximum: HYPIX_1D_MAX_WINDOW,
-          },
-          detectorDistance: { type: "number", enum: [...HYPIX_2D_DISTANCES] },
-          moveToPresetBase: {
-            type: "boolean",
-            description: "When switching mode, also move the goniometer to the mode's preset base pose (default: false).",
-          },
-          instant: { type: "boolean", description: "Move immediately if moveToPresetBase is true." },
-        },
+        properties: { ...CONFIGURE_SCAN_PROPERTIES },
         additionalProperties: false,
       },
       outputSchema: {
@@ -955,7 +1136,6 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         const st = bridge.getState();
         if (st.busy) throw Error("走査中はスキャン設定を変更できません。先に停止してください。");
         const next = buildConfiguredPlan(st.plan, st.sample, st.destination, input);
-        bridge.setPlan(next);
         let pose = st.destination;
         if (readBoolean(input, "moveToPresetBase")) {
           pose = await bridge.moveTo(next.base, {
@@ -963,6 +1143,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
             signal: options?.signal,
           });
         }
+        bridge.setPlan(next);
         return { plan: serializePlan(next), pose };
       },
     },
@@ -978,6 +1159,8 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           config: {
             type: "object",
             description: "Optional scan configuration overrides (same fields as smartlab_configure_scan).",
+            properties: { ...CONFIGURE_SCAN_PROPERTIES },
+            additionalProperties: false,
           },
           instant: {
             type: "boolean",
@@ -1008,6 +1191,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
       annotations: { readOnlyHint: false },
       async execute(input, options) {
         checkNotAborted(options?.signal);
+        assertAllowedKeys(input, new Set(["config", "instant", "playbackSpeed"]), "スキャン実行");
         const st = bridge.getState();
         if (st.busy) throw Error("別のスキャンが実行中です。先に停止してください。");
         const instant = readBoolean(input, "instant") ?? false;
@@ -1015,13 +1199,15 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         if (playbackSpeed !== undefined && ![1, 16, 120, 600].includes(playbackSpeed))
           throw Error("playbackSpeed は 1 / 16 / 120 / 600 のいずれかを指定してください。");
         let planToRun: Plan = { ...st.plan, base: st.destination };
-        if (input.config && typeof input.config === "object") {
+        if (input.config !== undefined) {
+          if (!input.config || typeof input.config !== "object" || Array.isArray(input.config))
+            throw Error("config にはオブジェクトを指定してください。");
           const cfg = input.config as Record<string, unknown>;
           planToRun = buildConfiguredPlan(st.plan, st.sample, st.destination, cfg);
-          bridge.setPlan(planToRun);
           if (readBoolean(cfg, "moveToPresetBase")) {
             await bridge.moveTo(planToRun.base, { instant, signal: options?.signal });
           }
+          bridge.setPlan(planToRun);
         } else {
           validatePlanCorners(planToRun);
         }
@@ -1060,7 +1246,8 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         required: ["stopped", "pose"],
       },
       annotations: { readOnlyHint: false },
-      execute() {
+      execute(input) {
+        assertAllowedKeys(input ?? {}, new Set(), "停止");
         bridge.halt();
         return { stopped: true, pose: bridge.getState().pose };
       },
@@ -1092,6 +1279,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
       },
       annotations: { readOnlyHint: false },
       execute(input) {
+        assertAllowedKeys(input, new Set(["command"]), "コマンド実行");
         if (typeof input.command !== "string" || !input.command.trim())
           throw Error("実行するコマンド文字列を指定してください。");
         return bridge.runCommand(input.command);
@@ -1123,10 +1311,21 @@ export function registerWebMcpTools(
   const controller = new AbortController();
   const tools = createWebMcpTools(bridge);
   const registeredNames: string[] = [];
+  let disposed = false;
   const ready = Promise.all(
     tools.map(async (tool) => {
       try {
         await context.registerTool(tool, { signal: controller.signal });
+        if (disposed) {
+          if (typeof context.unregisterTool === "function") {
+            try {
+              context.unregisterTool(tool.name);
+            } catch {
+              // Already unregistered by AbortSignal.
+            }
+          }
+          return;
+        }
         registeredNames.push(tool.name);
       } catch {
         // Ignore individual registration rejections (e.g. restricted Permissions-Policy or duplicate).
@@ -1139,6 +1338,7 @@ export function registerWebMcpTools(
     tools: tools.map((t) => t.name),
     ready,
     dispose() {
+      disposed = true;
       controller.abort();
       if (typeof context.unregisterTool === "function") {
         for (const name of registeredNames) {

@@ -4,8 +4,8 @@ import { expect } from "@playwright/test";
 /**
  * Verify W3C WebMCP (`document.modelContext`) integration end-to-end inside Chromium.
  * Injects a spec-compliant mock `document.modelContext` before page scripts run,
- * verifies all 10 SmartLab tools register cleanly, shows the header badge, and
- * exercises read/move/configure/scan tools against the live SolidJS + Three.js UI.
+ * verifies all 10 SmartLab tools register cleanly, checks responsive header layout,
+ * and exercises read/move/configure/scan/abort/supersede flows against the real App bridge.
  */
 export async function checkWebMcp(browser, url) {
   const context = await browser.newContext({ viewport: { width: 1320, height: 960 } });
@@ -18,6 +18,8 @@ export async function checkWebMcp(browser, url) {
     });
     await page.addInitScript(() => {
       const registered = new Map();
+      const pendingControllers = new Map();
+      let nextCallId = 1;
       Object.defineProperty(document, "modelContext", {
         configurable: true,
         value: {
@@ -45,11 +47,34 @@ export async function checkWebMcp(browser, url) {
               annotations: t.annotations,
             }));
           },
-          async executeTool(name, input = {}, options) {
+          async executeTool(name, input = {}) {
             const tool = registered.get(name);
             if (!tool) throw new Error(`Unknown tool: ${name}`);
-            const res = await tool.execute(input, options);
+            const ac = new AbortController();
+            const res = await tool.execute(input, { signal: ac.signal });
             return JSON.stringify(res);
+          },
+          startAbortableTool(name, input = {}) {
+            const tool = registered.get(name);
+            if (!tool) throw new Error(`Unknown tool: ${name}`);
+            const id = nextCallId++;
+            const ac = new AbortController();
+            const promise = Promise.resolve()
+              .then(() => tool.execute(input, { signal: ac.signal }))
+              .then(
+                (value) => ({ ok: true, value }),
+                (err) => ({ ok: false, name: err?.name, message: err?.message ?? String(err) }),
+              );
+            pendingControllers.set(id, { ac, promise });
+            return id;
+          },
+          abortTool(id) {
+            pendingControllers.get(id)?.ac.abort();
+          },
+          awaitTool(id) {
+            const entry = pendingControllers.get(id);
+            pendingControllers.delete(id);
+            return entry.promise;
           },
         },
       });
@@ -59,29 +84,58 @@ export async function checkWebMcp(browser, url) {
     await expect(page.locator(".stage-msg")).toHaveCount(0, { timeout: 35000 });
     await expect(page.locator(".webmcp-badge")).toHaveText("WebMCP · 10");
 
-    // Check layout stays scroll-free at 1280x720 even with the WebMCP badge visible.
-    await page.setViewportSize({ width: 1280, height: 720 });
-    assert.ok(
-      await page.evaluate(
-        () =>
-          document.documentElement.scrollHeight <= innerHeight + 1 &&
-          document.documentElement.scrollWidth <= innerWidth,
-      ),
-      "desktop 1280x720 stays free of overflow with WebMCP badge",
-    );
+    // Verify zero overflow across desktop viewports (1366x768, 1280x720) and mid-width (900x720).
+    for (const viewport of [
+      { width: 1366, height: 768 },
+      { width: 1280, height: 720 },
+      { width: 900, height: 720 },
+    ]) {
+      await page.setViewportSize(viewport);
+      assert.ok(
+        await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        `${viewport.width}x${viewport.height} has no horizontal overflow with WebMCP badge`,
+      );
+      if (viewport.width >= 1100) {
+        assert.ok(
+          await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight + 1),
+          `${viewport.width}x${viewport.height} has no vertical overflow with WebMCP badge`,
+        );
+      }
+    }
     await page.setViewportSize({ width: 1320, height: 960 });
 
     const tools = await page.evaluate(() => document.modelContext.getTools());
     assert.equal(tools.length, 10);
 
-    // 1. Read state & list reflections
+    // 1. Read state & verify fresh post-flush updates via smartlab_set_sample_and_source
     const state = JSON.parse(
       await page.evaluate(() => document.modelContext.executeTool("smartlab_get_state", {})),
     );
     assert.equal(state.spectrum, "ka1");
     assert.equal(state.optics.train, "outOfPlane");
 
-    // 2. Move to STO (200) coplanar reflection and check UI axis readout updates
+    const updated = JSON.parse(
+      await page.evaluate(() =>
+        document.modelContext.executeTool("smartlab_set_sample_and_source", {
+          sample: "film",
+          spectrum: "doublet",
+          returnToStart: false,
+          view: "optics",
+        }),
+      ),
+    );
+    assert.equal(updated.spectrum, "doublet");
+    assert.equal(updated.returnToStart, false);
+    assert.equal(updated.view, "optics");
+    await page.evaluate(() =>
+      document.modelContext.executeTool("smartlab_set_sample_and_source", {
+        spectrum: "ka1",
+        returnToStart: true,
+        view: "goniometer",
+      }),
+    );
+
+    // 2. Move to STO (200) coplanar reflection and verify UI readout updates
     const moved = JSON.parse(
       await page.evaluate(() =>
         document.modelContext.executeTool("smartlab_move_to_reflection", {
@@ -95,10 +149,15 @@ export async function checkWebMcp(browser, url) {
     assert.ok(Math.abs(moved.pose.twoTheta - 46.47) < 0.05);
     await expect(page.locator("#axis-twoTheta")).toHaveValue(/46\.47/);
 
-    // 3. Configure & execute a 2D wide-area RSM scan synchronously via WebMCP
-    const rsm2d = JSON.parse(
-      await page.evaluate(() =>
-        document.modelContext.executeTool("smartlab_run_scan", {
+    // 3. Animated move superseded by instant scan must reject cleanly (never hang)
+    const superseded = await page.evaluate(async () => {
+      const moveId = document.modelContext.startAbortableTool("smartlab_move_axes", {
+        axes: { omega: 5, twoTheta: 10 },
+        instant: false,
+      });
+      await new Promise((r) => requestAnimationFrame(r));
+      const scanRes = JSON.parse(
+        await document.modelContext.executeTool("smartlab_run_scan", {
           config: {
             mode: "rsm",
             acquisition: "2d",
@@ -112,26 +171,70 @@ export async function checkWebMcp(browser, url) {
           },
           instant: true,
         }),
-      ),
-    );
-    assert.equal(rsm2d.complete, true);
-    assert.equal(rsm2d.plan.optics.train, "twoDim");
-    assert.ok(rsm2d.pointCount > 100);
+      );
+      const moveOutcome = await document.modelContext.awaitTool(moveId);
+      return { scanRes, moveOutcome };
+    });
+    assert.equal(superseded.moveOutcome.ok, false);
+    assert.equal(superseded.scanRes.complete, true);
+    assert.equal(superseded.scanRes.plan.optics.train, "twoDim");
+    assert.ok(superseded.scanRes.pointCount > 100);
     await expect(page.locator(".optics-details summary")).toContainText("2D-XRD");
 
-    // 4. Inspect recorded scan result with CSV export
+    // 4. Animated scan aborted mid-flight via AbortSignal cleanly rejects with AbortError & clears busy
+    const abortedScan = await page.evaluate(async () => {
+      const scanId = document.modelContext.startAbortableTool("smartlab_run_scan", {
+        config: {
+          mode: "symmetric",
+          acquisition: "continuous",
+          start: 20,
+          end: 80,
+          step: 0.05,
+          speed: 3,
+        },
+        instant: false,
+        playbackSpeed: 1,
+      });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      document.modelContext.abortTool(scanId);
+      const outcome = await document.modelContext.awaitTool(scanId);
+      const after = JSON.parse(await document.modelContext.executeTool("smartlab_get_state", {}));
+      return { outcome, busy: after.busy, moving: after.moving };
+    });
+    assert.equal(abortedScan.outcome.ok, false);
+    assert.equal(abortedScan.outcome.name, "AbortError");
+    assert.equal(abortedScan.busy, false);
+    assert.equal(abortedScan.moving, false);
+
+    // 5. Inspect recorded 2D RSM scan result with downsampled points + CSV export
     const result = JSON.parse(
-      await page.evaluate((idx) =>
-        document.modelContext.executeTool("smartlab_get_scan_result", {
-          scanIndex: idx,
-          includeCsv: true,
-        }),
-      rsm2d.scanIndex),
+      await page.evaluate(
+        (idx) =>
+          document.modelContext.executeTool("smartlab_get_scan_result", {
+            scanIndex: idx,
+            includePoints: true,
+            maxPoints: 50,
+            includeCsv: true,
+          }),
+        superseded.scanRes.scanIndex,
+      ),
     );
-    assert.equal(result.scanIndex, rsm2d.scanIndex);
+    assert.equal(result.scanIndex, superseded.scanRes.scanIndex);
+    assert.ok(result.stride >= 1 && result.points.length <= 50);
     assert.ok(result.csv.includes("detector_window_deg"));
 
-    // 5. Run SPEC command via WebMCP
+    // 6. Unknown parameter / incompatible option rejection
+    const rejected = await page.evaluate(async () => {
+      try {
+        await document.modelContext.executeTool("smartlab_configure_scan", { strat: 10 });
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    assert.equal(rejected, true);
+
+    // 7. Run SPEC command via WebMCP
     const wa = JSON.parse(
       await page.evaluate(() =>
         document.modelContext.executeTool("smartlab_run_command", { command: "wa" }),
