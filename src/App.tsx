@@ -21,6 +21,7 @@ import {
   ptoStack,
   sampleName,
   samplePhases,
+  strainLabel,
   withLayerStrain,
   type FilmStack,
   type LayerStrain,
@@ -1801,8 +1802,9 @@ export function App() {
                   >
                     {scans().map((s, i) => (
                       <option value={i}>
-                        {i + 1} · {modes[s.plan.mode].name} · {s.data.length} 点
-                        {s.complete ? "" : "（途中）"}
+                        {i + 1} · {modes[s.plan.mode].name}
+                        {strainLabel(s.sample) ? ` (${strainLabel(s.sample)})` : ""} ·{" "}
+                        {s.data.length} 点{s.complete ? "" : "（途中）"}
                       </option>
                     ))}
                   </select>

@@ -348,6 +348,13 @@ export function layerStrainMetrics(sample: Sample, layerId?: string): LayerStrai
 export function hasStrainedLayer(sample: Sample): boolean {
   return compiledLayers(sample).some((l) => l.strainMetrics !== undefined);
 }
+export function strainLabel(sample: Sample): string {
+  const m = layerStrainMetrics(sample);
+  if (!m) return "";
+  const rPct = Math.round(m.relaxation * 100);
+  const gPct = Math.round(m.gradient * 100);
+  return gPct > 0 && rPct > 0 ? `R=${rPct}% · 勾配${gPct}%` : `R=${rPct}%`;
+}
 
 function indexTriplet(value: unknown): Vec {
   if (

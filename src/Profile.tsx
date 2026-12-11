@@ -1,4 +1,4 @@
-import { phaseName, sampleName } from "./stack.ts";
+import { phaseName, sampleName, strainLabel } from "./stack.ts";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from "solid-js";
 import { axes, rad } from "./geometry.ts";
 import {
@@ -109,8 +109,12 @@ function monotonicSlice(xs: Float64Array, dir: 1 | -1, lo: number, hi: number): 
 export function Profile(props: { scan: Scan; selected: number; choose: (i: number) => void }) {
   let canvas!: HTMLCanvasElement;
   const [size, setSize] = createSignal<[number, number]>([0, 0]);
-  const [zoom, setZoom] = createSignal<{ plan: Scan["plan"]; bounds: ProfileBounds }>();
-  const bounds = () => (zoom()?.plan === props.scan.plan ? zoom()?.bounds : undefined);
+  const [zoom, setZoom] = createSignal<{ key: string; bounds: ProfileBounds }>();
+  const zoomKey = () => {
+    const p = props.scan.plan;
+    return `${p.mode}:${p.axis}:${p.range}:${p.start}:${p.end}:${p.stepStart ?? ""}:${p.stepEnd ?? ""}`;
+  };
+  const bounds = () => (zoom()?.key === zoomKey() ? zoom()?.bounds : undefined);
   type Pixel = { x: number; y: number };
   type Drag = { id: number; start: Pixel; end: Pixel };
   const [drag, setDrag] = createSignal<Drag>();
@@ -607,9 +611,9 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       const ymin = base.plotY(Math.max(d.start.y, end.y)),
         ymax = base.plotY(Math.min(d.start.y, end.y));
       if (xmax - xmin > 1e-9 && ymax - ymin > 1e-9)
-        setZoom({ plan: props.scan.plan, bounds: { xmin, xmax, ymin, ymax } });
+        setZoom({ key: zoomKey(), bounds: { xmin, xmax, ymin, ymax } });
     } else if (xmax - xmin > 1e-9) {
-      setZoom({ plan: props.scan.plan, bounds: { xmin, xmax } });
+      setZoom({ key: zoomKey(), bounds: { xmin, xmax } });
     }
   }
   const peak = createMemo(() => {
@@ -694,7 +698,8 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
               ? " (1D)"
               : ""}{" "}
         <span>
-          ／ {sampleName(props.scan.sample)} ·{" "}
+          ／ {sampleName(props.scan.sample)}
+          {strainLabel(props.scan.sample) ? ` (${strainLabel(props.scan.sample)})` : ""} ·{" "}
           {props.scan.spectrum === "ka1" ? "Cu Kα₁" : "Cu Kα₁ + Kα₂"}
         </span>
       </div>
