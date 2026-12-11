@@ -5,15 +5,16 @@ import {
   HYPIX_1D_DEFAULT_WINDOW,
   HYPIX_1D_MAX_WINDOW,
   HYPIX_1D_MIN_WINDOW,
+  is1DAcquisition,
   is1DOmegaRsm,
   is1DTwoThetaRsm,
   modes,
   planSummary,
   rsmScanKind,
-  rsmScans,
   rsmTwoThetaSpan,
   scanPoseAt,
   supports1D,
+  supports1DSingle,
   switchAcquisition,
   switchRsmScan,
   type Mode,
@@ -152,9 +153,18 @@ export function MeasurementSettings(props: Props) {
                 )
               }
             >
-              {(Object.keys(rsmScans) as RsmScan[]).map((key) => (
-                <option value={key}>{rsmScans[key]}</option>
-              ))}
+              <option value="omegaStepTwoTheta">
+                {is1DAcquisition(props.plan.acquisition)
+                  ? "ωステップ 2θスキャン（1D-TDI）"
+                  : "ωステップ 2θスキャン"}
+              </option>
+              <option value="twoThetaStepOmega">
+                {props.plan.acquisition === "1d-single"
+                  ? "ωステップ 1Dシングル露光"
+                  : props.plan.acquisition === "1d"
+                    ? "高速 ω スキャン（2θステップ）"
+                    : "2θステップ ωスキャン"}
+              </option>
             </select>
           </label>
         )}
@@ -176,6 +186,9 @@ export function MeasurementSettings(props: Props) {
             <option value="continuous">0D（連続）</option>
             <option value="step">0D（ステップ）</option>
             {supports1D(props.plan.mode) && <option value="1d">1D（連続）</option>}
+            {supports1DSingle(props.plan.mode) && (
+              <option value="1d-single">1D（シングル露光）</option>
+            )}
           </select>
         </label>
         <label>
@@ -217,13 +230,15 @@ export function MeasurementSettings(props: Props) {
         )}
         {props.plan.acquisition === "step"
           ? field("dwell", "計数時間 (秒/点)", props.plan.dwell)
-          : field("speed", "スピード (" + unit() + "/min)", props.plan.speed)}
+          : props.plan.acquisition === "1d-single"
+            ? field("dwell", "露光時間 (秒/ステップ)", props.plan.dwell)
+            : field("speed", "スピード (" + unit() + "/min)", props.plan.speed)}
         {field("slit", "入射スリット (mm)", props.plan.slit)}
         <div class="fixed-parameter">
           <span>アッテネーター</span>
           <output aria-label="アッテネーター">未装着（HyPix）</output>
         </div>
-        {props.plan.acquisition === "1d" && (
+        {is1DAcquisition(props.plan.acquisition) && (
           <div class="window-field">
             <label>
               1D 開口幅 (2θ°)

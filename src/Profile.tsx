@@ -615,9 +615,13 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
         <i class="swatch" style={{ background: "#435ea5" }} />
         {modes[props.scan.plan.mode].label}
         {props.scan.plan.mode === "rsm"
-          ? rsmScanKind(props.scan.plan) === "twoThetaStepOmega"
-            ? " (2θステップ ω" + (props.scan.plan.acquisition === "1d" ? " · 1D)" : ")")
-            : " (ωステップ 2θ" + (props.scan.plan.acquisition === "1d" ? " · 1D)" : ")")
+          ? props.scan.plan.acquisition === "1d-single"
+            ? " (1Dシングル露光)"
+            : rsmScanKind(props.scan.plan) === "twoThetaStepOmega"
+              ? props.scan.plan.acquisition === "1d"
+                ? " (高速ωスキャン · 1D)"
+                : " (2θステップ ω)"
+              : " (ωステップ 2θ" + (props.scan.plan.acquisition === "1d" ? " · 1D)" : ")")
           : props.scan.plan.acquisition === "1d"
             ? " (1D)"
             : ""}{" "}

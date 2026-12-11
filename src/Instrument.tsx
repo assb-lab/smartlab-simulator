@@ -259,6 +259,9 @@ export function Instrument(props: {
   const axisLabel = () => {
     if (props.plan.mode === "single") return axes[props.plan.axis].symbol;
     if (props.plan.mode === "rsm") {
+      if (props.plan.acquisition === "1d-single") return "RSM (1Dシングル露光)";
+      if (props.plan.acquisition === "1d" && rsmScanKind(props.plan) === "twoThetaStepOmega")
+        return "RSM (高速ωスキャン · 1D)";
       const kind = rsmScanKind(props.plan) === "twoThetaStepOmega" ? "2θステップ ω" : "ωステップ 2θ";
       return `RSM (${kind}${is1DRsm(props.plan) ? " · 1D" : ""})`;
     }

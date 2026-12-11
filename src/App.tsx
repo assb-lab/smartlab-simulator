@@ -37,6 +37,7 @@ import {
   rsmExpectedAxis,
   scanPoseAt,
   supports1D,
+  supports1DSingle,
   type Mode,
   type Plan,
   type Scan,
@@ -321,19 +322,26 @@ export function App() {
       const gonioPose = (band: number, stepIdx: number) =>
         scanPoseAt(actual, omegaAt(stepIdx), band, 0);
       const maxStepsPerFrame = Math.max(1, Math.floor(512 / timing.channels));
+      const singleExposure = actual.acquisition === "1d-single";
       let band = 0;
       let acquiredRows = 0;
       function acquireBand() {
         const bandStartRow = band * timing.points;
         const bandEndRow = bandStartRow + timing.points;
+        const slew = singleExposure
+          ? travelMilliseconds(gonioPose(band, 0), gonioPose(band, 1)) / 1000
+          : 0;
+        const stepInterval = timing.intervalSeconds + slew;
         let elapsed = 0,
           previous = performance.now();
         function tick(now: number) {
           try {
             elapsed += ((now - previous) * speed()) / 1000;
             previous = now;
-            const progress = elapsed / timing.intervalSeconds;
-            const dueRows = bandStartRow + 1 + Math.floor(progress);
+            const progress = elapsed / stepInterval;
+            const dueRows = singleExposure
+              ? bandStartRow + 1 + Math.floor((elapsed - timing.intervalSeconds) / stepInterval)
+              : bandStartRow + 1 + Math.floor(progress);
             const nextRows = Math.min(bandEndRow, dueRows, acquiredRows + maxStepsPerFrame);
             if (nextRows > acquiredRows) {
               const fromIdx = acquiredRows * timing.channels;
@@ -353,7 +361,19 @@ export function App() {
               return;
             }
             const localIndex = Math.max(0, acquiredRows - bandStartRow - 1);
-            const fraction = Math.max(0, Math.min(1, progress - localIndex));
+            const fraction = singleExposure
+              ? acquiredRows === bandStartRow
+                ? 0
+                : slew > 0
+                  ? Math.max(
+                      0,
+                      Math.min(
+                        1,
+                        (elapsed - localIndex * stepInterval - timing.intervalSeconds) / slew,
+                      ),
+                    )
+                  : 1
+              : Math.max(0, Math.min(1, progress - localIndex));
             setPose(
               interpolatePose(
                 gonioPose(band, localIndex),
@@ -556,7 +576,8 @@ export function App() {
         !modeKeys.includes(p.mode) ||
         !axisKeys.includes(p.axis) ||
         (p.mode !== "single" && p.axis !== expectedAxis) ||
-        (p.acquisition === "1d" && !supports1D(p.mode))
+        (p.acquisition === "1d" && !supports1D(p.mode)) ||
+        (p.acquisition === "1d-single" && !supports1DSingle(p.mode))
       )
         throw Error("走査軸を確認してください。");
       // Early version-1 sessions stored the scan mode but not the installed optics.

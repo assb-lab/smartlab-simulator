@@ -51,6 +51,12 @@ export const rsmScans: Record<RsmScan, string> = {
 export function supports1D(mode: Mode): boolean {
   return mode === "rsm" || mode === "symmetric" || mode === "grazing";
 }
+export function supports1DSingle(mode: Mode): boolean {
+  return mode === "rsm";
+}
+export function is1DAcquisition(acquisition: Plan["acquisition"]): boolean {
+  return acquisition === "1d" || acquisition === "1d-single";
+}
 export function rsmScanKind(plan: Pick<Plan, "rsmScan">): RsmScan {
   return plan.rsmScan ?? "omegaStepTwoTheta";
 }
@@ -58,18 +64,24 @@ export function rsmTwoThetaSpan(plan: Pick<Plan, "twoThetaSpan">): number {
   return plan.twoThetaSpan ?? 0.4;
 }
 export function is1DRsm(plan: Pick<Plan, "mode" | "acquisition">): boolean {
-  return plan.mode === "rsm" && plan.acquisition === "1d";
+  return plan.mode === "rsm" && is1DAcquisition(plan.acquisition);
 }
-/** 1D 2θ-step ω-scan RSM: simultaneously acquires all 2θ detector channels per ω step. */
+/** 1D stationary-2θ / stepped-2θ ω-axis RSM (high-speed ω-scan or 1D single exposure). */
 export function is1DOmegaRsm(plan: Pick<Plan, "mode" | "acquisition" | "rsmScan">): boolean {
-  return plan.mode === "rsm" && plan.acquisition === "1d" && rsmScanKind(plan) === "twoThetaStepOmega";
+  return (
+    plan.mode === "rsm" &&
+    (plan.acquisition === "1d-single" ||
+      (plan.acquisition === "1d" && rsmScanKind(plan) === "twoThetaStepOmega"))
+  );
 }
 /** 1D ω-step 2θ-scan RSM (default 1D RSM): fixed-ω rows with 1D-TDI continuous 2θ scans. */
 export function is1DTwoThetaRsm(plan: Pick<Plan, "mode" | "acquisition" | "rsmScan">): boolean {
   return plan.mode === "rsm" && plan.acquisition === "1d" && rsmScanKind(plan) === "omegaStepTwoTheta";
 }
-export function rsmExpectedAxis(plan: Pick<Plan, "rsmScan">): Axis {
-  return rsmScanKind(plan) === "twoThetaStepOmega" ? "omega" : "twoTheta";
+export function rsmExpectedAxis(plan: Pick<Plan, "rsmScan" | "acquisition">): Axis {
+  return plan.acquisition === "1d-single" || rsmScanKind(plan) === "twoThetaStepOmega"
+    ? "omega"
+    : "twoTheta";
 }
 export function detectorWindowDeg(plan: Pick<Plan, "detectorWindow">): number {
   return plan.detectorWindow ?? HYPIX_1D_DEFAULT_WINDOW;
@@ -113,7 +125,7 @@ export interface Plan {
   twoThetaSpan?: number;
   rsmScan?: RsmScan;
   rows: number;
-  acquisition: "continuous" | "step" | "1d";
+  acquisition: "continuous" | "step" | "1d" | "1d-single";
   detectorWindow?: number;
   range: "absolute" | "relative";
   step?: number;
@@ -282,12 +294,14 @@ export function normalizePlan(plan: Plan): Plan {
   const migrated = {
     ...plan,
     acquisition,
-    rsmScan,
+    rsmScan:
+      acquisition === "1d-single"
+        ? ("twoThetaStepOmega" as const)
+        : rsmScan,
     twoThetaSpan: plan.mode === "rsm" ? (plan.twoThetaSpan ?? 0.4) : plan.twoThetaSpan,
-    detectorWindow:
-      acquisition === "1d"
-        ? (plan.detectorWindow ?? HYPIX_1D_DEFAULT_WINDOW)
-        : plan.detectorWindow,
+    detectorWindow: is1DAcquisition(acquisition)
+      ? (plan.detectorWindow ?? HYPIX_1D_DEFAULT_WINDOW)
+      : plan.detectorWindow,
     range: plan.range === undefined ? ("absolute" as const) : plan.range,
     speed: plan.speed === undefined ? (plan.axis === "z" ? 0.1 : 3) : plan.speed,
     dwell: plan.dwell === undefined ? 1 : plan.dwell,
@@ -307,12 +321,13 @@ function fitGrid(center: number, halfSpan: number, targetStep: number, maxPoints
   return { start, end, step, points };
 }
 
-/** Switch between ω-step 2θ-scan (default) and 2θ-step ω-scan RSM sequences. */
+/** Switch between ω-step 2θ-scan (default) and 2θ-step ω-scan (high-speed ω-scan in 1D) RSM sequences. */
 export function switchRsmScan(plan: Plan, nextKind: RsmScan, pose: Pose): Plan {
-  if (plan.mode !== "rsm" || rsmScanKind(plan) === nextKind) return plan;
+  if (plan.mode !== "rsm" || (rsmScanKind(plan) === nextKind && plan.acquisition !== "1d-single"))
+    return plan;
   const currentHalf = Number((Math.abs(plan.end - plan.start) / 2).toFixed(4));
   if (nextKind === "twoThetaStepOmega") {
-    const oneDim = plan.acquisition === "1d";
+    const oneDim = is1DAcquisition(plan.acquisition);
     const windowDeg = detectorWindowDeg(plan);
     const channels = oneDim ? detectorChannelCount(windowDeg) : 1;
     const bands = oneDim ? 1 : Math.max(2, plan.rows >= 2 ? plan.rows : 31);
@@ -330,8 +345,10 @@ export function switchRsmScan(plan: Plan, nextKind: RsmScan, pose: Pose): Plan {
       ...grid,
       twoThetaSpan: currentHalf > 0 ? currentHalf : rsmTwoThetaSpan(plan),
       rows: bands,
+      speed: plan.acquisition === "1d" && plan.speed <= 3 ? 10 : plan.speed,
     };
   }
+  const nextAcquisition = plan.acquisition === "1d-single" ? ("1d" as const) : plan.acquisition;
   const rows = Math.max(2, plan.rows >= 2 ? plan.rows : 31);
   const maxPts = Math.max(2, Math.floor(25000 / rows));
   const twoThetaHalf = rsmTwoThetaSpan(plan);
@@ -339,6 +356,7 @@ export function switchRsmScan(plan: Plan, nextKind: RsmScan, pose: Pose): Plan {
   const grid = fitGrid(center, twoThetaHalf, 0.02, maxPts);
   return {
     ...plan,
+    acquisition: nextAcquisition,
     rsmScan: nextKind,
     axis: "twoTheta",
     ...grid,
@@ -347,42 +365,73 @@ export function switchRsmScan(plan: Plan, nextKind: RsmScan, pose: Pose): Plan {
   };
 }
 
-/** Switch acquisition mode while adapting RSM parameters cleanly between 0D and 1D. */
+/** Switch acquisition mode while adapting RSM parameters cleanly between 0D, 1D continuous and 1D single exposure. */
 export function switchAcquisition(
   plan: Plan,
   acquisition: Plan["acquisition"],
   pose: Pose,
 ): Plan {
   if (acquisition === "1d" && !supports1D(plan.mode)) return plan;
+  if (acquisition === "1d-single" && !supports1DSingle(plan.mode)) return plan;
   const base: Plan = {
     ...plan,
     acquisition,
-    detectorWindow:
-      acquisition === "1d"
-        ? (plan.detectorWindow ?? HYPIX_1D_DEFAULT_WINDOW)
-        : plan.detectorWindow,
+    detectorWindow: is1DAcquisition(acquisition)
+      ? (plan.detectorWindow ?? HYPIX_1D_DEFAULT_WINDOW)
+      : plan.detectorWindow,
   };
-  if (plan.mode === "rsm" && rsmScanKind(plan) === "twoThetaStepOmega") {
-    const center = plan.range === "relative" ? 0 : pose.omega;
-    const currentHalf = Math.abs(plan.end - plan.start) / 2;
-    if (acquisition === "1d" && plan.acquisition !== "1d") {
+  if (plan.mode === "rsm") {
+    if (acquisition === "1d-single") {
       const windowDeg = base.detectorWindow ?? HYPIX_1D_DEFAULT_WINDOW;
       const channels = detectorChannelCount(windowDeg);
       const maxPts = Math.max(2, Math.floor(25000 / channels));
-      const grid = fitGrid(center, Math.max(currentHalf, 1), 0.04, maxPts);
-      return { ...base, axis: "omega", ...grid, rows: 1 };
-    }
-    if (acquisition !== "1d" && plan.acquisition === "1d") {
-      const rows = 31;
-      const maxPts = Math.max(2, Math.floor(25000 / rows));
-      const grid = fitGrid(center, Math.max(currentHalf, 0.3), 0.02, maxPts);
+      const wasOmega = plan.axis === "omega";
+      const omegaHalf = wasOmega
+        ? Math.max(Math.abs(plan.end - plan.start) / 2, 0.3)
+        : Math.max(Number.isFinite(plan.omegaSpan) && plan.omegaSpan > 0 ? plan.omegaSpan : 0.3, 1);
+      const center = plan.range === "relative" ? 0 : pose.omega;
+      const grid = fitGrid(center, omegaHalf, 0.04, maxPts);
+      const carriedTwoThetaSpan = !wasOmega
+        ? Number((Math.abs(plan.end - plan.start) / 2).toFixed(4))
+        : rsmTwoThetaSpan(plan);
       return {
         ...base,
+        rsmScan: "twoThetaStepOmega",
         axis: "omega",
         ...grid,
-        twoThetaSpan: rsmTwoThetaSpan(plan),
-        rows,
+        twoThetaSpan: carriedTwoThetaSpan > 0 ? carriedTwoThetaSpan : 0.4,
+        rows: 1,
+        dwell: plan.dwell > 0 ? plan.dwell : 1,
       };
+    }
+    if (rsmScanKind(plan) === "twoThetaStepOmega") {
+      const center = plan.range === "relative" ? 0 : pose.omega;
+      const currentHalf = Math.abs(plan.end - plan.start) / 2;
+      if (acquisition === "1d" && plan.acquisition !== "1d") {
+        const windowDeg = base.detectorWindow ?? HYPIX_1D_DEFAULT_WINDOW;
+        const channels = detectorChannelCount(windowDeg);
+        const maxPts = Math.max(2, Math.floor(25000 / channels));
+        const grid = fitGrid(center, Math.max(currentHalf, 1), 0.04, maxPts);
+        return {
+          ...base,
+          axis: "omega",
+          ...grid,
+          rows: 1,
+          speed: plan.speed <= 3 ? 10 : plan.speed,
+        };
+      }
+      if (!is1DAcquisition(acquisition) && is1DAcquisition(plan.acquisition)) {
+        const rows = 31;
+        const maxPts = Math.max(2, Math.floor(25000 / rows));
+        const grid = fitGrid(center, Math.max(currentHalf, 0.3), 0.02, maxPts);
+        return {
+          ...base,
+          axis: "omega",
+          ...grid,
+          twoThetaSpan: rsmTwoThetaSpan(plan),
+          rows,
+        };
+      }
     }
   }
   return base;
@@ -391,17 +440,20 @@ export function switchAcquisition(
 export function planSummary(plan: Plan) {
   const { mode, speed, dwell, slit, acquisition, range } = plan;
   if (
-    !["continuous", "step", "1d"].includes(acquisition) ||
+    !["continuous", "step", "1d", "1d-single"].includes(acquisition) ||
     !["absolute", "relative"].includes(range)
   )
     throw Error("スキャンモードと範囲指定を確認してください。");
   if (acquisition === "1d" && !supports1D(mode))
     throw Error("このスキャン軸では 1D モードを使用できません。");
+  if (acquisition === "1d-single" && !supports1DSingle(mode))
+    throw Error("1D シングル露光は RSM（逆格子マップ）でのみ使用できます。");
   if (![speed, dwell, slit].every((n) => Number.isFinite(n) && n > 0))
     throw Error("スピード・計数時間・入射スリットには正の有限数を指定してください。");
-  const windowDeg = acquisition === "1d" ? detectorWindowDeg(plan) : 0;
+  const oneDim = is1DAcquisition(acquisition);
+  const windowDeg = oneDim ? detectorWindowDeg(plan) : 0;
   if (
-    acquisition === "1d" &&
+    oneDim &&
     (!Number.isFinite(windowDeg) ||
       windowDeg < HYPIX_1D_MIN_WINDOW ||
       windowDeg > HYPIX_1D_MAX_WINDOW)
@@ -421,9 +473,10 @@ export function planSummary(plan: Plan) {
   const intervals = span / step;
   const points = plan.step === undefined ? plan.points : Math.round(intervals) + 1;
   const rsmKind = rsmScanKind(plan);
+  const oneDimSingle = acquisition === "1d-single";
   const oneDimOmegaRsm = is1DOmegaRsm(plan);
   const oneDimTwoThetaRsm = is1DTwoThetaRsm(plan);
-  const channels = acquisition === "1d" ? detectorChannelCount(windowDeg) : 1;
+  const channels = oneDim ? detectorChannelCount(windowDeg) : 1;
   const bands = oneDimOmegaRsm ? plan.rows : 1;
   const rows = oneDimOmegaRsm ? bands * points : mode === "rsm" ? plan.rows : 1;
   const totalPoints = oneDimOmegaRsm ? bands * points * channels : points * rows;
@@ -452,21 +505,24 @@ export function planSummary(plan: Plan) {
     if (!Number.isInteger(rows) || rows < 2 || !(stepSpan > 0) || !Number.isFinite(stepSpan))
       throw Error(`RSM は正の ${stepAxisName} 半幅と2行以上を指定してください。`);
   }
-  const intervalSeconds = acquisition === "step" ? dwell : (60 * step) / speed;
+  const intervalSeconds = acquisition === "step" || oneDimSingle ? dwell : (60 * step) / speed;
   // 1D-TDI scans sweep an extra W overrun (W/2 on each end) so edge bins receive full integration.
   const oneDimTdi = acquisition === "1d" && !oneDimOmegaRsm;
   const seconds =
     acquisition === "step"
       ? totalPoints * dwell
-      : oneDimOmegaRsm
-        ? ((60 * span) / speed) * bands
-        : oneDimTdi
-          ? ((60 * (span + windowDeg)) / speed) * rows
-          : ((60 * span) / speed) * rows;
+      : oneDimSingle
+        ? bands * points * dwell
+        : oneDimOmegaRsm
+          ? ((60 * span) / speed) * bands
+          : oneDimTdi
+            ? ((60 * (span + windowDeg)) / speed) * rows
+            : ((60 * span) / speed) * rows;
   // Fixed-ω 1D-TDI (ω-step 2θ RSM and grazing 2θ) integrates all channels across W;
-  // coupled 2θ/ω shifts ω by ±W/4 across the aperture so single-crystal peaks remain rocking-limited.
-  const effectiveExposureSeconds =
-    oneDimTdi && (oneDimTwoThetaRsm || mode === "grazing")
+  // 1D single exposure exposes every channel for dwell seconds; coupled 2θ/ω stays rocking-limited.
+  const effectiveExposureSeconds = oneDimSingle
+    ? dwell
+    : oneDimTdi && (oneDimTwoThetaRsm || mode === "grazing")
       ? (60 * windowDeg) / speed
       : intervalSeconds;
   if (
@@ -499,6 +555,7 @@ export function pointTimeSeconds(
 ) {
   if (is1DOmegaRsm(plan)) {
     const stepRow = Math.floor(index / summary.channels);
+    if (plan.acquisition === "1d-single") return (stepRow + 1) * summary.intervalSeconds;
     const band = Math.floor(stepRow / summary.points);
     const localStep = stepRow % summary.points;
     const bandDuration = (summary.points - 1) * summary.intervalSeconds;
@@ -696,12 +753,14 @@ export function csv(scan: Scan) {
       // Continuous samples at each row's endpoints cover half a bin; fixed-ω 1D-TDI
       // (ω-step 2θ RSM and grazing 2θ) integrates across the full detector window.
       const exposure =
-        oneDimTwoThetaRsm || (plan.acquisition === "1d" && plan.mode === "grazing")
-          ? summary.effectiveExposureSeconds
-          : (plan.acquisition === "continuous" || plan.acquisition === "1d") &&
-              (col === 0 || col === lastCol)
-            ? summary.intervalSeconds / 2
-            : summary.intervalSeconds;
+        plan.acquisition === "1d-single"
+          ? summary.intervalSeconds
+          : oneDimTwoThetaRsm || (plan.acquisition === "1d" && plan.mode === "grazing")
+            ? summary.effectiveExposureSeconds
+            : (plan.acquisition === "continuous" || plan.acquisition === "1d") &&
+                (col === 0 || col === lastCol)
+              ? summary.intervalSeconds / 2
+              : summary.intervalSeconds;
       return [
         typeof scan.sample === "string" ? scan.sample : quote(sampleName(scan.sample)),
         scan.spectrum,
@@ -722,14 +781,14 @@ export function csv(scan: Scan) {
         plan.end,
         axes[plan.axis].unit,
         summary.step,
-        plan.acquisition === "step" ? "" : plan.speed,
-        plan.acquisition === "step" ? plan.dwell : "",
+        plan.acquisition === "step" || plan.acquisition === "1d-single" ? "" : plan.speed,
+        plan.acquisition === "step" || plan.acquisition === "1d-single" ? plan.dwell : "",
         plan.slit,
         "none",
         pointTimeSeconds(plan, summary, i),
         exposure,
         d.rate * exposure,
-        plan.acquisition === "1d" ? summary.detectorWindow : "",
+        is1DAcquisition(plan.acquisition) ? summary.detectorWindow : "",
         i === 0 ? quote(stack) : "",
       ].join(",");
     }),

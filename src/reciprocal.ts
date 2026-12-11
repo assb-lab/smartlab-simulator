@@ -21,6 +21,7 @@ import type { Spectrum } from "./intensity.ts";
 import {
   bisectVector,
   detectorWindowDeg,
+  is1DAcquisition,
   is1DOmegaRsm,
   planSummary,
   scanPoseAt,
@@ -325,7 +326,7 @@ export function detectorArc(
   wavelength: number,
   mount: SampleMount = alignedMount,
 ): Vec[] {
-  if (plan.acquisition !== "1d") return EMPTY_VEC;
+  if (!is1DAcquisition(plan.acquisition)) return EMPTY_VEC;
   const w = detectorWindowDeg(plan);
   if (!Number.isFinite(w) || w <= 0) return EMPTY_VEC;
   const steps = 32;

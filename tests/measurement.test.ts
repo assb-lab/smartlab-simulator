@@ -168,12 +168,48 @@ test("HyPix 1D mode supports ω-step 2θ (default) and 2θ-step ω RSM plus 1D c
   assert.equal(is1DOmegaRsm(rsm1dOmega), true);
   assert.equal(rsm1dOmega.axis, "omega");
   assert.equal(rsm1dOmega.rows, 1);
+  assert.equal(rsm1dOmega.speed, 10);
   assert.equal(rsm1dOmega.detectorWindow, HYPIX_1D_DEFAULT_WINDOW);
   const sum1d = planSummary(rsm1dOmega);
   assert.equal(sum1d.bands, 1);
   assert.equal(sum1d.channels, 191);
   assert.equal(sum1d.totalPoints, sum1d.bands * sum1d.points * sum1d.channels);
   assert.ok(sum1d.seconds < planSummary(omega0d).seconds);
+
+  // 1D single exposure (stationary-2θ ω-step still exposure) uses dwell per ω step with full exposure on all edges.
+  const rsm1dSingle = switchAcquisition(rsm0d, "1d-single", rsm0d.base);
+  assert.equal(is1DOmegaRsm(rsm1dSingle), true);
+  assert.equal(rsm1dSingle.axis, "omega");
+  assert.equal(rsm1dSingle.rows, 1);
+  const singleQuick = {
+    ...rsm1dSingle,
+    start: rsm0d.base.omega - 0.2,
+    end: rsm0d.base.omega + 0.2,
+    step: 0.2,
+    dwell: 2,
+    detectorWindow: 1.0,
+  };
+  const singleSum = planSummary(singleQuick);
+  assert.equal(singleSum.seconds, 3 * 2);
+  assert.equal(singleSum.effectiveExposureSeconds, 2);
+  assert.equal(pointTimeSeconds(singleQuick, singleSum, 0), 2);
+  assert.equal(pointTimeSeconds(singleQuick, singleSum, singleSum.channels), 4);
+  const singleCsv = csv({
+    plan: singleQuick,
+    sample: "film",
+    spectrum: "ka1",
+    data: planPoints(singleQuick).map((pt) => measure(pt, "film", "ka1", singleQuick.slit)),
+    complete: true,
+  })
+    .split("\n")
+    .map((l) => l.split(","));
+  const sHdr = singleCsv[0];
+  assert.equal(singleCsv[1][sHdr.indexOf("acquisition_mode")], "1d-single");
+  assert.equal(singleCsv[1][sHdr.indexOf("speed_per_min")], "");
+  assert.equal(singleCsv[1][sHdr.indexOf("dwell_s")], "2");
+  assert.equal(singleCsv[1][sHdr.indexOf("exposure_s")], "2");
+  assert.equal(singleCsv[1][sHdr.indexOf("detector_window_deg")], "1");
+  assert.throws(() => planSummary({ ...preset("symmetric", "film", flat), acquisition: "1d-single" }));
 
   const pts1d = planPoints(rsm1dOmega);
   assert.equal(pts1d.length, sum1d.totalPoints);

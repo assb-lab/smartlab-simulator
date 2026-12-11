@@ -364,8 +364,9 @@ export async function checkMapInteractions(page) {
   await expect(canvas).toHaveAttribute("data-has-detector-arc", "1");
   await expect(map.locator(".recip-legend")).toContainText("1D 検出器開口");
   await expect(page.locator(".measurement-estimate")).toContainText("実効露光");
-  // Switch to 2θ-step ω-scan (1D) and verify variable detector window presets + fast 1D-RSM execution.
+  // Switch to high-speed ω-scan (2θ-step, 1D) and verify presets + fast 1D-RSM execution.
   await rsmModeSelect.selectOption("twoThetaStepOmega");
+  await expect(page.getByLabel("スピード (°/min)", { exact: true })).toHaveValue("10");
   const windowInput = page.getByLabel("1D 開口幅 (2θ°)", { exact: true });
   await expect(windowInput).toHaveValue("3.8");
   const rsm1dDefaultFrame = await canvasFrame(canvas);
@@ -379,7 +380,18 @@ export async function checkMapInteractions(page) {
   await page.getByLabel("ω ステップ (°)", { exact: true }).press("Enter");
   await page.getByRole("button", { name: /スキャン実行/ }).click();
   await expect(page.getByRole("button", { name: /スキャン実行/ })).toBeVisible({ timeout: 30000 });
-  await expect(page.locator(".profile .plot-sub")).toContainText("RSM (2θステップ ω · 1D)");
+  await expect(page.locator(".profile .plot-sub")).toContainText("RSM (高速ωスキャン · 1D)");
+  // Switch to 1D single exposure (stationary 2θ, ω-step still exposure) and run a quick scan.
+  await page.getByLabel("スキャンモード", { exact: true }).selectOption("1d-single");
+  await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
+  await expect(canvas).toHaveAttribute("data-has-detector-arc", "1");
+  await page.getByLabel("ω ステップ (°)", { exact: true }).fill("0.5");
+  await page.getByLabel("ω ステップ (°)", { exact: true }).press("Enter");
+  await page.getByLabel("露光時間 (秒/ステップ)", { exact: true }).fill("0.5");
+  await page.getByLabel("露光時間 (秒/ステップ)", { exact: true }).press("Enter");
+  await page.getByRole("button", { name: /スキャン実行/ }).click();
+  await expect(page.getByRole("button", { name: /スキャン実行/ })).toBeVisible({ timeout: 30000 });
+  await expect(page.locator(".profile .plot-sub")).toContainText("RSM (1Dシングル露光)");
   // 1D continuous mode is also available on symmetric 2θ/ω scans.
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
   await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
