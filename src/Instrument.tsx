@@ -26,6 +26,7 @@ import {
   is1DRsm,
   modes,
   opticalTrains,
+  rsmScanKind,
   type Plan,
   type OpticalTrain,
   type ScanPoint,
@@ -255,12 +256,14 @@ export function Instrument(props: {
       projection() !== "xy" &&
       (!liveMap() || isSampleHorizontal(props.pose, mount())),
   );
-  const axisLabel = () =>
-    props.plan.mode === "single"
-      ? axes[props.plan.axis].symbol
-      : is1DRsm(props.plan)
-        ? "RSM (1D)"
-        : modes[props.plan.mode].label;
+  const axisLabel = () => {
+    if (props.plan.mode === "single") return axes[props.plan.axis].symbol;
+    if (props.plan.mode === "rsm") {
+      const kind = rsmScanKind(props.plan) === "twoThetaStepOmega" ? "2θステップ ω" : "ωステップ 2θ";
+      return `RSM (${kind}${is1DRsm(props.plan) ? " · 1D" : ""})`;
+    }
+    return modes[props.plan.mode].label;
+  };
   let refresh = () => {},
     home = () => {},
     zoomCamera: (factor: number) => void = () => {},

@@ -7,7 +7,7 @@ import {
   phaseColor,
   type IdentifiedPeak,
 } from "./reciprocal.ts";
-import { is1DRsm, modes, peakWidth, planSummary, type Scan } from "./scans.ts";
+import { is1DOmegaRsm, modes, peakWidth, planSummary, rsmScanKind, type Scan } from "./scans.ts";
 
 interface ProfileBounds {
   xmin: number;
@@ -167,6 +167,8 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       }
     }
     const monotonic: 1 | -1 | 0 = !map && n > 1 ? (inc ? 1 : dec ? -1 : 0) : 0;
+    const dataXSpan = Math.max(1e-6, xmax - xmin);
+    const dataYSpan = Math.max(1e-6, ymax - ymin);
     if (!map) {
       const { start, end } = planSummary(sc.plan);
       xmin = Math.min(start, end);
@@ -247,10 +249,14 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       }
       const denom = rateMax - rateMin || 1;
       const summary = planSummary(sc.plan);
-      const colCount = summary.rows;
-      const rowPoints = is1DRsm(sc.plan) ? summary.channels : summary.points;
-      const px = Math.max(3, (plotWidth / Math.max(1, colCount)) * 1.15),
-        py = Math.max(3, (plotHeight / Math.max(1, rowPoints)) * 1.15);
+      const colCount = is1DOmegaRsm(sc.plan) ? summary.points : summary.rows;
+      const rowPoints = is1DOmegaRsm(sc.plan)
+        ? summary.bands * summary.channels
+        : summary.points;
+      const zoomX = Math.max(1, dataXSpan / Math.max(1e-6, xmax - xmin));
+      const zoomY = Math.max(1, dataYSpan / Math.max(1e-6, ymax - ymin));
+      const px = Math.max(3, (plotWidth / Math.max(1, colCount)) * 1.15 * zoomX),
+        py = Math.max(3, (plotHeight / Math.max(1, rowPoints)) * 1.15 * zoomY);
       ctx.save();
       ctx.beginPath();
       ctx.rect(l, t, plotWidth, plotHeight);
@@ -608,7 +614,13 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       <div class="plot-sub">
         <i class="swatch" style={{ background: "#435ea5" }} />
         {modes[props.scan.plan.mode].label}
-        {props.scan.plan.acquisition === "1d" ? " (1D)" : ""}{" "}
+        {props.scan.plan.mode === "rsm"
+          ? rsmScanKind(props.scan.plan) === "twoThetaStepOmega"
+            ? " (2θステップ ω" + (props.scan.plan.acquisition === "1d" ? " · 1D)" : ")")
+            : " (ωステップ 2θ" + (props.scan.plan.acquisition === "1d" ? " · 1D)" : ")")
+          : props.scan.plan.acquisition === "1d"
+            ? " (1D)"
+            : ""}{" "}
         <span>
           ／ {sampleName(props.scan.sample)} ·{" "}
           {props.scan.spectrum === "ka1" ? "Cu Kα₁" : "Cu Kα₁ + Kα₂"}

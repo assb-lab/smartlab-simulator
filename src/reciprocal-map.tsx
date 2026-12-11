@@ -502,8 +502,11 @@ export function ReciprocalProjection(props: {
         else ctx.lineTo(...p);
       });
       ctx.closePath();
-      ctx.fillStyle = fill;
-      ctx.fill();
+      // In radial (Q∥) projection, Qx folding around 0 can self-intersect symmetric RSM regions.
+      if (plane !== "radial") {
+        ctx.fillStyle = fill;
+        ctx.fill();
+      }
       ctx.strokeStyle = stroke;
       ctx.lineWidth = width;
       ctx.setLineDash([...dash]);

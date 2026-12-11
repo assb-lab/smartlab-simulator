@@ -5,14 +5,20 @@ import {
   HYPIX_1D_DEFAULT_WINDOW,
   HYPIX_1D_MAX_WINDOW,
   HYPIX_1D_MIN_WINDOW,
-  is1DRsm,
+  is1DOmegaRsm,
+  is1DTwoThetaRsm,
   modes,
   planSummary,
+  rsmScanKind,
+  rsmScans,
+  rsmTwoThetaSpan,
   scanPoseAt,
   supports1D,
   switchAcquisition,
+  switchRsmScan,
   type Mode,
   type Plan,
+  type RsmScan,
 } from "./scans.ts";
 import "./measurement.css";
 
@@ -44,12 +50,13 @@ export function MeasurementSettings(props: Props) {
       const s = planSummary(p);
       // Axis limits are linear in scan coordinate and RSM row. Check the corners
       // without allocating one pose per point just to update the form.
-      if (is1DRsm(p)) {
+      if (is1DOmegaRsm(p)) {
         const half = s.detectorWindow / 2;
-        for (const x of [s.start, s.end]) {
-          scanPoseAt(p, x, 0, -half);
-          scanPoseAt(p, x, 0, half);
-        }
+        for (const band of [0, s.bands - 1])
+          for (const x of [s.start, s.end]) {
+            scanPoseAt(p, x, band, -half);
+            scanPoseAt(p, x, band, half);
+          }
       } else {
         for (const row of [0, s.rows - 1]) {
           scanPoseAt(p, s.start, row);
@@ -83,7 +90,7 @@ export function MeasurementSettings(props: Props) {
     change({ axis, start, end, step: (end - start) / 40, speed: axis === "z" ? 0.1 : 3 });
   }
   const field = (
-    key: "start" | "end" | "step" | "speed" | "slit" | "dwell" | "rows" | "omegaSpan",
+    key: "start" | "end" | "step" | "speed" | "slit" | "dwell" | "rows" | "omegaSpan" | "twoThetaSpan",
     title: string,
     value: number,
   ) => (
@@ -129,6 +136,28 @@ export function MeasurementSettings(props: Props) {
             </select>
           </label>
         )}
+        {props.plan.mode === "rsm" && (
+          <label>
+            RSM 方式
+            <select
+              aria-label="RSM 方式"
+              value={rsmScanKind(props.plan)}
+              onChange={(e) =>
+                props.onChange(
+                  switchRsmScan(
+                    { ...props.plan, step: step() },
+                    e.currentTarget.value as RsmScan,
+                    props.pose,
+                  ),
+                )
+              }
+            >
+              {(Object.keys(rsmScans) as RsmScan[]).map((key) => (
+                <option value={key}>{rsmScans[key]}</option>
+              ))}
+            </select>
+          </label>
+        )}
         <label>
           スキャンモード
           <select
@@ -162,15 +191,30 @@ export function MeasurementSettings(props: Props) {
         </label>
         {field(
           "start",
-          (props.plan.range === "relative" ? "Δ開始" : "開始") + " (" + unit() + ")",
+          (props.plan.mode === "rsm" ? axes[props.plan.axis].symbol + " " : "") +
+            (props.plan.range === "relative" ? "Δ開始" : "開始") +
+            " (" +
+            unit() +
+            ")",
           props.plan.start,
         )}
         {field(
           "end",
-          (props.plan.range === "relative" ? "Δ終了" : "終了") + " (" + unit() + ")",
+          (props.plan.mode === "rsm" ? axes[props.plan.axis].symbol + " " : "") +
+            (props.plan.range === "relative" ? "Δ終了" : "終了") +
+            " (" +
+            unit() +
+            ")",
           props.plan.end,
         )}
-        {field("step", "ステップ (" + unit() + ")", step())}
+        {field(
+          "step",
+          (props.plan.mode === "rsm" ? axes[props.plan.axis].symbol + " " : "") +
+            "ステップ (" +
+            unit() +
+            ")",
+          step(),
+        )}
         {props.plan.acquisition === "step"
           ? field("dwell", "計数時間 (秒/点)", props.plan.dwell)
           : field("speed", "スピード (" + unit() + "/min)", props.plan.speed)}
@@ -188,7 +232,7 @@ export function MeasurementSettings(props: Props) {
                 type="number"
                 min={HYPIX_1D_MIN_WINDOW}
                 max={HYPIX_1D_MAX_WINDOW}
-                step="0.1"
+                step="any"
                 value={shown(detectorWindowDeg(props.plan))}
                 onChange={(event) => change({ detectorWindow: event.currentTarget.valueAsNumber })}
               />
@@ -201,6 +245,11 @@ export function MeasurementSettings(props: Props) {
                     ? "active"
                     : ""
                 }
+                aria-pressed={
+                  Math.abs(detectorWindowDeg(props.plan) - HYPIX_1D_DEFAULT_WINDOW) < 1e-6
+                    ? "true"
+                    : "false"
+                }
                 onClick={() => change({ detectorWindow: HYPIX_1D_DEFAULT_WINDOW })}
               >
                 標準 {HYPIX_1D_DEFAULT_WINDOW}°
@@ -212,6 +261,11 @@ export function MeasurementSettings(props: Props) {
                     ? "active"
                     : ""
                 }
+                aria-pressed={
+                  Math.abs(detectorWindowDeg(props.plan) - HYPIX_1D_MAX_WINDOW) < 1e-6
+                    ? "true"
+                    : "false"
+                }
                 onClick={() => change({ detectorWindow: HYPIX_1D_MAX_WINDOW })}
               >
                 最大 {HYPIX_1D_MAX_WINDOW}°
@@ -219,12 +273,20 @@ export function MeasurementSettings(props: Props) {
             </div>
           </div>
         )}
-        {props.plan.mode === "rsm" && !is1DRsm(props.plan) && (
-          <>
-            {field("omegaSpan", "ω 半幅 (°)", props.plan.omegaSpan)}
-            {field("rows", "行数", props.plan.rows)}
-          </>
-        )}
+        {props.plan.mode === "rsm" &&
+          (is1DOmegaRsm(props.plan) ? (
+            field("rows", "2θ ステップ数", props.plan.rows)
+          ) : rsmScanKind(props.plan) === "twoThetaStepOmega" ? (
+            <>
+              {field("twoThetaSpan", "2θ 半幅 (°)", rsmTwoThetaSpan(props.plan))}
+              {field("rows", "2θ 行数", props.plan.rows)}
+            </>
+          ) : (
+            <>
+              {field("omegaSpan", "ω 半幅 (°)", props.plan.omegaSpan)}
+              {field("rows", "ω 行数", props.plan.rows)}
+            </>
+          ))}
       </fieldset>
       <div class="measurement-estimate" aria-live="polite">
         {summary().settings ? (
@@ -234,14 +296,43 @@ export function MeasurementSettings(props: Props) {
             </span>
             <span>
               {summary().settings!.totalPoints.toLocaleString("ja-JP")} 点
-              {is1DRsm(props.plan)
-                ? `（ω ${summary().settings!.rows} × ${summary().settings!.channels} ch）`
-                : ""}
+              {is1DOmegaRsm(props.plan)
+                ? `（2θ ${summary().settings!.bands} × ω ${summary().settings!.points} × ${summary().settings!.channels} ch · Δ2θ ${(
+                    summary().settings!.detectorWindow /
+                    (summary().settings!.channels - 1)
+                  ).toFixed(3)}°）`
+                : is1DTwoThetaRsm(props.plan)
+                  ? `（ω ${summary().settings!.rows} 行 × 2θ ${summary().settings!.points} 点）`
+                  : ""}
             </span>
-            {props.plan.acquisition === "1d" && !is1DRsm(props.plan) && (
+            {is1DOmegaRsm(props.plan) && (
               <span>
-                実効露光 {duration(summary().settings!.effectiveExposureSeconds)}/点 · 開口{" "}
-                {shown(summary().settings!.detectorWindow)}°
+                2θ 中心 {shown(Number(props.pose.twoTheta.toFixed(3)))}°（
+                {shown(
+                  Number(
+                    (
+                      props.pose.twoTheta -
+                      (summary().settings!.bands * summary().settings!.detectorWindow) / 2
+                    ).toFixed(3),
+                  ),
+                )}{" "}
+                ～{" "}
+                {shown(
+                  Number(
+                    (
+                      props.pose.twoTheta +
+                      (summary().settings!.bands * summary().settings!.detectorWindow) / 2
+                    ).toFixed(3),
+                  ),
+                )}
+                °）
+              </span>
+            )}
+            {props.plan.acquisition === "1d" && !is1DOmegaRsm(props.plan) && (
+              <span>
+                {is1DTwoThetaRsm(props.plan) || props.plan.mode === "grazing"
+                  ? `実効露光 ${duration(summary().settings!.effectiveExposureSeconds)}/点 · 1D-TDI 開口 ${shown(summary().settings!.detectorWindow)}°`
+                  : `1D-TDI 開口 ${shown(summary().settings!.detectorWindow)}°（粉末向け・単結晶は ω 連動幅に制限）`}
               </span>
             )}
             {props.plan.range === "relative" && (

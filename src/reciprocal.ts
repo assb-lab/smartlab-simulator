@@ -21,7 +21,7 @@ import type { Spectrum } from "./intensity.ts";
 import {
   bisectVector,
   detectorWindowDeg,
-  is1DRsm,
+  is1DOmegaRsm,
   planSummary,
   scanPoseAt,
   type Plan,
@@ -223,6 +223,7 @@ export function reflectionPose(
 }
 
 export type QRows = Vec[][];
+const EMPTY_VEC: Vec[] = [];
 const maxColumns = 250,
   maxRows = 100;
 export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount = alignedMount) {
@@ -230,10 +231,13 @@ export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount 
   const region: Vec[] = [];
   try {
     const summary = planSummary(plan);
-    if (is1DRsm(plan)) {
+    if (is1DOmegaRsm(plan)) {
       const w = summary.detectorWindow;
-      const guideRows = Math.min(summary.rows, 9);
-      const arcSteps = Math.min(summary.channels, 49);
+      const total2t = summary.bands * w;
+      const half2t = total2t / 2;
+      const guideRows = Math.min(summary.points, 9);
+      const arcSteps = Math.min(summary.bands * summary.channels, 49);
+      const midBand = (summary.bands - 1) / 2;
       for (let i = 0; i < guideRows; i++) {
         const omega =
           guideRows === 1
@@ -241,28 +245,28 @@ export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount 
             : summary.start + ((summary.end - summary.start) * i) / (guideRows - 1);
         const line: Vec[] = [];
         for (let j = 0; j < arcSteps; j++) {
-          const delta = -w / 2 + (w * j) / (arcSteps - 1);
-          line.push(geometry(scanPoseAt(plan, omega, 0, delta), wavelength, mount).q);
+          const delta = -half2t + (total2t * j) / (arcSteps - 1);
+          line.push(geometry(scanPoseAt(plan, omega, midBand, delta), wavelength, mount).q);
         }
         rows.push(line);
       }
-      const edgeU = Math.min(summary.channels, 49);
-      const edgeV = Math.min(summary.rows, 33);
+      const edgeU = Math.min(summary.bands * summary.channels, 49);
+      const edgeV = Math.min(summary.points, 33);
       for (let j = 0; j < edgeU; j++) {
-        const delta = -w / 2 + (w * j) / (edgeU - 1);
-        region.push(geometry(scanPoseAt(plan, summary.start, 0, delta), wavelength, mount).q);
+        const delta = -half2t + (total2t * j) / (edgeU - 1);
+        region.push(geometry(scanPoseAt(plan, summary.start, midBand, delta), wavelength, mount).q);
       }
       for (let i = 1; i < edgeV; i++) {
         const omega = summary.start + ((summary.end - summary.start) * i) / (edgeV - 1);
-        region.push(geometry(scanPoseAt(plan, omega, 0, w / 2), wavelength, mount).q);
+        region.push(geometry(scanPoseAt(plan, omega, midBand, half2t), wavelength, mount).q);
       }
       for (let j = edgeU - 2; j >= 0; j--) {
-        const delta = -w / 2 + (w * j) / (edgeU - 1);
-        region.push(geometry(scanPoseAt(plan, summary.end, 0, delta), wavelength, mount).q);
+        const delta = -half2t + (total2t * j) / (edgeU - 1);
+        region.push(geometry(scanPoseAt(plan, summary.end, midBand, delta), wavelength, mount).q);
       }
       for (let i = edgeV - 2; i >= 1; i--) {
         const omega = summary.start + ((summary.end - summary.start) * i) / (edgeV - 1);
-        region.push(geometry(scanPoseAt(plan, omega, 0, -w / 2), wavelength, mount).q);
+        region.push(geometry(scanPoseAt(plan, omega, midBand, -half2t), wavelength, mount).q);
       }
       return { rows, region, error: "" };
     }
@@ -296,11 +300,15 @@ export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount 
   }
 }
 
-/** Build the closed boundary polygon of a multi-row measured RSM trace. */
+/** Build the closed boundary polygon of completed multi-row measured RSM traces. */
 export function measuredRegion(rows: QRows): Vec[] {
-  if (rows.length < 2) return [];
-  const valid = rows.filter((row) => row.length >= 2);
-  if (valid.length < 2) return [];
+  if (rows.length < 2) return EMPTY_VEC;
+  const expected = rows[0].length;
+  if (expected < 2) return EMPTY_VEC;
+  const completed =
+    rows[rows.length - 1].length < expected ? rows.slice(0, -1) : rows;
+  const valid = completed.filter((row) => row.length >= 2);
+  if (valid.length < 2) return EMPTY_VEC;
   const region: Vec[] = [];
   for (const q of valid[0]) region.push(q);
   for (let i = 1; i < valid.length; i++) region.push(valid[i][valid[i].length - 1]);
@@ -317,9 +325,9 @@ export function detectorArc(
   wavelength: number,
   mount: SampleMount = alignedMount,
 ): Vec[] {
-  if (plan.acquisition !== "1d") return [];
+  if (plan.acquisition !== "1d") return EMPTY_VEC;
   const w = detectorWindowDeg(plan);
-  if (!Number.isFinite(w) || w <= 0) return [];
+  if (!Number.isFinite(w) || w <= 0) return EMPTY_VEC;
   const steps = 32;
   const arc: Vec[] = [];
   for (let i = 0; i <= steps; i++) {
@@ -332,7 +340,7 @@ export function detectorArc(
     }
     arc.push(geometry(p, wavelength, mount).q);
   }
-  return arc;
+  return arc.length ? arc : EMPTY_VEC;
 }
 
 export function axisTrace(plan: Plan, wavelength: number, mount: SampleMount = alignedMount): QRows {

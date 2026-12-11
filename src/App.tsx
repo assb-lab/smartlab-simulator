@@ -24,7 +24,7 @@ import { intensity, type Spectrum } from "./intensity.ts";
 import {
   bisectReflection,
   csv,
-  is1DRsm,
+  is1DOmegaRsm,
   measure,
   modes,
   mountedTrain,
@@ -34,6 +34,7 @@ import {
   planSummary,
   normalizePlan,
   preset,
+  rsmExpectedAxis,
   scanPoseAt,
   supports1D,
   type Mode,
@@ -73,7 +74,7 @@ const samples = {
   film: "LiCoO₂ / SrRuO₃ / SrTiO₃ (100)",
   silicon: "Si (100) 単結晶",
 };
-const spectra: Record<Spectrum, string> = { doublet: "Cu Kα₁ + Kα₂", ka1: "Cu Kα₁" };
+const spectra: Record<Spectrum, string> = { ka1: "Cu Kα₁", doublet: "Cu Kα₁ + Kα₂" };
 const format = (n: number, places = 3) =>
   (Math.abs(n) < 0.5 * 10 ** -places ? 0 : n).toFixed(places);
 function saveFile(name: string, text: string, type: string) {
@@ -89,8 +90,8 @@ function initialScan(): Scan {
   return {
     plan,
     sample: "film",
-    spectrum: "doublet",
-    data: planPoints(plan).map((p) => measure(p, "film", "doublet", plan.slit)),
+    spectrum: "ka1",
+    data: planPoints(plan).map((p) => measure(p, "film", "ka1", plan.slit)),
     complete: true,
   };
 }
@@ -111,7 +112,7 @@ export function App() {
     return typeof s === "object" && s !== customSample() ? s : undefined;
   });
   const [editing, setEditing] = createSignal<FilmStack>();
-  const [spectrum, setSpectrum] = createSignal<Spectrum>("doublet");
+  const [spectrum, setSpectrum] = createSignal<Spectrum>("ka1");
   const [scans, setScans] = createSignal<Scan[]>([preview]);
   const [scanIndex, setScanIndex] = createSignal(0);
   const current = createMemo(() => scans()[scanIndex()]);
@@ -313,25 +314,27 @@ export function App() {
     setPlan(actual);
     setBusy(true);
     setSelected(-1);
-    if (is1DRsm(actual)) {
+    if (is1DOmegaRsm(actual)) {
       const increment = Math.sign(timing.end - timing.start) * timing.step;
-      const omegaAt = (row: number) =>
-        row === timing.rows - 1 ? timing.end : timing.start + row * increment;
-      const gonioPose = (row: number) => scanPoseAt(actual, omegaAt(row), row, 0);
-      const maxRowsPerFrame = Math.max(1, Math.floor(512 / timing.channels));
+      const omegaAt = (stepIdx: number) =>
+        stepIdx === timing.points - 1 ? timing.end : timing.start + stepIdx * increment;
+      const gonioPose = (band: number, stepIdx: number) =>
+        scanPoseAt(actual, omegaAt(stepIdx), band, 0);
+      const maxStepsPerFrame = Math.max(1, Math.floor(512 / timing.channels));
+      let band = 0;
       let acquiredRows = 0;
-      let elapsed = 0,
-        previous = performance.now();
-      function acquireOneDimRsm() {
-        elapsed = 0;
-        previous = performance.now();
+      function acquireBand() {
+        const bandStartRow = band * timing.points;
+        const bandEndRow = bandStartRow + timing.points;
+        let elapsed = 0,
+          previous = performance.now();
         function tick(now: number) {
           try {
             elapsed += ((now - previous) * speed()) / 1000;
             previous = now;
             const progress = elapsed / timing.intervalSeconds;
-            const dueRows = 1 + Math.floor(progress);
-            const nextRows = Math.min(timing.rows, dueRows, acquiredRows + maxRowsPerFrame);
+            const dueRows = bandStartRow + 1 + Math.floor(progress);
+            const nextRows = Math.min(bandEndRow, dueRows, acquiredRows + maxStepsPerFrame);
             if (nextRows > acquiredRows) {
               const fromIdx = acquiredRows * timing.channels;
               const toIdx = nextRows * timing.channels;
@@ -342,17 +345,19 @@ export function App() {
               setScans([...history, { ...scan, data: [...scan.data] }]);
               setScanIndex(history.length);
             }
-            if (acquiredRows === timing.rows) {
-              setPose(gonioPose(timing.rows - 1));
-              halt();
+            if (acquiredRows === bandEndRow) {
+              setPose(gonioPose(band, timing.points - 1));
+              band++;
+              if (band >= timing.bands) halt();
+              else travel(gonioPose(band, 0), acquireBand);
               return;
             }
-            const rowIndex = Math.max(0, acquiredRows - 1);
-            const fraction = Math.max(0, Math.min(1, progress - rowIndex));
+            const localIndex = Math.max(0, acquiredRows - bandStartRow - 1);
+            const fraction = Math.max(0, Math.min(1, progress - localIndex));
             setPose(
               interpolatePose(
-                gonioPose(rowIndex),
-                gonioPose(Math.min(rowIndex + 1, timing.rows - 1)),
+                gonioPose(band, localIndex),
+                gonioPose(band, Math.min(localIndex + 1, timing.points - 1)),
                 fraction,
               ),
             );
@@ -364,7 +369,7 @@ export function App() {
         }
         frame = requestAnimationFrame(tick);
       }
-      travel(gonioPose(0), acquireOneDimRsm);
+      travel(gonioPose(0, 0), acquireBand);
       return;
     }
     let total = 0;
@@ -546,8 +551,7 @@ export function App() {
     const readSample = sampleReader(s.version, s.stacks);
     const validSpectrum = (v: unknown) => v === "ka1" || v === "doublet";
     function checkPlan(p: Plan) {
-      const expectedAxis =
-        p.mode === "rsm" && p.acquisition === "1d" ? "omega" : modes[p.mode]?.axis;
+      const expectedAxis = p.mode === "rsm" ? rsmExpectedAxis(p) : modes[p.mode]?.axis;
       if (
         !modeKeys.includes(p.mode) ||
         !axisKeys.includes(p.axis) ||

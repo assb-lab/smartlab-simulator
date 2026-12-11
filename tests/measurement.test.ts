@@ -5,15 +5,18 @@ import { intensity } from "../src/intensity.ts";
 import {
   HYPIX_1D_DEFAULT_WINDOW,
   HYPIX_1D_MAX_WINDOW,
-  is1DRsm,
+  is1DOmegaRsm,
+  is1DTwoThetaRsm,
   preset,
   planPoints,
   planSummary,
   pointTimeSeconds,
   normalizePlan,
   measure,
+  rsmScanKind,
   supports1D,
   switchAcquisition,
+  switchRsmScan,
   csv,
 } from "../src/scans.ts";
 
@@ -117,7 +120,7 @@ test("the incident slit affects model flux and a 0.1 mm aperture reproduces the 
   assert.ok(intensity(p, "silicon", "ka1", 0.2) > intensity(p, "silicon", "ka1", 0.1));
 });
 
-test("HyPix 1D mode supports variable detector window in 1D-RSM and 1D continuous scans", () => {
+test("HyPix 1D mode supports ω-step 2θ (default) and 2θ-step ω RSM plus 1D continuous scans", () => {
   assert.equal(supports1D("rsm"), true);
   assert.equal(supports1D("symmetric"), true);
   assert.equal(supports1D("grazing"), true);
@@ -125,27 +128,62 @@ test("HyPix 1D mode supports variable detector window in 1D-RSM and 1D continuou
   assert.equal(supports1D("height"), false);
   assert.equal(supports1D("rocking"), false);
 
-  // Switching RSM from 0D to 1D changes the scan axis to ω with a default 3.8° 2θ detector window.
+  // Default RSM is ω-step 2θ-scan (fixed ω per row, scanning 2θ) in both 0D and 1D.
   const rsm0d = preset("rsm", "film", flat);
-  const rsm1d = switchAcquisition(rsm0d, "1d", rsm0d.base);
-  assert.equal(is1DRsm(rsm1d), true);
-  assert.equal(rsm1d.axis, "omega");
-  assert.equal(rsm1d.detectorWindow, HYPIX_1D_DEFAULT_WINDOW);
-  const sum1d = planSummary(rsm1d);
-  assert.equal(sum1d.channels, 191);
-  assert.equal(sum1d.totalPoints, sum1d.rows * sum1d.channels);
-  assert.ok(sum1d.seconds < planSummary(rsm0d).seconds);
+  assert.equal(rsmScanKind(rsm0d), "omegaStepTwoTheta");
+  assert.equal(rsm0d.axis, "twoTheta");
+  const pts0d = planPoints(rsm0d);
+  assert.equal(pts0d[0].pose.omega, pts0d[1].pose.omega);
+  assert.ok(pts0d[1].pose.twoTheta > pts0d[0].pose.twoTheta);
 
-  const pts1d = planPoints(rsm1d);
+  const rsm1dTwoTheta = switchAcquisition(rsm0d, "1d", rsm0d.base);
+  assert.equal(is1DTwoThetaRsm(rsm1dTwoTheta), true);
+  assert.equal(rsm1dTwoTheta.axis, "twoTheta");
+  assert.equal(rsm1dTwoTheta.detectorWindow, HYPIX_1D_DEFAULT_WINDOW);
+  const sum1dTdi = planSummary(rsm1dTwoTheta);
+  assert.ok(
+    Math.abs(sum1dTdi.effectiveExposureSeconds - (60 * HYPIX_1D_DEFAULT_WINDOW) / rsm1dTwoTheta.speed) <
+      1e-9,
+  );
+  // Fixed-ω 1D-TDI includes W overrun per row.
+  assert.ok(sum1dTdi.seconds > planSummary(rsm0d).seconds);
+
+  // Switching RSM to 2θ-step ω-scan: 0D steps 2θ (fixed per row) and scans ω;
+  // 1D acquires all 2θ channels simultaneously per ω step (default 1 band = single ω stroke).
+  const omega0d = switchRsmScan(rsm0d, "twoThetaStepOmega", rsm0d.base);
+  assert.equal(rsmScanKind(omega0d), "twoThetaStepOmega");
+  assert.equal(omega0d.axis, "omega");
+  const omega0dPts = planPoints(omega0d);
+  assert.equal(omega0dPts[0].pose.twoTheta, omega0dPts[1].pose.twoTheta);
+  assert.ok(omega0dPts[1].pose.omega > omega0dPts[0].pose.omega);
+
+  // Fractional & large omegaSpans stay valid when switching to 2θ-step ω 1D (no step-multiple / 25k errors).
+  for (const trickySpan of [1.03, 1.25, 4.0]) {
+    const tricky = switchRsmScan({ ...rsm0d, omegaSpan: trickySpan, acquisition: "1d" }, "twoThetaStepOmega", rsm0d.base);
+    assert.doesNotThrow(() => planSummary(tricky));
+    assert.ok(planSummary(tricky).totalPoints <= 25000);
+  }
+
+  const rsm1dOmega = switchAcquisition(omega0d, "1d", rsm0d.base);
+  assert.equal(is1DOmegaRsm(rsm1dOmega), true);
+  assert.equal(rsm1dOmega.axis, "omega");
+  assert.equal(rsm1dOmega.rows, 1);
+  assert.equal(rsm1dOmega.detectorWindow, HYPIX_1D_DEFAULT_WINDOW);
+  const sum1d = planSummary(rsm1dOmega);
+  assert.equal(sum1d.bands, 1);
+  assert.equal(sum1d.channels, 191);
+  assert.equal(sum1d.totalPoints, sum1d.bands * sum1d.points * sum1d.channels);
+  assert.ok(sum1d.seconds < planSummary(omega0d).seconds);
+
+  const pts1d = planPoints(rsm1dOmega);
   assert.equal(pts1d.length, sum1d.totalPoints);
-  // All channels in the same ω step share the same acquisition timestamp and span ±W/2 in 2θ.
-  assert.equal(pointTimeSeconds(rsm1d, sum1d, 0), pointTimeSeconds(rsm1d, sum1d, sum1d.channels - 1));
+  assert.equal(pointTimeSeconds(rsm1dOmega, sum1d, 0), pointTimeSeconds(rsm1dOmega, sum1d, sum1d.channels - 1));
   assert.ok(
     Math.abs(pts1d[sum1d.channels - 1].pose.twoTheta - pts1d[0].pose.twoTheta - HYPIX_1D_DEFAULT_WINDOW) <
       1e-9,
   );
-  // Variable detector window (e.g. max 7.35° and narrow 1.0°) adjusts channel span cleanly, while out-of-range throws.
-  const narrow = { ...rsm1d, detectorWindow: 1.0 };
+  // Variable detector window (narrow 1.0° and max 7.35°) adjusts channel span cleanly; out-of-range throws.
+  const narrow = { ...rsm1dOmega, detectorWindow: 1.0 };
   const narrowPts = planPoints(narrow);
   const narrowSum = planSummary(narrow);
   assert.equal(narrowSum.channels, 51);
@@ -153,40 +191,75 @@ test("HyPix 1D mode supports variable detector window in 1D-RSM and 1D continuou
     Math.abs(narrowPts[narrowSum.channels - 1].pose.twoTheta - narrowPts[0].pose.twoTheta - 1.0) <
       1e-9,
   );
-  assert.ok(planSummary({ ...rsm1d, detectorWindow: HYPIX_1D_MAX_WINDOW }).channels <= 201);
-  assert.throws(() => planSummary({ ...rsm1d, detectorWindow: 0.1 }));
-  assert.throws(() => planSummary({ ...rsm1d, detectorWindow: 8.0 }));
+  assert.ok(planSummary({ ...rsm1dOmega, detectorWindow: HYPIX_1D_MAX_WINDOW }).channels <= 201);
+  assert.throws(() => planSummary({ ...rsm1dOmega, detectorWindow: 0.1 }));
+  assert.throws(() => planSummary({ ...rsm1dOmega, detectorWindow: 8.0 }));
 
-  // Measuring the 1D-RSM captures the STO (200) substrate peak inside the 2D scan data.
-  const quick1d = { ...rsm1d, start: rsm1d.base.omega - 0.2, end: rsm1d.base.omega + 0.2, step: 0.1, detectorWindow: 1.0 };
+  // Measuring 1D 2θ-step ω-scan RSM captures the STO (200) substrate peak and writes valid CSV metadata.
+  const quick1d = {
+    ...rsm1dOmega,
+    start: rsm1dOmega.base.omega - 0.2,
+    end: rsm1dOmega.base.omega + 0.2,
+    step: 0.1,
+    detectorWindow: 1.0,
+  };
   const measured1d = planPoints(quick1d).map((pt) => measure(pt, "film", "ka1", quick1d.slit));
   assert.ok(Math.max(...measured1d.map((p) => p.rate)) > 1e4);
+  const rsmCsv = csv({
+    plan: quick1d,
+    sample: "film",
+    spectrum: "ka1",
+    data: measured1d,
+    complete: true,
+  })
+    .split("\n")
+    .map((l) => l.split(","));
+  const rsmHdr = rsmCsv[0];
+  assert.equal(rsmCsv[1][rsmHdr.indexOf("detector_window_deg")], "1");
+  assert.equal(
+    Number(rsmCsv[1][rsmHdr.indexOf("exposure_s")]),
+    planSummary(quick1d).intervalSeconds / 2,
+  );
 
-  // Switching back from 1D-RSM to 0D-RSM restores twoTheta axis.
-  const backTo0d = switchAcquisition(rsm1d, "continuous", rsm0d.base);
-  assert.equal(is1DRsm(backTo0d), false);
-  assert.equal(backTo0d.axis, "twoTheta");
+  // Switching back to ω-step 2θ-scan restores twoTheta axis and carries over the ω half-span.
+  const backToOmegaStep = switchRsmScan(rsm1dOmega, "omegaStepTwoTheta", rsm0d.base);
+  assert.equal(rsmScanKind(backToOmegaStep), "omegaStepTwoTheta");
+  assert.equal(backToOmegaStep.axis, "twoTheta");
+  assert.ok(backToOmegaStep.omegaSpan >= 1);
 
-  // 1D continuous symmetric scan computes TDI effective exposure = 60 * W / speed.
+  // Fixed-ω grazing 1D-TDI uses full TDI exposure (60 * W / speed);
+  // coupled symmetric 2θ/ω keeps 0D-equivalent exposure for single crystals while including W overrun.
+  const graz1d = switchAcquisition(
+    { ...preset("grazing", "film", flat), start: 45, end: 47, step: 0.1, speed: 12 },
+    "1d",
+    flat,
+  );
+  const grazSum = planSummary(graz1d);
+  assert.ok(Math.abs(grazSum.effectiveExposureSeconds - (60 * HYPIX_1D_DEFAULT_WINDOW) / 12) < 1e-9);
+  assert.ok(Math.abs(grazSum.seconds - (60 * (2 + HYPIX_1D_DEFAULT_WINDOW)) / 12) < 1e-9);
+  const grazScan = {
+    plan: graz1d,
+    sample: "film" as const,
+    spectrum: "ka1" as const,
+    data: planPoints(graz1d).map((pt) => measure(pt, "film", "ka1", graz1d.slit)),
+    complete: true,
+  };
+  const [header, firstRow] = csv(grazScan)
+    .split("\n")
+    .map((l) => l.split(","));
+  assert.equal(firstRow[header.indexOf("acquisition_mode")], "1d");
+  assert.equal(firstRow[header.indexOf("detector_window_deg")], String(HYPIX_1D_DEFAULT_WINDOW));
+  assert.ok(Math.abs(Number(firstRow[header.indexOf("exposure_s")]) - grazSum.effectiveExposureSeconds) < 1e-9);
+
   const sym1d = switchAcquisition(
     { ...preset("symmetric", "film", flat), start: 45, end: 47, step: 0.1, speed: 12 },
     "1d",
     flat,
   );
   const symSum = planSummary(sym1d);
-  assert.ok(Math.abs(symSum.effectiveExposureSeconds - (60 * HYPIX_1D_DEFAULT_WINDOW) / 12) < 1e-9);
-  const symScan = {
-    plan: sym1d,
-    sample: "film" as const,
-    spectrum: "ka1" as const,
-    data: planPoints(sym1d).map((pt) => measure(pt, "film", "ka1", sym1d.slit)),
-    complete: true,
-  };
-  const [header, firstRow] = csv(symScan)
-    .split("\n")
-    .map((l) => l.split(","));
-  assert.equal(firstRow[header.indexOf("acquisition_mode")], "1d");
-  assert.ok(Math.abs(Number(firstRow[header.indexOf("exposure_s")]) - symSum.effectiveExposureSeconds) < 1e-9);
+  assert.ok(Math.abs(symSum.effectiveExposureSeconds - symSum.intervalSeconds) < 1e-9);
+  assert.ok(Math.abs(symSum.seconds - (60 * (2 + HYPIX_1D_DEFAULT_WINDOW)) / 12) < 1e-9);
+
   // Non-1D modes reject 1D acquisition.
   assert.throws(() => planSummary({ ...preset("height", "film", flat), acquisition: "1d" }));
 });

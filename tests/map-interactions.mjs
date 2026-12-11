@@ -54,6 +54,8 @@ export async function checkMapInteractions(page) {
   await page.reload();
   await page.evaluate(() => document.fonts.ready);
   await expect(page.locator(".stage-msg")).toHaveCount(0, { timeout: 35000 });
+  await expect(page.getByLabel("線源", { exact: true })).toHaveValue("ka1");
+  await page.getByLabel("線源", { exact: true }).selectOption("doublet");
   await page.getByLabel("試料", { exact: true }).selectOption("silicon");
   await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 30000 });
   const map = page.locator(".recip-map"),
@@ -346,16 +348,24 @@ export async function checkMapInteractions(page) {
   await profile.getByRole("button", { name: "全範囲に戻す" }).click();
   await expect(profile.getByRole("button", { name: "全範囲に戻す" })).toHaveCount(0);
 
-  // Verify RSM measurement region overlay (0D & 1D) and variable-window 1D detector mode.
+  // Verify RSM measurement region overlay (0D & 1D), both RSM scan schemes (ω-step 2θ default & 2θ-step ω),
+  // and variable-window 1D detector mode.
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("rsm");
   await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  const rsmModeSelect = page.getByLabel("RSM 方式", { exact: true });
+  await expect(rsmModeSelect).toHaveValue("omegaStepTwoTheta");
   await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
   await expect(canvas).toHaveAttribute("data-has-detector-arc", "0");
   await expect(map.locator(".recip-legend")).toContainText("RSM 測定領域");
+  // Default 1D RSM stays ω-step 2θ-scan (1D-TDI) with real-time 1D detector arc and effective exposure info.
   await page.getByLabel("スキャンモード", { exact: true }).selectOption("1d");
+  await expect(rsmModeSelect).toHaveValue("omegaStepTwoTheta");
   await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
   await expect(canvas).toHaveAttribute("data-has-detector-arc", "1");
   await expect(map.locator(".recip-legend")).toContainText("1D 検出器開口");
+  await expect(page.locator(".measurement-estimate")).toContainText("実効露光");
+  // Switch to 2θ-step ω-scan (1D) and verify variable detector window presets + fast 1D-RSM execution.
+  await rsmModeSelect.selectOption("twoThetaStepOmega");
   const windowInput = page.getByLabel("1D 開口幅 (2θ°)", { exact: true });
   await expect(windowInput).toHaveValue("3.8");
   const rsm1dDefaultFrame = await canvasFrame(canvas);
@@ -364,19 +374,18 @@ export async function checkMapInteractions(page) {
   assert.notDeepEqual(rsm1dDefaultFrame, await canvasFrame(canvas));
   await page.getByRole("button", { name: "標準 3.8°" }).click();
   await expect(windowInput).toHaveValue("3.8");
-  // Execute a fast 1D-RSM scan and confirm completion + (1D) label on profile heatmap.
   await page.getByLabel("再生速度").selectOption("600");
-  await page.getByLabel("ステップ (°)", { exact: true }).fill("0.2");
-  await page.getByLabel("ステップ (°)", { exact: true }).press("Enter");
+  await page.getByLabel("ω ステップ (°)", { exact: true }).fill("0.2");
+  await page.getByLabel("ω ステップ (°)", { exact: true }).press("Enter");
   await page.getByRole("button", { name: /スキャン実行/ }).click();
   await expect(page.getByRole("button", { name: /スキャン実行/ })).toBeVisible({ timeout: 30000 });
-  await expect(page.locator(".profile .plot-sub")).toContainText("RSM (1D)");
-  // 1D continuous mode is also available on symmetric 2θ/ω scans with TDI effective exposure info.
+  await expect(page.locator(".profile .plot-sub")).toContainText("RSM (2θステップ ω · 1D)");
+  // 1D continuous mode is also available on symmetric 2θ/ω scans.
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
   await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
   await page.getByLabel("スキャンモード", { exact: true }).selectOption("1d");
   await expect(canvas).toHaveAttribute("data-has-detector-arc", "1");
-  await expect(page.locator(".measurement-estimate")).toContainText("実効露光");
+  await expect(page.locator(".measurement-estimate")).toContainText("1D-TDI 開口");
   await page.getByLabel("スキャンモード", { exact: true }).selectOption("continuous");
   await expect(canvas).toHaveAttribute("data-has-detector-arc", "0");
 

@@ -42,6 +42,7 @@ import {
   planPoints,
   preset,
   switchAcquisition,
+  switchRsmScan,
   type ScanPoint,
 } from "../src/scans.ts";
 
@@ -455,12 +456,14 @@ test("coplanar reflection mode moves non-blind reflections with ω and 2θ only,
 });
 
 test("RSM planned/measured regions form closed 2D polygons and 1D detectorArc spans the Ewald aperture", () => {
-  // Normal 1D scan produces no RSM region polygon.
+  // Normal 1D scan produces no RSM region polygon and shares a stable empty detectorArc reference.
   const sym = preset("symmetric", "film", flat);
   assert.equal(plannedTrace(sym, K_ALPHA1).region.length, 0);
-  assert.equal(detectorArc(sym.base, sym, K_ALPHA1).length, 0);
+  const arc0 = detectorArc(sym.base, sym, K_ALPHA1);
+  assert.equal(arc0.length, 0);
+  assert.equal(detectorArc({ ...sym.base, omega: 10 }, sym, K_ALPHA1), arc0);
 
-  // 0D-RSM returns a closed boundary polygon covering all rows and measuredRegion wraps multi-row data.
+  // 0D ω-step 2θ-scan RSM returns a closed boundary polygon; partial trailing row is excluded from measuredRegion.
   const rsm0d = { ...preset("rsm", "film", flat), points: 9, step: undefined, rows: 5 };
   const planned0d = plannedTrace(rsm0d, K_ALPHA1);
   assert.equal(planned0d.error, "");
@@ -468,9 +471,13 @@ test("RSM planned/measured regions form closed 2D polygons and 1D detectorArc sp
   const measuredPts = planPoints(rsm0d).map((p) => ({ ...p, q: geometry(p.pose).q }) as ScanPoint);
   const mRows = measuredTrace(measuredPts, K_ALPHA1);
   assert.ok(measuredRegion(mRows).length >= 16);
+  const partialRows = [...mRows.slice(0, 3), mRows[3].slice(0, 4)];
+  assert.equal(measuredRegion(partialRows).length, measuredRegion(mRows.slice(0, 3)).length);
 
-  // 1D-RSM builds an Ewald-arc-swept boundary polygon that grows with detectorWindow.
-  const rsm1dNarrow = { ...switchAcquisition(rsm0d, "1d", rsm0d.base), detectorWindow: 1.5 };
+  // 2θ-step ω-scan RSM (both 0D and 1D) produces closed boundary polygons; 1D grows with detectorWindow.
+  const rsm2t0d = switchRsmScan(rsm0d, "twoThetaStepOmega", rsm0d.base);
+  assert.ok(plannedTrace(rsm2t0d, K_ALPHA1).region.length >= 16);
+  const rsm1dNarrow = { ...switchAcquisition(rsm2t0d, "1d", rsm0d.base), detectorWindow: 1.5 };
   const rsm1dWide = { ...rsm1dNarrow, detectorWindow: 5.0 };
   const pNarrow = plannedTrace(rsm1dNarrow, K_ALPHA1);
   const pWide = plannedTrace(rsm1dWide, K_ALPHA1);
