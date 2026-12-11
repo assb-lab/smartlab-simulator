@@ -108,6 +108,9 @@
 .recip-selection select {
   width: min(260px, 58vw);
 }
+.recip-selection .recip-move-mode {
+  width: auto;
+}
 .recip-selection button {
   padding: 4px 10px;
 }
@@ -123,6 +126,9 @@
   }
   .recip-selection select {
     width: 48vw;
+  }
+  .recip-selection .recip-move-mode {
+    width: auto;
   }
   .recip-selection button {
     font-size: 11px;
