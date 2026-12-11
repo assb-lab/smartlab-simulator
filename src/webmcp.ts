@@ -134,6 +134,7 @@ export interface WebMcpBridge {
     busy: boolean;
     moving: boolean;
     returnToStart: boolean;
+    countingNoise?: boolean;
     speed: number;
     view: View;
   };
@@ -142,6 +143,7 @@ export interface WebMcpBridge {
   setSpectrum: (spectrum: Spectrum) => void;
   setMount: (mount: SampleMount, moveTo?: Pose) => Promise<void>;
   setReturnToStart: (enabled: boolean) => void;
+  setCountingNoise?: (enabled: boolean) => void;
   setPlaybackSpeed: (speed: number) => void;
   setView: (view: View) => void;
   setPlan: (plan: Plan) => void;
@@ -555,6 +557,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           busy: { type: "boolean" },
           moving: { type: "boolean" },
           returnToStart: { type: "boolean" },
+          countingNoise: { type: "boolean" },
           playbackSpeed: { type: "number" },
           view: { type: "string" },
           strain: { type: "object" },
@@ -592,6 +595,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           busy: st.busy,
           moving: st.moving,
           returnToStart: st.returnToStart,
+          countingNoise: Boolean(st.countingNoise),
           playbackSpeed: st.speed,
           view: st.view,
           ...(strain ? { strain } : {}),
@@ -844,6 +848,10 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
             type: "boolean",
             description: "Return goniometer to the scan's starting pose automatically after scan completion.",
           },
+          countingNoise: {
+            type: "boolean",
+            description: "Add realistic Poisson photon-counting shot noise to simulated scan intensities (default: false).",
+          },
           playbackSpeed: { type: "number", enum: [1, 16, 120, 600] },
           view: { type: "string", enum: [...VIEW_KEYS] },
         },
@@ -857,6 +865,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           mount: { type: "object" },
           pose: { type: "object" },
           returnToStart: { type: "boolean" },
+          countingNoise: { type: "boolean" },
           view: { type: "string" },
           strain: { type: "object" },
         },
@@ -877,6 +886,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
             "mountPreset",
             "mount",
             "returnToStart",
+            "countingNoise",
             "playbackSpeed",
             "view",
           ]),
@@ -946,6 +956,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           };
         }
         const ret = readBoolean(input, "returnToStart");
+        const noise = readBoolean(input, "countingNoise");
         const playbackSpeed = readFiniteNumber(input, "playbackSpeed");
         if (playbackSpeed !== undefined && ![1, 16, 120, 600].includes(playbackSpeed)) {
           throw Error("playbackSpeed は 1 / 16 / 120 / 600 のいずれかを指定してください。");
@@ -986,6 +997,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           });
         }
         if (ret !== undefined) bridge.setReturnToStart(ret);
+        if (noise !== undefined) bridge.setCountingNoise?.(noise);
         if (playbackSpeed !== undefined) bridge.setPlaybackSpeed(playbackSpeed);
         if (view) bridge.setView(view);
         const st = bridge.getState();
@@ -996,6 +1008,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           mount: st.mount,
           pose: st.destination,
           returnToStart: st.returnToStart,
+          countingNoise: Boolean(st.countingNoise),
           view: st.view,
           ...(strain ? { strain } : {}),
         };

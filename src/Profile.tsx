@@ -8,6 +8,7 @@ import {
   type IdentifiedPeak,
 } from "./reciprocal.ts";
 import {
+  compatibleOverlayScans,
   is1DOmegaRsm,
   is2DRsm,
   isInPlaneRsm,
@@ -106,9 +107,105 @@ function monotonicSlice(xs: Float64Array, dir: 1 | -1, lo: number, hi: number): 
   return [start, Math.min(n, a + 1)];
 }
 
-export function Profile(props: { scan: Scan; selected: number; choose: (i: number) => void }) {
+function trace1DCurve(
+  ctx: CanvasRenderingContext2D,
+  xs: Float64Array,
+  ys: Float64Array,
+  monotonic: 1 | -1 | 0,
+  xmin: number,
+  xmax: number,
+  plotWidth: number,
+  X: (v: number) => number,
+  Y: (v: number) => number,
+) {
+  const n = xs.length;
+  if (!n) return undefined;
+  const [start, end] = monotonic ? monotonicSlice(xs, monotonic, xmin, xmax) : [0, n];
+  const count = end - start;
+  if (count <= 0) return undefined;
+  ctx.beginPath();
+  let firstX = X(xs[start]),
+    lastX = firstX;
+  if (monotonic && count > plotWidth * 2) {
+    // Draw per-pixel min/max envelopes for dense 1D scans without dropping sharp peaks.
+    let started = false;
+    let col = -1,
+      colFirstY = 0,
+      colMinY = 0,
+      colMaxY = 0,
+      colLastY = 0,
+      colX = 0;
+    const flush = () => {
+      if (!started) {
+        ctx.moveTo(colX, colFirstY);
+        firstX = colX;
+        started = true;
+      } else {
+        ctx.lineTo(colX, colFirstY);
+      }
+      if (colMinY !== colFirstY) ctx.lineTo(colX, colMinY);
+      if (colMaxY !== colMinY) ctx.lineTo(colX, colMaxY);
+      if (colLastY !== colMaxY) ctx.lineTo(colX, colLastY);
+      lastX = colX;
+    };
+    for (let i = start; i < end; i++) {
+      const sx = X(xs[i]),
+        sy = Y(ys[i]);
+      const pxCol = Math.round(sx);
+      if (pxCol !== col) {
+        if (col !== -1) flush();
+        col = pxCol;
+        colX = sx;
+        colFirstY = colMinY = colMaxY = colLastY = sy;
+      } else {
+        if (sy < colMinY) colMinY = sy;
+        if (sy > colMaxY) colMaxY = sy;
+        colLastY = sy;
+      }
+    }
+    if (col !== -1) flush();
+  } else {
+    for (let i = start; i < end; i++) {
+      const sx = X(xs[i]),
+        sy = Y(ys[i]);
+      if (i === start) {
+        ctx.moveTo(sx, sy);
+        firstX = sx;
+      } else ctx.lineTo(sx, sy);
+      lastX = sx;
+    }
+  }
+  return { firstX, lastX };
+}
+
+function rsmColorRgb(f: number): [number, number, number] {
+  // Exact RGB equivalent of hsl(226deg, 57%, (94 - 65 * f)%).
+  const l = Math.max(0.2, Math.min(0.96, 0.94 - 0.65 * Math.max(0, Math.min(1, f))));
+  const s = 0.57;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const h = 226 / 60; // 3.7667 -> sector 3 (blue-indigo)
+  const x = c * (1 - Math.abs((h % 2) - 1));
+  const m = l - c / 2;
+  return [Math.round(m * 255), Math.round((x + m) * 255), Math.round((c + m) * 255)];
+}
+
+export function Profile(props: {
+  scan: Scan;
+  scans?: Scan[];
+  scanIndex?: number;
+  selected: number;
+  choose: (i: number) => void;
+  selectScan?: (i: number) => void;
+}) {
   let canvas!: HTMLCanvasElement;
   const [size, setSize] = createSignal<[number, number]>([0, 0]);
+  const [overlay, setOverlay] = createSignal(false);
+  const availableOverlays = createMemo(() =>
+    props.scans && props.scanIndex !== undefined
+      ? compatibleOverlayScans(props.scans, props.scanIndex)
+      : [],
+  );
+  const activeOverlays = createMemo(() => (overlay() ? availableOverlays() : []));
   const [zoom, setZoom] = createSignal<{ key: string; bounds: ProfileBounds }>();
   const zoomKey = () => {
     const p = props.scan.plan;
@@ -125,10 +222,12 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
     return h ? `${h.pointIndex}:${h.peak?.reflection.phase ?? ""}` : "";
   });
   const [logScale, setLogScale] = createSignal(true);
+  const [smoothRsm, setSmoothRsm] = createSignal(true);
   let hoverFrame = 0,
     pendingHover: Pixel | undefined;
   let observer: ResizeObserver | undefined;
   let cachedBaseCanvas: HTMLCanvasElement | undefined;
+  let cachedRsmScratch: HTMLCanvasElement | undefined;
 
   // Cache the static axes and plot curve/heatmap on an offscreen canvas so pointer hover
   // and point selection only blit the cached bitmap and draw lightweight overlays.
@@ -199,10 +298,38 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
     const monotonic: 1 | -1 | 0 = !map && n > 1 ? (inc ? 1 : dec ? -1 : 0) : 0;
     const dataXSpan = Math.max(1e-6, xmax - xmin);
     const dataYSpan = Math.max(1e-6, ymax - ymin);
+    const overlaySeries = !map
+      ? activeOverlays().map((entry) => {
+          const pts = entry.scan.data;
+          const m = pts.length;
+          const oxs = new Float64Array(m);
+          const oys = new Float64Array(m);
+          let oInc = true,
+            oDec = true;
+          for (let i = 0; i < m; i++) {
+            const ox = pts[i].x;
+            const oy = isLog ? Math.log10(Math.max(1, pts[i].rate)) : pts[i].rate;
+            oxs[i] = ox;
+            oys[i] = oy;
+            if (oy > ymax) ymax = oy;
+            if (i > 0) {
+              if (ox < oxs[i - 1]) oInc = false;
+              if (ox > oxs[i - 1]) oDec = false;
+            }
+          }
+          const oMono: 1 | -1 | 0 = m > 1 ? (oInc ? 1 : oDec ? -1 : 0) : 0;
+          return { entry, xs: oxs, ys: oys, monotonic: oMono };
+        })
+      : [];
     if (!map) {
       const { start, end } = planSummary(sc.plan);
       xmin = Math.min(start, end);
       xmax = Math.max(start, end);
+      for (const { entry } of overlaySeries) {
+        const s = planSummary(entry.scan.plan);
+        xmin = Math.min(xmin, s.start, s.end);
+        xmax = Math.max(xmax, s.start, s.end);
+      }
     }
     const window = bounds();
     if (window) {
@@ -216,6 +343,13 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
         let localMax = -Infinity;
         for (let i = start; i < end; i++)
           if (xs[i] >= xmin && xs[i] <= xmax && ys[i] > localMax) localMax = ys[i];
+        for (const os of overlaySeries) {
+          const [osStart, osEnd] = os.monotonic
+            ? monotonicSlice(os.xs, os.monotonic, xmin, xmax)
+            : [0, os.xs.length];
+          for (let i = osStart; i < osEnd; i++)
+            if (os.xs[i] >= xmin && os.xs[i] <= xmax && os.ys[i] > localMax) localMax = os.ys[i];
+        }
         if (Number.isFinite(localMax)) ymax = localMax;
       }
     }
@@ -305,14 +439,78 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       ctx.beginPath();
       ctx.rect(l, t, plotWidth, plotHeight);
       ctx.clip();
-      // Paint low-intensity cells first and peaks second so overlapping bands/sectors never obscure Bragg spots.
-      for (let pass = 0; pass < 2; pass++) {
+      if (smoothRsm() && plotWidth > 8 && plotHeight > 8) {
+        // Normalized Gaussian kernel interpolation (Nadaraya-Watson splatting) on an offscreen grid.
+        // Smooths skewed/curved RSM grids while preserving crisp boundaries outside measured Q space.
+        const gw = Math.max(48, Math.min(240, Math.round(plotWidth * 0.7)));
+        const gh = Math.max(40, Math.min(180, Math.round(plotHeight * 0.7)));
+        const sx = Math.max(1.25, Math.min(12, ((px * gw) / plotWidth) * 0.72));
+        const sy = Math.max(1.25, Math.min(12, ((py * gh) / plotHeight) * 0.72));
+        const invSx2 = 1 / (sx * sx),
+          invSy2 = 1 / (sy * sy);
+        const radX = Math.ceil(sx * 2.4),
+          radY = Math.ceil(sy * 2.4);
+        const valSum = new Float32Array(gw * gh);
+        const wSum = new Float32Array(gw * gh);
+        const spanX = xmax - xmin,
+          spanY = ymax - ymin;
+        const scaleX = (gw - 1) / spanX,
+          scaleY = (gh - 1) / spanY;
         for (let i = 0; i < n; i++) {
+          const gx = (xs[i] - xmin) * scaleX;
+          const gy = (ymax - ys[i]) * scaleY;
+          if (gx < -radX || gx > gw - 1 + radX || gy < -radY || gy > gh - 1 + radY) continue;
           const v = isLog ? Math.log10(Math.max(1, data[i].rate)) : data[i].rate;
           const f = (v - rateMin) / denom;
-          if (pass === 0 ? f > 0.12 : f <= 0.12) continue;
-          ctx.fillStyle = `hsl(226 57% ${94 - 65 * f}%)`;
-          ctx.fillRect(X(xs[i]) - px / 2, Y(ys[i]) - py / 2, px, py);
+          const x0 = Math.max(0, Math.floor(gx - radX));
+          const x1 = Math.min(gw - 1, Math.ceil(gx + radX));
+          const y0 = Math.max(0, Math.floor(gy - radY));
+          const y1 = Math.min(gh - 1, Math.ceil(gy + radY));
+          for (let y = y0; y <= y1; y++) {
+            const dy = y - gy;
+            const dy2 = dy * dy * invSy2;
+            const rowOff = y * gw;
+            for (let x = x0; x <= x1; x++) {
+              const dx = x - gx;
+              const d2 = dx * dx * invSx2 + dy2;
+              if (d2 > 5.76) continue;
+              const w = Math.exp(-0.5 * d2);
+              const idx = rowOff + x;
+              valSum[idx] += w * f;
+              wSum[idx] += w;
+            }
+          }
+        }
+        if (!cachedRsmScratch) cachedRsmScratch = document.createElement("canvas");
+        if (cachedRsmScratch.width !== gw) cachedRsmScratch.width = gw;
+        if (cachedRsmScratch.height !== gh) cachedRsmScratch.height = gh;
+        const sctx = cachedRsmScratch.getContext("2d")!;
+        const img = sctx.createImageData(gw, gh);
+        const pixels = img.data;
+        for (let idx = 0; idx < gw * gh; idx++) {
+          const w = wSum[idx];
+          if (w < 0.08) continue;
+          const [cr, cg, cb] = rsmColorRgb(valSum[idx] / w);
+          const p = idx * 4;
+          pixels[p] = cr;
+          pixels[p + 1] = cg;
+          pixels[p + 2] = cb;
+          pixels[p + 3] = Math.min(255, Math.round(Math.min(1, (w - 0.08) / 0.16) * 255));
+        }
+        sctx.putImageData(img, 0, 0);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(cachedRsmScratch, l, t, plotWidth, plotHeight);
+      } else {
+        // Paint low-intensity cells first and peaks second so overlapping bands/sectors never obscure Bragg spots.
+        for (let pass = 0; pass < 2; pass++) {
+          for (let i = 0; i < n; i++) {
+            const v = isLog ? Math.log10(Math.max(1, data[i].rate)) : data[i].rate;
+            const f = (v - rateMin) / denom;
+            if (pass === 0 ? f > 0.12 : f <= 0.12) continue;
+            ctx.fillStyle = `hsl(226 57% ${94 - 65 * f}%)`;
+            ctx.fillRect(X(xs[i]) - px / 2, Y(ys[i]) - py / 2, px, py);
+          }
         }
       }
       ctx.restore();
@@ -321,71 +519,32 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       ctx.beginPath();
       ctx.rect(l, t, plotWidth, plotHeight);
       ctx.clip();
-      const [start, end] = monotonic ? monotonicSlice(xs, monotonic, xmin, xmax) : [0, n];
-      const count = end - start;
-      ctx.beginPath();
-      let firstX = X(xs[start]),
-        lastX = firstX;
-      if (monotonic && count > plotWidth * 2) {
-        // Draw per-pixel min/max envelopes for dense 1D scans without dropping sharp peaks.
-        let started = false;
-        let col = -1,
-          colFirstY = 0,
-          colMinY = 0,
-          colMaxY = 0,
-          colLastY = 0,
-          colX = 0;
-        const flush = () => {
-          if (!started) {
-            ctx.moveTo(colX, colFirstY);
-            firstX = colX;
-            started = true;
-          } else {
-            ctx.lineTo(colX, colFirstY);
-          }
-          if (colMinY !== colFirstY) ctx.lineTo(colX, colMinY);
-          if (colMaxY !== colMinY) ctx.lineTo(colX, colMaxY);
-          if (colLastY !== colMaxY) ctx.lineTo(colX, colLastY);
-          lastX = colX;
-        };
-        for (let i = start; i < end; i++) {
-          const sx = X(xs[i]),
-            sy = Y(ys[i]);
-          const pxCol = Math.round(sx);
-          if (pxCol !== col) {
-            if (col !== -1) flush();
-            col = pxCol;
-            colX = sx;
-            colFirstY = colMinY = colMaxY = colLastY = sy;
-          } else {
-            if (sy < colMinY) colMinY = sy;
-            if (sy > colMaxY) colMaxY = sy;
-            colLastY = sy;
-          }
-        }
-        if (col !== -1) flush();
-      } else {
-        for (let i = start; i < end; i++) {
-          const sx = X(xs[i]),
-            sy = Y(ys[i]);
-          if (i === start) {
-            ctx.moveTo(sx, sy);
-            firstX = sx;
-          } else ctx.lineTo(sx, sy);
-          lastX = sx;
-        }
+      // Draw historical overlay traces underneath the active curve in oldest-to-newest order.
+      for (let idx = overlaySeries.length - 1; idx >= 0; idx--) {
+        const os = overlaySeries[idx];
+        const traced = trace1DCurve(ctx, os.xs, os.ys, os.monotonic, xmin, xmax, plotWidth, X, Y);
+        if (!traced) continue;
+        ctx.save();
+        ctx.lineWidth = 1.45;
+        ctx.globalAlpha = 0.82;
+        ctx.strokeStyle = os.entry.color;
+        ctx.stroke();
+        ctx.restore();
       }
-      ctx.lineWidth = 1.8;
-      ctx.strokeStyle = "#435ea5";
-      ctx.stroke();
-      ctx.lineTo(lastX, b);
-      ctx.lineTo(firstX, b);
-      ctx.closePath();
-      const gradient = ctx.createLinearGradient(0, t, 0, b);
-      gradient.addColorStop(0, "#435ea535");
-      gradient.addColorStop(1, "#435ea504");
-      ctx.fillStyle = gradient;
-      ctx.fill();
+      const activeTraced = trace1DCurve(ctx, xs, ys, monotonic, xmin, xmax, plotWidth, X, Y);
+      if (activeTraced) {
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = "#435ea5";
+        ctx.stroke();
+        ctx.lineTo(activeTraced.lastX, b);
+        ctx.lineTo(activeTraced.firstX, b);
+        ctx.closePath();
+        const gradient = ctx.createLinearGradient(0, t, 0, b);
+        gradient.addColorStop(0, "#435ea535");
+        gradient.addColorStop(1, "#435ea504");
+        ctx.fillStyle = gradient;
+        ctx.fill();
+      }
       ctx.restore();
     }
 
@@ -418,6 +577,8 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
     if (!base) return;
     canvas.dataset.viewXmin = String(base.xmin);
     canvas.dataset.viewXmax = String(base.xmax);
+    canvas.dataset.overlayCount = String(base.map ? 0 : activeOverlays().length);
+    canvas.dataset.rsmSmooth = base.map && smoothRsm() ? "1" : "0";
     if (canvas.width !== base.canvas.width) canvas.width = base.canvas.width;
     if (canvas.height !== base.canvas.height) canvas.height = base.canvas.height;
     const ctx = canvas.getContext("2d")!;
@@ -658,50 +819,95 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
               ? "逆格子マップ"
               : "回折プロファイル"}
         </h2>
-        {bounds() && <button onClick={() => setZoom(undefined)}>全範囲に戻す</button>}
-        <div class="segmented">
-          <button class={!logScale() ? "active" : ""} onClick={() => setLogScale(false)}>
-            線形
-          </button>
-          <button class={logScale() ? "active" : ""} onClick={() => setLogScale(true)}>
-            対数
-          </button>
+        <div class="profile-head-actions">
+          {isRsmMode(props.scan.plan.mode) && (
+            <label class="overlay-toggle" title="2D RSM ヒートマップをガウス補間で滑らかに表示します">
+              <input
+                type="checkbox"
+                aria-label="RSM 補間（スムージング）"
+                checked={smoothRsm()}
+                onChange={(e) => setSmoothRsm(e.currentTarget.checked)}
+              />
+              補間
+            </label>
+          )}
+          {!isRsmMode(props.scan.plan.mode) && availableOverlays().length > 0 && (
+            <label class="overlay-toggle">
+              <input
+                type="checkbox"
+                aria-label="これまでのプロファイルを重ね書き"
+                checked={overlay()}
+                onChange={(e) => setOverlay(e.currentTarget.checked)}
+              />
+              重ね書き ({availableOverlays().length})
+            </label>
+          )}
+          {bounds() && <button onClick={() => setZoom(undefined)}>全範囲に戻す</button>}
+          <div class="segmented">
+            <button class={!logScale() ? "active" : ""} onClick={() => setLogScale(false)}>
+              線形
+            </button>
+            <button class={logScale() ? "active" : ""} onClick={() => setLogScale(true)}>
+              対数
+            </button>
+          </div>
         </div>
       </div>
       <div class="plot-sub">
-        <i class="swatch" style={{ background: "#435ea5" }} />
-        {modes[props.scan.plan.mode].label}
-        {props.scan.plan.mode === "inplaneRsm"
-          ? (() => {
-              const kind = rsmScanKind(props.scan.plan);
-              if (kind === "phiStepTwoThetaChi") return " (φステップ 2θχ)";
-              if (kind === "twoThetaChiStepPhi") return " (2θχステップ φ)";
-              if (kind === "twoThetaChiPhiStepPhi") return " (2θχ/φステップ φ)";
-              return " (φステップ 2θχ/φ)";
-            })()
-          : props.scan.plan.mode === "rsm"
-            ? is2DRsm(props.scan.plan)
-              ? " (2D · χステップ 2θ/ω)"
-              : props.scan.plan.acquisition === "1d-single"
-                ? " (1Dシングル露光)"
-                : (() => {
-                    const kind = rsmScanKind(props.scan.plan);
-                    if (kind === "twoThetaStepOmega")
-                      return props.scan.plan.acquisition === "1d"
-                        ? " (高速ωスキャン · 1D)"
-                        : " (2θステップ ω)";
-                    if (kind === "omegaStepTwoThetaOmega") return " (ωステップ 2θ/ω)";
-                    if (kind === "twoThetaOmegaStepOmega") return " (2θ/ωステップ ω)";
-                    return " (ωステップ 2θ" + (props.scan.plan.acquisition === "1d" ? " · 1D)" : ")");
-                  })()
-            : props.scan.plan.acquisition === "1d"
-              ? " (1D)"
-              : ""}{" "}
-        <span>
-          ／ {sampleName(props.scan.sample)}
-          {strainLabel(props.scan.sample) ? ` (${strainLabel(props.scan.sample)})` : ""} ·{" "}
-          {props.scan.spectrum === "ka1" ? "Cu Kα₁" : "Cu Kα₁ + Kα₂"}
+        <span class="plot-primary">
+          <i class="swatch" style={{ background: "#435ea5" }} />
+          {modes[props.scan.plan.mode].label}
+          {props.scan.plan.mode === "inplaneRsm"
+            ? (() => {
+                const kind = rsmScanKind(props.scan.plan);
+                if (kind === "phiStepTwoThetaChi") return " (φステップ 2θχ)";
+                if (kind === "twoThetaChiStepPhi") return " (2θχステップ φ)";
+                if (kind === "twoThetaChiPhiStepPhi") return " (2θχ/φステップ φ)";
+                return " (φステップ 2θχ/φ)";
+              })()
+            : props.scan.plan.mode === "rsm"
+              ? is2DRsm(props.scan.plan)
+                ? " (2D · χステップ 2θ/ω)"
+                : props.scan.plan.acquisition === "1d-single"
+                  ? " (1Dシングル露光)"
+                  : (() => {
+                      const kind = rsmScanKind(props.scan.plan);
+                      if (kind === "twoThetaStepOmega")
+                        return props.scan.plan.acquisition === "1d"
+                          ? " (高速ωスキャン · 1D)"
+                          : " (2θステップ ω)";
+                      if (kind === "omegaStepTwoThetaOmega") return " (ωステップ 2θ/ω)";
+                      if (kind === "twoThetaOmegaStepOmega") return " (2θ/ωステップ ω)";
+                      return (
+                        " (ωステップ 2θ" + (props.scan.plan.acquisition === "1d" ? " · 1D)" : ")")
+                      );
+                    })()
+              : props.scan.plan.acquisition === "1d"
+                ? " (1D)"
+                : ""}{" "}
+          <span class="plot-meta">
+            ／ {sampleName(props.scan.sample)}
+            {strainLabel(props.scan.sample) ? ` (${strainLabel(props.scan.sample)})` : ""} ·{" "}
+            {props.scan.spectrum === "ka1" ? "Cu Kα₁" : "Cu Kα₁ + Kα₂"}
+          </span>
         </span>
+        {!isRsmMode(props.scan.plan.mode) && activeOverlays().length > 0 && (
+          <span class="overlay-legend" aria-label="重ね書き履歴">
+            {activeOverlays().map((entry) => {
+              const tag = strainLabel(entry.scan.sample) || sampleName(entry.scan.sample);
+              return (
+                <button
+                  type="button"
+                  class="overlay-chip"
+                  title={`履歴 #${entry.index + 1}（${sampleName(entry.scan.sample)}${strainLabel(entry.scan.sample) ? " · " + strainLabel(entry.scan.sample) : ""}）へ切替`}
+                  onClick={() => props.selectScan?.(entry.index)}
+                >
+                  <i class="swatch" style={{ background: entry.color }} />#{entry.index + 1} {tag}
+                </button>
+              );
+            })}
+          </span>
+        )}
       </div>
       <div class="profile-plot">
         <canvas

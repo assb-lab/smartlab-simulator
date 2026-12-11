@@ -5,7 +5,16 @@ import { flat, K_ALPHA1 } from "../src/geometry.ts";
 import { intensity } from "../src/intensity.ts";
 import { identifyPeak, resolveReflectionPose, strainRelaxationGuide } from "../src/reciprocal.ts";
 import { sampleArchive, sampleReader } from "../src/sample-session.ts";
-import { measure, peakWidth, planPoints, preset } from "../src/scans.ts";
+import {
+  applyCountingNoise,
+  compatibleOverlayScans,
+  measure,
+  peakWidth,
+  planPoints,
+  preset,
+  samplePoisson,
+  type Scan,
+} from "../src/scans.ts";
 import {
   hasStrainedLayer,
   layerStrainMetrics,
@@ -214,4 +223,73 @@ test("Depth-graded lattice relaxation produces a continuous diagonal RSM (103) s
   const ref = archive.reference(graded);
   const restored = sampleReader(2, JSON.parse(JSON.stringify(archive.stacks)))(ref);
   assert.equal(layerStrainMetrics(restored)!.gradient, 1);
+});
+
+test("1D profile overlay matches same-mode/same-axis non-RSM scans and excludes RSM/other modes", () => {
+  const s0 = ptoStack(0);
+  const s1 = ptoStack(1);
+  const makeScan = (plan: ReturnType<typeof preset>, sample: typeof s0): Scan => ({
+    plan,
+    sample,
+    spectrum: "ka1",
+    data: planPoints({ ...plan, start: plan.start, end: plan.start + 0.1, points: 3, step: 0.05 }).map((pt) =>
+      measure(pt, sample, "ka1", plan.slit),
+    ),
+    complete: true,
+  });
+  const sym0 = makeScan(preset("symmetric", s0, flat), s0);
+  const rock = makeScan(preset("rocking", s0, flat), s0);
+  const rsm = makeScan(preset("rsm", s0, flat), s0);
+  const sym1 = makeScan(preset("symmetric", s1, flat), s1);
+  const history = [sym0, rock, rsm, sym1];
+
+  // Active scan is sym1 (index 3) -> only sym0 (index 0) is compatible.
+  const overlays = compatibleOverlayScans(history, 3);
+  assert.equal(overlays.length, 1);
+  assert.equal(overlays[0].index, 0);
+  assert.equal(overlays[0].scan, sym0);
+
+  // Active scan is rsm (index 2) -> 2D maps never overlay.
+  assert.deepEqual(compatibleOverlayScans(history, 2), []);
+
+  // Active scan is rocking (index 1) -> no other rocking scans exist.
+  assert.deepEqual(compatibleOverlayScans(history, 1), []);
+});
+
+test("Poisson counting noise follows photon-counting statistics (mean & variance scale with exposure)", () => {
+  // Deterministic LCG PRNG for reproducible statistical assertions.
+  let seed = 123456789;
+  const rng = () => {
+    seed = (1664525 * seed + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  // Small lambda (Knuth path): mean ≈ 4, var ≈ 4.
+  const nSmall = 4000;
+  let sumSmall = 0,
+    sumSqSmall = 0;
+  for (let i = 0; i < nSmall; i++) {
+    const k = samplePoisson(4, rng);
+    assert.ok(Number.isInteger(k) && k >= 0);
+    sumSmall += k;
+    sumSqSmall += k * k;
+  }
+  const meanSmall = sumSmall / nSmall;
+  const varSmall = sumSqSmall / nSmall - meanSmall ** 2;
+  assert.ok(Math.abs(meanSmall - 4) < 0.15, `small-λ mean (${meanSmall}) ≈ 4`);
+  assert.ok(Math.abs(varSmall - 4) < 0.3, `small-λ variance (${varSmall}) ≈ 4`);
+
+  // Larger lambda (Gaussian path) & exposure scaling: shorter exposure -> higher relative scatter.
+  const nLarge = 2000;
+  let varFast = 0,
+    varSlow = 0;
+  for (let i = 0; i < nLarge; i++) {
+    varFast += (applyCountingNoise(1000, 0.1, rng) - 1000) ** 2;
+    varSlow += (applyCountingNoise(1000, 2.0, rng) - 1000) ** 2;
+  }
+  const stdFast = Math.sqrt(varFast / nLarge);
+  const stdSlow = Math.sqrt(varSlow / nLarge);
+  // Expected: stdFast ≈ sqrt(1000/0.1) = 100, stdSlow ≈ sqrt(1000/2.0) = 22.36.
+  assert.ok(stdFast > 85 && stdFast < 115, `stdFast (${stdFast}) ≈ 100`);
+  assert.ok(stdSlow > 18 && stdSlow < 27, `stdSlow (${stdSlow}) ≈ 22.4`);
+  assert.ok(stdFast > stdSlow * 3);
 });

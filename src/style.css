@@ -554,9 +554,64 @@ output {
 }
 .plot-sub {
   padding: 10px 12px 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
 }
-.plot-sub span {
+.plot-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text);
+}
+.plot-meta {
   color: var(--muted);
+}
+.profile-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.overlay-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--science-blue);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.overlay-toggle input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--science-blue);
+}
+.overlay-legend {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+.overlay-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 5px;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  background: var(--panel-tint);
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+.overlay-chip:hover:enabled {
+  border-color: var(--brand-secondary);
+  background: #e4ebf6;
 }
 .profile canvas {
   display: block;

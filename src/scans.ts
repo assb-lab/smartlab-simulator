@@ -1287,6 +1287,43 @@ export function planPoints(plan: Plan) {
     }
   return result;
 }
+/** Sample a non-negative integer from Poisson(lambda) (exact Knuth for small λ, Gaussian approx for λ >= 30). */
+export function samplePoisson(lambda: number, rng: () => number = Math.random): number {
+  if (!(lambda > 0)) return 0;
+  if (lambda < 30) {
+    const l = Math.exp(-lambda);
+    let k = 0,
+      p = 1;
+    do {
+      k++;
+      p *= Math.max(1e-12, rng());
+    } while (p > l);
+    return k - 1;
+  }
+  const u1 = Math.max(1e-12, rng());
+  const u2 = rng();
+  const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+  return Math.max(0, Math.round(lambda + Math.sqrt(lambda) * z));
+}
+
+/** Apply realistic photon-counting Poisson shot noise for a given per-point exposure time (seconds). */
+export function applyCountingNoise(
+  rateCps: number,
+  exposureSeconds: number,
+  rng: () => number = Math.random,
+): number {
+  const t = Math.max(1e-3, exposureSeconds);
+  return samplePoisson(Math.max(0, rateCps) * t, rng) / t;
+}
+
+export function pointExposureSeconds(plan: Plan, summary: ReturnType<typeof planSummary>): number {
+  if (plan.acquisition === "1d-single") return summary.intervalSeconds;
+  if (is1DTwoThetaRsm(plan) || (plan.acquisition === "1d" && plan.mode === "grazing")) {
+    return summary.effectiveExposureSeconds;
+  }
+  return summary.intervalSeconds;
+}
+
 export function measure(
   point: { x: number; row: number; pose: Pose },
   sample: Sample,
@@ -1294,14 +1331,20 @@ export function measure(
   slit = 0.1,
   mount: SampleMount = alignedMount,
   broadening?: ResolutionBroadening,
+  noiseExposureSeconds?: number,
 ): ScanPoint {
   const g = geometry(point.pose, K_ALPHA1, mount);
+  const expected = intensity(point.pose, sample, spectrum, slit, mount, broadening);
+  const rate =
+    noiseExposureSeconds !== undefined && noiseExposureSeconds > 0
+      ? applyCountingNoise(expected, noiseExposureSeconds)
+      : expected;
   return {
     ...point,
     q: g.q,
     alpha: g.alpha,
     beta: g.beta,
-    rate: intensity(point.pose, sample, spectrum, slit, mount, broadening),
+    rate,
   };
 }
 // Exact flat-mount inverse with equal incident and exit angles. Resolve both detector branches.
@@ -1484,4 +1527,43 @@ export function peakWidth(data: ScanPoint[]) {
     rate: peak.rate,
     width: left === undefined || right === undefined ? undefined : Math.abs(right - left),
   };
+}
+
+export const OVERLAY_COLORS = [
+  "#b8480d",
+  "#00798a",
+  "#874b83",
+  "#377a44",
+  "#946b16",
+  "#6b7280",
+] as const;
+
+export interface OverlayEntry {
+  index: number;
+  scan: Scan;
+  color: string;
+}
+
+/** Return previous non-RSM history scans sharing the active scan's mode and axis for 1D overlay. */
+export function compatibleOverlayScans(scans: readonly Scan[], activeIndex: number): OverlayEntry[] {
+  const active = scans[activeIndex];
+  if (!active || isRsmMode(active.plan.mode)) return [];
+  const matches: OverlayEntry[] = [];
+  for (let i = scans.length - 1; i >= 0; i--) {
+    if (i === activeIndex) continue;
+    const sc = scans[i];
+    if (
+      !sc.data.length ||
+      isRsmMode(sc.plan.mode) ||
+      sc.plan.mode !== active.plan.mode ||
+      sc.plan.axis !== active.plan.axis
+    )
+      continue;
+    matches.push({
+      index: i,
+      scan: sc,
+      color: OVERLAY_COLORS[matches.length % OVERLAY_COLORS.length],
+    });
+  }
+  return matches;
 }

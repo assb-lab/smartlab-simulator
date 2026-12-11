@@ -46,6 +46,7 @@ import {
   opticsForMode,
   planPoints,
   planSummary,
+  pointExposureSeconds,
   normalizePlan,
   preset,
   rsm2DBroadening,
@@ -157,6 +158,7 @@ export function App() {
   const [axisMode, setAxisMode] = createSignal<"scan" | "physical" | "coupled">("scan");
   const [speed, setSpeed] = createSignal(120);
   const [returnToStart, setReturnToStart] = createSignal(true);
+  const [countingNoise, setCountingNoise] = createSignal(false);
   const [webMcpCount, setWebMcpCount] = createSignal(0);
   const controlPose = () => (busy() ? pose() : destination());
   const draftPlan = createMemo(() => (busy() ? plan() : { ...plan(), base: destination() }));
@@ -360,7 +362,8 @@ export function App() {
     const timing = planSummary(actual);
     const s = sample(),
       sp = spectrum(),
-      m = mount();
+      m = mount(),
+      noiseExp = countingNoise() ? pointExposureSeconds(actual, timing) : undefined;
     const scan: Scan = { plan: actual, data: [], sample: s, spectrum: sp, complete: false };
     const history = scans().slice(-11);
     const twoDimOr1dOmega = is1DOmegaRsm(actual) || is2DRsm(actual);
@@ -424,7 +427,7 @@ export function App() {
               const fromIdx = acquiredRows * timing.channels;
               const toIdx = nextRows * timing.channels;
               for (let i = fromIdx; i < toIdx; i++)
-                scan.data.push(measure(points[i], s, sp, actual.slit, m, broadening));
+                scan.data.push(measure(points[i], s, sp, actual.slit, m, broadening, noiseExp));
               acquiredRows = nextRows;
               scan.complete = acquiredRows === timing.rows;
               setScans([...history, { ...scan, data: [...scan.data] }]);
@@ -497,7 +500,7 @@ export function App() {
           const next = Math.min(end, due, total + 512);
           if (next > total) {
             for (let i = total; i < next; i++)
-              scan.data.push(measure(points[i], s, sp, actual.slit, m));
+              scan.data.push(measure(points[i], s, sp, actual.slit, m, undefined, noiseExp));
             total = next;
             scan.complete = total === points.length;
             setScans([...history, { ...scan, data: [...scan.data] }]);
@@ -713,9 +716,12 @@ export function App() {
       const timing = planSummary(actual);
       const s = sample(),
         sp = spectrum(),
-        m = mount();
+        m = mount(),
+        noiseExp = countingNoise() ? pointExposureSeconds(actual, timing) : undefined;
       const broadening = rsm2DBroadening(actual);
-      const data = points.map((pt) => measure(pt, s, sp, actual.slit, m, broadening));
+      const data = points.map((pt) =>
+        measure(pt, s, sp, actual.slit, m, broadening, noiseExp),
+      );
       const scan: Scan = { plan: actual, data, sample: s, spectrum: sp, complete: true };
       const history = scans().slice(-11);
       const nextIndex = history.length;
@@ -801,6 +807,7 @@ export function App() {
         busy: busy(),
         moving: moving(),
         returnToStart: returnToStart(),
+        countingNoise: countingNoise(),
         speed: speed(),
         view: view(),
       };
@@ -816,6 +823,7 @@ export function App() {
       if (targetPose) await moveToForMcp(targetPose, { instant: true });
     },
     setReturnToStart: (enabled) => setReturnToStart(enabled),
+    setCountingNoise: (enabled) => setCountingNoise(enabled),
     setPlaybackSpeed: (v) => setSpeed(v),
     setView: (v) => setView(v),
     setPlan: (nextPlan) => setPlan(nextPlan),
@@ -1769,14 +1777,23 @@ export function App() {
                       ))}
                     </select>
                   </label>
-                  <label class="return-toggle">
+                  <label class="return-toggle" title="測定終了後に開始前の姿勢へ自動で戻します">
                     <input
                       type="checkbox"
                       aria-label="測定後に元位置へ戻す"
                       checked={returnToStart()}
                       onChange={(e) => setReturnToStart(e.currentTarget.checked)}
                     />
-                    測定後に元位置へ戻す
+                    元位置へ戻す
+                  </label>
+                  <label class="return-toggle" title="露光時間に応じたポアソン統計ノイズを付加します">
+                    <input
+                      type="checkbox"
+                      aria-label="測定ノイズ（ポアソン統計）"
+                      checked={countingNoise()}
+                      onChange={(e) => setCountingNoise(e.currentTarget.checked)}
+                    />
+                    ノイズ
                   </label>
                 </div>
                 {busy() ? (
@@ -1791,7 +1808,16 @@ export function App() {
               </div>
             </section>
             <div class="results-group">
-              <Profile scan={current()} selected={selected()} choose={selectPoint} />
+              <Profile
+                scan={current()}
+                scans={scans()}
+                scanIndex={scanIndex()}
+                selected={selected()}
+                choose={selectPoint}
+                selectScan={(i) => {
+                  if (!busy()) chooseScan(i);
+                }}
+              />
               <div class="history flex flex-wrap items-center justify-between gap-3">
                 <label>
                   測定履歴{" "}

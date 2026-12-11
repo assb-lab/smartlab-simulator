@@ -45,11 +45,43 @@ export async function checkStrainRelaxation(page) {
   await expect(metrics).toContainText("3.905–3.982 Å");
   await gradSlider.fill("0");
 
-  // Switch to RSM mode and verify it frames the (103) asymmetric reflection (~73–78°).
+  // Run a short 2θ/ω scan with Poisson counting noise enabled and verify 1D profile overlay works!
+  const noiseToggle = page.getByLabel("測定ノイズ（ポアソン統計）", { exact: true });
+  await expect(noiseToggle).not.toBeChecked();
+  await noiseToggle.check();
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
+  await page.getByLabel("開始 (°)", { exact: true }).fill("44");
+  await page.getByLabel("終了 (°)", { exact: true }).fill("47");
+  await page.getByLabel("ステップ (°)", { exact: true }).fill("0.1");
+  await page.getByLabel("再生速度", { exact: true }).selectOption("600");
+  await page.getByRole("button", { name: /スキャン実行/ }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await noiseToggle.uncheck();
+
+  // Overlay checkbox should appear for the two 2θ/ω scans (initial + this PTO scan).
+  const overlayToggle = page.getByLabel("これまでのプロファイルを重ね書き", { exact: true });
+  await expect(overlayToggle).toBeVisible();
+  await overlayToggle.check();
+  await expect(page.locator(".profile canvas")).toHaveAttribute("data-overlay-count", /[1-9]/);
+  await expect(page.locator(".overlay-legend .overlay-chip").first()).toBeVisible();
+  await overlayToggle.uncheck();
+  await expect(page.locator(".profile canvas")).toHaveAttribute("data-overlay-count", "0");
+
+  // Switch to RSM mode and verify it frames the (103) asymmetric reflection (~73–78°) and RSM smoothing works.
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("rsm");
   const startVal = Number(await page.getByLabel("2θ 開始 (°)", { exact: true }).inputValue());
   const endVal = Number(await page.getByLabel("2θ 終了 (°)", { exact: true }).inputValue());
   assert.ok(startVal < 74 && endVal > 77.5, `PTO RSM spans (103): ${startVal}..${endVal}`);
+  await page.getByLabel("ω 行数", { exact: true }).fill("7");
+  await page.getByLabel("2θ ステップ (°)", { exact: true }).fill("0.25");
+  await page.getByRole("button", { name: /スキャン実行/ }).click();
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 25000 });
+  const rsmSmooth = page.getByLabel("RSM 補間（スムージング）", { exact: true });
+  await expect(rsmSmooth).toBeChecked();
+  await expect(page.locator(".profile canvas")).toHaveAttribute("data-rsm-smooth", "1");
+  await rsmSmooth.uncheck();
+  await expect(page.locator(".profile canvas")).toHaveAttribute("data-rsm-smooth", "0");
+  await rsmSmooth.check();
 
   // Open Stack Editor and verify per-layer strain controls & live readout.
   await page.getByRole("button", { name: "薄膜スタックを編集" }).click();
