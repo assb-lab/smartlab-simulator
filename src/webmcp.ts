@@ -850,7 +850,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           },
           countingNoise: {
             type: "boolean",
-            description: "Add realistic Poisson photon-counting shot noise to simulated scan intensities (default: false).",
+            description: "Add realistic Poisson photon-counting shot noise to simulated scan intensities (default: true).",
           },
           playbackSpeed: { type: "number", enum: [1, 16, 120, 600] },
           view: { type: "string", enum: [...VIEW_KEYS] },

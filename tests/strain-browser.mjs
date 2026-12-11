@@ -45,8 +45,10 @@ export async function checkStrainRelaxation(page) {
   await expect(metrics).toContainText("3.905–3.982 Å");
   await gradSlider.fill("0");
 
-  // Run a short 2θ/ω scan with Poisson counting noise enabled and verify 1D profile overlay works!
+  // Run a short 2θ/ω scan with Poisson counting noise (enabled by default) and verify 1D profile overlay works!
   const noiseToggle = page.getByLabel("測定ノイズ（ポアソン統計）", { exact: true });
+  await expect(noiseToggle).toBeChecked();
+  await noiseToggle.uncheck();
   await expect(noiseToggle).not.toBeChecked();
   await noiseToggle.check();
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
@@ -56,7 +58,6 @@ export async function checkStrainRelaxation(page) {
   await page.getByLabel("再生速度", { exact: true }).selectOption("600");
   await page.getByRole("button", { name: /スキャン実行/ }).click();
   await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
-  await noiseToggle.uncheck();
 
   // Overlay checkbox should appear for the two 2θ/ω scans (initial + this PTO scan).
   const overlayToggle = page.getByLabel("これまでのプロファイルを重ね書き", { exact: true });

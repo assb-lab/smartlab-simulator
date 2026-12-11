@@ -107,11 +107,12 @@ function saveFile(name: string, text: string, type: string) {
 }
 function initialScan(): Scan {
   const plan = preset("symmetric", "film", flat);
+  const noiseExp = pointExposureSeconds(plan, planSummary(plan));
   return {
     plan,
     sample: "film",
     spectrum: "ka1",
-    data: planPoints(plan).map((p) => measure(p, "film", "ka1", plan.slit)),
+    data: planPoints(plan).map((p) => measure(p, "film", "ka1", plan.slit, alignedMount, undefined, noiseExp)),
     complete: true,
   };
 }
@@ -158,7 +159,7 @@ export function App() {
   const [axisMode, setAxisMode] = createSignal<"scan" | "physical" | "coupled">("scan");
   const [speed, setSpeed] = createSignal(120);
   const [returnToStart, setReturnToStart] = createSignal(true);
-  const [countingNoise, setCountingNoise] = createSignal(false);
+  const [countingNoise, setCountingNoise] = createSignal(true);
   const [webMcpCount, setWebMcpCount] = createSignal(0);
   const controlPose = () => (busy() ? pose() : destination());
   const draftPlan = createMemo(() => (busy() ? plan() : { ...plan(), base: destination() }));
