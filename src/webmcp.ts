@@ -11,7 +11,7 @@ import {
   type Pose,
   type SampleMount,
 } from "./geometry.ts";
-import { type Sample } from "./crystal.ts";
+import { type Reflection, type Sample } from "./crystal.ts";
 import { intensity, type Spectrum } from "./intensity.ts";
 import {
   accessibleReflections,
@@ -55,6 +55,7 @@ import {
   type Scan,
 } from "./scans.ts";
 import {
+  domainLabel,
   layerStrainMetrics,
   phaseName,
   sampleName,
@@ -255,6 +256,32 @@ function readEnum<T extends string>(
   return v as T;
 }
 
+const DOMAIN_INPUT_SCHEMA = {
+  type: ["string", "integer"],
+  description:
+    "Optional orientation domain of a multi-domain layer: its label (e.g. 'c', 'a1', 'D2') or 0-based index.",
+} as const;
+
+function readDomain(obj: Record<string, unknown>): string | number | undefined {
+  const v = obj.domain;
+  if (v === undefined) return undefined;
+  if (typeof v === "string" && v.trim()) return v.trim();
+  if (typeof v === "number" && Number.isInteger(v) && v >= 0) return v;
+  throw Error('パラメータ "domain" にはドメインのラベル文字列または 0 以上の整数インデックスを指定してください。');
+}
+
+function matchesDomain(r: Reflection, domain: string | number | undefined) {
+  if (domain === undefined) return true;
+  const index = r.domain ?? 0;
+  return typeof domain === "number" ? index === domain : (r.domainLabel ?? "D1") === domain;
+}
+
+function domainFields(r: Reflection) {
+  return r.domain === undefined
+    ? {}
+    : { domain: r.domain, domainLabel: r.domainLabel, domainFraction: r.domainFraction };
+}
+
 function validatePlanCorners(plan: Plan) {
   const s = planSummary(plan);
   if (is1DOmegaRsm(plan) || is2DRsm(plan)) {
@@ -336,6 +363,7 @@ function summarizeScanPeaks(scan: Scan, maxPeaks = 8) {
           phase: c.identified.reflection.phase,
           phaseLabel: phaseName(scan.sample, c.identified.reflection.phase),
           hkl: c.identified.reflection.hkl,
+          ...domainFields(c.identified.reflection),
           line: c.identified.line,
           dAngstrom: c.identified.d,
           twoThetaB: c.identified.twoThetaB,
@@ -561,6 +589,11 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           playbackSpeed: { type: "number" },
           view: { type: "string" },
           strain: { type: "object" },
+          domains: {
+            type: "array",
+            items: { type: "object" },
+            description: "Orientation domains of multi-domain layers (label, (hkl), [uvw], normalized volume fraction, tilts).",
+          },
           plan: { type: "object" },
           scanCount: { type: "number" },
           currentScanIndex: { type: "number" },
@@ -575,6 +608,16 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         const rateCps = intensity(st.pose, st.sample, st.spectrum, st.plan.slit, st.mount);
         const train = mountedTrain(st.plan.optics);
         const strain = layerStrainMetrics(st.sample);
+        const domains =
+          typeof st.sample === "object"
+            ? st.sample.layers
+                .filter((l) => l.domains?.length)
+                .map((l) => ({
+                  layer: l.id,
+                  layerName: l.name,
+                  domains: l.domains!.map((d, i) => ({ ...d, label: domainLabel(d, i) })),
+                }))
+            : [];
         return {
           sample: sampleName(st.sample),
           phases: samplePhases(st.sample).map((p) => phaseName(st.sample, p)),
@@ -599,6 +642,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           playbackSpeed: st.speed,
           view: st.view,
           ...(strain ? { strain } : {}),
+          ...(domains.length ? { domains } : {}),
           plan: serializePlan(st.plan),
           scanCount: st.scans.length,
           currentScanIndex: st.scanIndex,
@@ -615,6 +659,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         type: "object",
         properties: {
           phase: { type: "string", description: "Filter by phase ID (e.g. STO, SRO, LCO, Si)." },
+          domain: DOMAIN_INPUT_SCHEMA,
           line: {
             type: "string",
             enum: ["ka1", "ka2"],
@@ -648,19 +693,21 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
       execute(input) {
         assertAllowedKeys(
           input,
-          new Set(["phase", "line", "plane", "minTwoTheta", "maxTwoTheta", "limit"]),
+          new Set(["phase", "domain", "line", "plane", "minTwoTheta", "maxTwoTheta", "limit"]),
           "反射一覧フィルタ",
         );
         const st = bridge.getState();
         const line = readEnum(input, "line", ["ka1", "ka2"] as const) ?? "ka1";
         const plane = readEnum(input, "plane", ["all", "xz", "yz", "xy"] as const) ?? "all";
         const phaseFilter = typeof input.phase === "string" ? input.phase : undefined;
+        const domainFilter = readDomain(input);
         const min2t = readFiniteNumber(input, "minTwoTheta");
         const max2t = readFiniteNumber(input, "maxTwoTheta");
         const limit = Math.min(200, Math.max(1, Math.round(readFiniteNumber(input, "limit") ?? 30)));
         const lambda = line === "ka2" ? K_ALPHA2 : K_ALPHA1;
         const list = accessibleReflections(st.sample, lambda)
           .filter((r) => !phaseFilter || r.phase === phaseFilter || phaseName(st.sample, r.phase) === phaseFilter)
+          .filter((r) => matchesDomain(r, domainFilter))
           .filter((r) => plane === "all" || isOnSampleSection(r.q, plane))
           .map((r) => {
             const qLen = Math.hypot(...r.q);
@@ -669,6 +716,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
               phase: r.phase,
               phaseLabel: phaseName(st.sample, r.phase),
               hkl: r.hkl,
+              ...domainFields(r),
               q: r.q,
               dAngstrom: (2 * Math.PI) / qLen,
               twoThetaB,
@@ -1133,6 +1181,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
             maxItems: 3,
             description: "Miller indices [h, k, l].",
           },
+          domain: DOMAIN_INPUT_SCHEMA,
           mode: {
             type: "string",
             enum: ["coplanar", "bisect"],
@@ -1161,7 +1210,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
       annotations: { readOnlyHint: false },
       async execute(input, options) {
         checkNotAborted(options?.signal);
-        assertAllowedKeys(input, new Set(["phase", "hkl", "mode", "line", "instant"]), "反射移動");
+        assertAllowedKeys(input, new Set(["phase", "hkl", "domain", "mode", "line", "instant"]), "反射移動");
         const st = bridge.getState();
         if (st.busy) throw Error("走査中は移動できません。先に停止してください。");
         const phase = typeof input.phase === "string" ? input.phase : "";
@@ -1179,15 +1228,19 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
           readEnum(input, "mode", ["coplanar", "bisect"] as const) ??
           (st.plan.optics.inPlane ? "bisect" : "coplanar");
         const instant = readBoolean(input, "instant") ?? false;
+        const domain = readDomain(input);
         const match = accessibleReflections(st.sample, lambda).find(
           (r) =>
             (r.phase === phase || phaseName(st.sample, r.phase) === phase) &&
             r.hkl[0] === hkl[0] &&
             r.hkl[1] === hkl[1] &&
-            r.hkl[2] === hkl[2],
+            r.hkl[2] === hkl[2] &&
+            matchesDomain(r, domain),
         );
         if (!match)
-          throw Error(`反射 ${phase} (${hkl.join(" ")}) は現在の試料・波長の到達範囲に見つかりません。`);
+          throw Error(
+            `反射 ${phase} (${hkl.join(" ")})${domain === undefined ? "" : `（ドメイン ${domain}）`} は現在の試料・波長の到達範囲に見つかりません。`,
+          );
         const resolved = resolveReflectionPose(match, lambda, moveMode, {
           base: st.destination,
           mount: st.mount,
@@ -1198,6 +1251,7 @@ export function createWebMcpTools(bridge: WebMcpBridge): ModelContextTool[] {
         return {
           phase: match.phase,
           hkl: match.hkl,
+          ...domainFields(match),
           method: resolved.method,
           ...(resolved.fallbackReason ? { fallbackReason: resolved.fallbackReason } : {}),
           twoThetaB: braggTwoTheta(Math.hypot(...match.q), lambda),

@@ -206,6 +206,114 @@
   font-size: 11px;
   margin-top: 12px;
 }
+.stack-layer-domains {
+  grid-column: 1 / -1;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 600;
+  opacity: 0.85;
+}
+.stack-domains {
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  padding: 4px 12px 10px;
+  margin: 12px 0 0;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.stack-domains > legend {
+  font-size: 12px;
+  color: var(--science-blue);
+  font-weight: 700;
+  padding-inline: 4px;
+}
+.stack-domains .stack-vector {
+  margin-top: 6px;
+}
+.stack-domains .stack-note {
+  margin-top: 6px;
+}
+.stack-vector-domain {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--science-blue);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+}
+.stack-domain-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.stack-domain-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-height: 30px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border-color: var(--edge);
+  background: var(--panel-tint);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.stack-domain-chip strong {
+  font-size: 12px;
+  color: var(--science-blue);
+  overflow-wrap: anywhere;
+}
+.stack-domain-chip span {
+  font: 500 11px var(--font-en);
+  color: var(--muted);
+}
+.stack-domain-chip small {
+  font-size: 11px;
+  font-weight: 700;
+}
+.stack-domain-chip[aria-pressed="true"] {
+  border-color: var(--science-blue);
+  background: var(--science-blue);
+  color: #fff;
+}
+.stack-domain-chip[aria-pressed="true"] strong,
+.stack-domain-chip[aria-pressed="true"] span {
+  color: #fff;
+}
+.stack-domain-chip[aria-pressed="true"]:hover:enabled {
+  background: #2d4590;
+}
+.stack-domain-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.stack-domain-angles {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.stack-domain-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.stack-domain-actions button {
+  min-height: 30px;
+  padding: 4px 9px;
+}
+.stack-domain-readout {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--science-blue);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
 .stack-strain {
   border: 1px solid var(--edge);
   border-radius: 6px;
@@ -291,5 +399,15 @@
   }
   .stack-properties {
     padding: 10px;
+  }
+  .stack-domains {
+    padding: 4px 8px 8px;
+  }
+  .stack-domain-angles {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .stack-domain-actions button {
+    flex: 1 1 auto;
   }
 }

@@ -11,30 +11,36 @@ export { crystals };
 export type { Sample };
 export type Phase = string;
 
-function basisFor(phase: string, sample?: Sample) {
-  if (sample && typeof sample === "object") {
-    const row = compiledLayers(sample).find((l) => l.phase === phase);
-    if (!row) throw Error("指定した結晶相はこの試料にありません。");
-    return row.basis;
-  }
+function domainOf(phase: string, sample: Exclude<Sample, string>, domain: number) {
+  const row = compiledLayers(sample).find((l) => l.phase === phase);
+  if (!row) throw Error("指定した結晶相はこの試料にありません。");
+  const entry = row.domains[domain];
+  if (!entry) throw Error("指定した配向ドメインはこの層にありません。");
+  return { row, entry };
+}
+function basisFor(phase: string, sample?: Sample, domain = 0) {
+  if (sample && typeof sample === "object") return domainOf(phase, sample, domain).entry.basis;
   if (!Object.hasOwn(crystals, phase)) throw Error("結晶相が見つかりません。");
+  if (domain !== 0) throw Error("指定した配向ドメインはこの層にありません。");
   return crystals[phase as BuiltinPhase].basis;
 }
-export function reciprocalVector(phase: Phase, hkl: Vec, sample?: Sample): Vec {
-  const [u, v, w] = basisFor(phase, sample);
+/** Reciprocal vector of (hkl) in the sample frame; `domain` selects an orientation domain (default: primary). */
+export function reciprocalVector(phase: Phase, hkl: Vec, sample?: Sample, domain = 0): Vec {
+  const [u, v, w] = basisFor(phase, sample, domain);
   return add(add(scale(u, hkl[0]), scale(v, hkl[1])), scale(w, hkl[2]));
 }
-export function hklAt(phase: Phase, q: Vec, sample?: Sample): Vec {
-  const [u, v, w] = basisFor(phase, sample);
+export function hklAt(phase: Phase, q: Vec, sample?: Sample, domain = 0): Vec {
+  const [u, v, w] = basisFor(phase, sample, domain);
   const det = dot(u, cross(v, w));
   return scale([dot(q, cross(v, w)), dot(q, cross(w, u)), dot(q, cross(u, v))], 1 / det);
 }
-export function reflectionInfo(sample: Sample, phase: Phase, hkl: Vec) {
+export function reflectionInfo(sample: Sample, phase: Phase, hkl: Vec, domain = 0) {
   if (!hkl.every(Number.isSafeInteger) || hkl.every((i) => i === 0))
     throw Error("hkl はゼロベクトル以外の整数で指定してください。");
   const layer = compiledLayers(sample).find((l) => l.phase === phase);
   if (!layer) throw Error("指定した結晶相はこの試料にありません。");
-  const q = reciprocalVector(phase, hkl, sample);
+  if (!layer.domains[domain]) throw Error("指定した配向ドメインはこの層にありません。");
+  const q = reciprocalVector(phase, hkl, sample, domain);
   return { d: (2 * Math.PI) / Math.hypot(...q), fSquared: layer.factor(hkl, q) };
 }
 export interface ReflectionGrade {
@@ -54,6 +60,15 @@ export interface Reflection {
   mosaicRad: number;
   relaxation: number;
   grade?: ReflectionGrade;
+  /** Orientation-domain index within the layer; present only for layers that declare domains. */
+  domain?: number;
+  /** Orientation-domain display label (e.g. "c", "a1", "D2"); present with `domain`. */
+  domainLabel?: string;
+  /** Normalized volume fraction of that domain; present with `domain`. */
+  domainFraction?: number;
+}
+function combine(basis: Vec[], hkl: Vec): Vec {
+  return add(add(scale(basis[0], hkl[0]), scale(basis[1], hkl[1])), scale(basis[2], hkl[2]));
 }
 const presetCatalogs = new Map<string, Reflection[]>();
 const stackCatalogs = new WeakMap<FilmStack, Reflection[]>();
@@ -64,53 +79,55 @@ export function reflections(sample: Sample) {
   const points: Reflection[] = [];
   for (const cr of compiledLayers(sample)) {
     const [mh, mk, ml] = cr.limits;
-    const [u, v, w] = cr.basis;
+    const thicknessScale = cr.thickness ? (cr.thickness * 10) ** 2 : 350000;
+    const f2ByMetric = new Array<number | undefined>(cr.metricCount);
     for (let h = -mh; h <= mh; h++)
       for (let k = -mk; k <= mk; k++)
         for (let l = -ml; l <= ml; l++) {
-          const hkl: Vec = [h, k, l],
-            q = add(add(scale(u, h), scale(v, k)), scale(w, l));
-          const len = Math.hypot(...q);
-          if (len < 0.001 || len > catalogRadius) continue;
-          const f2 = cr.factor(hkl, q);
-          if (f2 < 1e-8) continue;
-          const amplitude =
-            ((f2 / cr.volume ** 2) * (cr.thickness ? (cr.thickness * 10) ** 2 : 350000)) /
-            cr.domains;
-          const qBotRaw = cr.grade
-            ? add(
-                add(scale(cr.grade.basisBottom[0], h), scale(cr.grade.basisBottom[1], k)),
-                scale(cr.grade.basisBottom[2], l),
-              )
-            : undefined;
-          const qTopRaw = cr.grade
-            ? add(
-                add(scale(cr.grade.basisTop[0], h), scale(cr.grade.basisTop[1], k)),
-                scale(cr.grade.basisTop[2], l),
-              )
-            : undefined;
-          for (let d = 0; d < cr.domains; d++)
-            points.push({
-              phase: cr.phase,
-              hkl,
-              q: rotZ(q, 90 * d),
-              amplitude,
-              fSquared: f2,
-              thickness: cr.thickness,
-              mosaicRad: cr.mosaicRad,
-              relaxation: cr.relaxation,
-              ...(cr.grade && qBotRaw && qTopRaw
-                ? {
-                    grade: {
-                      qBottom: rotZ(qBotRaw, 90 * d),
-                      qTop: rotZ(qTopRaw, 90 * d),
-                      rBottom: cr.grade.rBottom,
-                      rTop: cr.grade.rTop,
-                      mosaicMaxRad: cr.grade.mosaicMaxRad,
-                    },
-                  }
-                : {}),
-            });
+          const hkl: Vec = [h, k, l];
+          f2ByMetric.fill(undefined);
+          for (const dom of cr.domains) {
+            const [u, v, w] = dom.basis;
+            const q = add(add(scale(u, h), scale(v, k)), scale(w, l));
+            const len = Math.hypot(...q);
+            if (len < 0.001 || len > catalogRadius) continue;
+            // Domains sharing a strained metric share |Q| and hence |F|²; rigid rotations do not change it.
+            let f2 = f2ByMetric[dom.metric];
+            if (f2 === undefined) f2ByMetric[dom.metric] = f2 = cr.factor(hkl, q);
+            if (f2 < 1e-8) continue;
+            // Incoherent domain sum: each domain scatters in proportion to its volume fraction.
+            const amplitude =
+              (((f2 / dom.volume ** 2) * thicknessScale) / cr.variants) * dom.weight;
+            const qBotRaw = dom.grade ? combine(dom.grade.basisBottom, hkl) : undefined;
+            const qTopRaw = dom.grade ? combine(dom.grade.basisTop, hkl) : undefined;
+            const tag =
+              dom.label !== undefined
+                ? { domain: dom.index, domainLabel: dom.label, domainFraction: dom.weight }
+                : {};
+            for (let d = 0; d < cr.variants; d++)
+              points.push({
+                phase: cr.phase,
+                hkl,
+                q: rotZ(q, 90 * d),
+                amplitude,
+                fSquared: f2,
+                thickness: cr.thickness,
+                mosaicRad: cr.mosaicRad,
+                relaxation: cr.relaxation,
+                ...(dom.grade && qBotRaw && qTopRaw
+                  ? {
+                      grade: {
+                        qBottom: rotZ(qBotRaw, 90 * d),
+                        qTop: rotZ(qTopRaw, 90 * d),
+                        rBottom: dom.grade.rBottom,
+                        rTop: dom.grade.rTop,
+                        mosaicMaxRad: dom.grade.mosaicMaxRad,
+                      },
+                    }
+                  : {}),
+                ...tag,
+              });
+          }
         }
   }
   if (typeof sample === "string") presetCatalogs.set(sample, points);

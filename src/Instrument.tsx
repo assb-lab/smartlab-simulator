@@ -1,4 +1,4 @@
-import { phaseName, samplePhases } from "./stack.ts";
+import { phaseDomainCount, phaseName, samplePhases } from "./stack.ts";
 import { bindRig } from "./rig.ts";
 import modelUrl from "../models/smartlab.glb.gz?url";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from "solid-js";
@@ -50,6 +50,7 @@ import {
   measuredRegions,
   measuredTrace,
   phaseColor,
+  reflectionName,
   plannedTrace,
   qLimit,
   resolveReflectionPose,
@@ -1106,7 +1107,7 @@ export function Instrument(props: {
                 <strong>
                   {(() => {
                     const h = stageHover();
-                    return h ? `${phaseName(props.sample, h.r.phase)} ${h.r.hkl.join(" ")}` : "";
+                    return h ? reflectionName(props.sample, h.r) : "";
                   })()}
                 </strong>
               </div>
@@ -1115,7 +1116,11 @@ export function Instrument(props: {
                   const h = stageHover();
                   if (!h) return "";
                   const d = (2 * Math.PI) / Math.hypot(...h.r.q);
-                  return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å`;
+                  const share =
+                    h.r.domainFraction !== undefined
+                      ? ` · 体積分率 ${(h.r.domainFraction * 100).toFixed(1)}%`
+                      : "";
+                  return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å${share}`;
                 })()}
               </div>
               <div
@@ -1311,6 +1316,8 @@ export function Instrument(props: {
                     <span>
                       <i style={{ background: phaseColor(props.sample, p) }} />
                       {phaseName(props.sample, p)}
+                      {phaseDomainCount(props.sample, p) > 1 &&
+                        `（${phaseDomainCount(props.sample, p)} ドメイン）`}
                     </span>
                   ))}
                 <span>＋ 現在Q</span>
@@ -1409,7 +1416,7 @@ export function Instrument(props: {
                 >
                   {points().map((r, i) => (
                     <option value={i}>
-                      {phaseName(props.sample, r.phase)} {r.hkl.join(" ")} · Q (
+                      {reflectionName(props.sample, r)} · Q (
                       {r.q.map((x) => (Math.abs(x) < 0.0005 ? 0 : x).toFixed(2)).join(", ")})
                     </option>
                   ))}
