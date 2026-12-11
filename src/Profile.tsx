@@ -696,9 +696,11 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
             <div style={{ display: hover()?.peak ? "block" : "none" }}>
               {(() => {
                 const p = hover()?.peak;
-                return p
-                  ? `|F(hkl)|² = ${formatStructureFactor(p.reflection.fSquared)} e² · d = ${p.d.toFixed(4)} Å`
-                  : "";
+                if (!p) return "";
+                return (
+                  `|F(hkl)|² = ${formatStructureFactor(p.reflection.fSquared)} e² · d = ${p.d.toFixed(4)} Å` +
+                  (p.twoThetaB !== undefined ? ` · 2θB = ${p.twoThetaB.toFixed(3)}°` : "")
+                );
               })()}
             </div>
             <div>

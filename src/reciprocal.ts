@@ -1,6 +1,7 @@
 import { nearby, reflections, type Reflection, type Sample } from "./crystal.ts";
 import {
   alignedMount,
+  asinDeg,
   axes,
   crystalPose,
   flat,
@@ -8,6 +9,8 @@ import {
   K_ALPHA1,
   K_ALPHA2,
   rad,
+  rotX,
+  rotY,
   scale,
   validatePose,
   type Pose,
@@ -49,28 +52,166 @@ export function accessibleReflections(sample: Sample, wavelength: number) {
   });
 }
 
-export function reflectionPose(r: Reflection, wavelength: number): Pose {
-  const [x, y, z] = r.q;
+/** Bragg diffraction angle 2θ_B (degrees) from 2 d sin θ_B = λ for |Q| = 2π / d. */
+export function braggTwoTheta(qMagnitude: number, wavelength: number): number | undefined {
+  const sine = (qMagnitude * wavelength) / (4 * Math.PI);
+  if (!Number.isFinite(sine) || sine <= 0 || sine > 1) return undefined;
+  return (2 * Math.asin(sine)) / rad;
+}
+
+export type ReflectionMoveMode = "coplanar" | "bisect";
+export type ReflectionMoveMethod = "coplanar" | "bisect" | "chiPhi";
+export type CoplanarFallbackReason = "blind" | "limits";
+export interface ResolvedReflectionPose {
+  pose: Pose;
+  method: ReflectionMoveMethod;
+  fallbackReason?: CoplanarFallbackReason;
+}
+export interface ReflectionPoseOptions {
+  /** Base pose whose Z/Rx/Ry alignment (and default preferred φ) are preserved. */
+  base?: Pose;
+  /** Sample mount offset/miscut so Q lands accurately on aligned/tilted specimens. */
+  mount?: SampleMount;
+  /** Preferred azimuth φ (°) when choosing between equivalent coplanar branches. */
+  preferredPhi?: number;
+}
+
+const normalizePhi = (deg: number) => ((((deg + 180) % 360) + 360) % 360) - 180;
+
+function nearestEquivalentPhi(targetDeg: number, referenceDeg: number): number {
+  let best = normalizePhi(targetDeg);
+  let bestDist = Math.abs(best - referenceDeg);
+  for (const offset of [-360, 360]) {
+    const candidate = best + offset;
+    if (candidate < axes.phi.min || candidate > axes.phi.max) continue;
+    const dist = Math.abs(candidate - referenceDeg);
+    if (dist < bestDist) {
+      best = candidate;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+/**
+ * Coplanar out-of-plane Bragg pose using ω and 2θ (plus φ only when Q does not
+ * already lie on the current scattering azimuth), keeping 2θχ = 0 and χ = 0.
+ * When both azimuth branches are equidistant from `preferredPhi` (e.g. az = ±90°
+ * from φ = 0), prefers the grazing-incidence branch (ω = θ − τ).
+ * Throws if Q is inside the coplanar blind region (ω < 0 or θd < 0) or outside
+ * the modeled goniometer limits.
+ */
+export function coplanarPose(q: Vec, wavelength: number, preferredPhi = 0): Pose {
+  const [x, y, z] = q;
   const length = Math.hypot(x, y, z);
   if (!(length > 0) || z < -1e-9 || length > qLimit(wavelength) + 1e-9)
     throw Error("この反射はモデルの到達範囲外です。");
+  const xy = Math.hypot(x, y);
+  const clampedZ = Math.max(0, z);
+  if (coplanarBlind(xy, clampedZ, wavelength))
+    throw Error("この反射は面外共面のブラインド領域内です。");
+  const theta = asinDeg((length * wavelength) / (4 * Math.PI));
+  const twoTheta = 2 * theta;
+  if (xy < 1e-8) {
+    const phi =
+      Number.isFinite(preferredPhi) &&
+      preferredPhi >= axes.phi.min &&
+      preferredPhi <= axes.phi.max
+        ? preferredPhi
+        : 0;
+    const pose: Pose = { ...flat, omega: theta, twoTheta, phi };
+    validatePose(pose);
+    return pose;
+  }
+  const tau = Math.atan2(xy, clampedZ) / rad;
+  const az = Math.atan2(y, x) / rad;
+  const candidates = [
+    { phi: nearestEquivalentPhi(az + 180, preferredPhi), omega: theta - tau },
+    { phi: nearestEquivalentPhi(az, preferredPhi), omega: theta + tau },
+  ].sort((a, b) => {
+    const diff = Math.abs(a.phi - preferredPhi) - Math.abs(b.phi - preferredPhi);
+    if (Math.abs(diff) > 1e-7) return diff;
+    return a.omega - b.omega;
+  });
+  for (const cand of candidates) {
+    const omega = cand.omega < 0 && cand.omega > -1e-7 ? 0 : cand.omega;
+    const thetaD = twoTheta - omega;
+    if (omega < 0 || thetaD < -1e-7) continue;
+    const pose: Pose = {
+      ...flat,
+      omega,
+      twoTheta,
+      phi: cand.phi,
+    };
+    try {
+      validatePose(pose);
+    } catch {
+      continue;
+    }
+    if (Math.hypot(...geometry(pose, wavelength).q.map((n, i) => n - q[i])) < 1e-7) return pose;
+  }
+  throw Error("面外共面（ω・2θ）の可動範囲内でこの反射に到達できません。");
+}
+
+export function resolveReflectionPose(
+  r: Reflection,
+  wavelength: number,
+  mode: ReflectionMoveMode = "bisect",
+  options: ReflectionPoseOptions = {},
+): ResolvedReflectionPose {
+  const base = options.base ?? flat;
+  const mount = options.mount ?? alignedMount;
+  const preferredPhi = options.preferredPhi ?? base.phi;
+  const cp = crystalPose(base, mount);
+  const qEff =
+    cp.rx === 0 && cp.ry === 0 ? r.q : rotY(rotX(r.q, cp.rx), cp.ry);
+  const [x, y, z] = qEff;
+  const length = Math.hypot(x, y, z);
+  if (!(length > 0) || z < -1e-9 || length > qLimit(wavelength) + 1e-9)
+    throw Error("この反射はモデルの到達範囲外です。");
+  const withAlignment = (solved: Pose): Pose => {
+    const pose: Pose = { ...solved, z: base.z, rx: base.rx, ry: base.ry };
+    validatePose(pose);
+    return pose;
+  };
+  let fallbackReason: CoplanarFallbackReason | undefined;
+  if (mode === "coplanar") {
+    const xy = Math.hypot(x, y);
+    if (coplanarBlind(xy, Math.max(0, z), wavelength)) {
+      fallbackReason = "blind";
+    } else {
+      try {
+        return { pose: withAlignment(coplanarPose(qEff, wavelength, preferredPhi)), method: "coplanar" };
+      } catch {
+        fallbackReason = "limits";
+      }
+    }
+  }
   try {
-    return bisectVector(r.q, wavelength);
+    return { pose: withAlignment(bisectVector(qEff, wavelength)), method: "bisect", fallbackReason };
   } catch {
     // Outside the flat-mount angular limits, align this domain's Q with laboratory +Z
     // using χ and φ, then use symmetric coplanar diffraction.
   }
   const omega = Math.asin(Math.min(1, (length * wavelength) / (4 * Math.PI))) / rad;
   const xy = Math.hypot(x, y);
-  const pose = {
+  const pose = withAlignment({
     ...flat,
     omega,
     twoTheta: 2 * omega,
     chi: Math.atan2(xy, Math.max(0, z)) / rad,
     phi: xy > 1e-9 ? ((Math.atan2(y, x) / rad + 450) % 360) - 180 : 0,
-  };
-  validatePose(pose);
-  return pose;
+  });
+  return { pose, method: "chiPhi", fallbackReason };
+}
+
+export function reflectionPose(
+  r: Reflection,
+  wavelength: number,
+  mode: ReflectionMoveMode = "bisect",
+  preferredPhi = 0,
+): Pose {
+  return resolveReflectionPose(r, wavelength, mode, { preferredPhi }).pose;
 }
 
 export type QRows = Vec[][];
@@ -207,6 +348,7 @@ export interface IdentifiedPeak {
   reflection: Reflection;
   line: "ka1" | "ka2";
   d: number;
+  twoThetaB?: number;
   contribution: number;
 }
 
@@ -250,10 +392,13 @@ export function identifyPeak(
       }
       const contribution = weight * r.amplitude * axial * transverse;
       if (contribution >= 15 && (!best || contribution > best.contribution)) {
+        const qLen = Math.hypot(...r.q);
+        const lambda = line === "ka2" ? K_ALPHA2 : K_ALPHA1;
         best = {
           reflection: r,
           line,
-          d: (2 * Math.PI) / Math.hypot(...r.q),
+          d: (2 * Math.PI) / qLen,
+          twoThetaB: braggTwoTheta(qLen, lambda),
           contribution,
         };
       }

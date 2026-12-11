@@ -11,6 +11,7 @@ import {
   type Vec,
 } from "./geometry.ts";
 import {
+  braggTwoTheta,
   formatStructureFactor,
   isOnOpticalPlane,
   isOnSampleSection,
@@ -149,6 +150,8 @@ export function ReciprocalProjection(props: {
   pose: Pose;
   mount?: SampleMount;
   inPlaneOptics?: boolean;
+  wavelength: number;
+  braggLabel?: string;
   zoom: MapZoom;
   coplanar: boolean;
   onZoom: (bounds: MapBounds) => void;
@@ -829,8 +832,14 @@ export function ReciprocalProjection(props: {
               const h = hover();
               if (!h) return "";
               if (h.kind === "reflection") {
-                const d = (2 * Math.PI) / Math.hypot(...h.r.q);
-                return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å`;
+                const qLen = Math.hypot(...h.r.q);
+                const d = (2 * Math.PI) / qLen;
+                const twoThetaB = braggTwoTheta(qLen, props.wavelength);
+                const label = props.braggLabel ?? "2θB";
+                return (
+                  `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å` +
+                  (twoThetaB !== undefined ? ` · ${label} = ${twoThetaB.toFixed(3)}°` : "")
+                );
               }
               return `${projectionAxes[props.plane][0]} = ${fmtQ(h.x)}, ${projectionAxes[props.plane][1]} = ${fmtQ(h.y)} Å⁻¹`;
             })()}
@@ -841,7 +850,13 @@ export function ReciprocalProjection(props: {
               if (!h) return "";
               if (h.kind === "reflection") return `Q = (${h.q.map(fmtQ).join(", ")}) Å⁻¹`;
               const len = Math.hypot(h.x, h.y);
-              return len > 1e-4 ? `|Q| = ${len.toFixed(3)} Å⁻¹ · d = ${((2 * Math.PI) / len).toFixed(4)} Å` : "";
+              if (len <= 1e-4) return "";
+              const twoThetaB = braggTwoTheta(len, props.wavelength);
+              const label = props.braggLabel ?? "2θB";
+              return (
+                `|Q| = ${len.toFixed(3)} Å⁻¹ · d = ${((2 * Math.PI) / len).toFixed(4)} Å` +
+                (twoThetaB !== undefined ? ` · ${label} = ${twoThetaB.toFixed(3)}°` : "")
+              );
             })()}
           </div>
         </div>

@@ -108,8 +108,16 @@
 .recip-selection select {
   width: min(260px, 58vw);
 }
+.recip-selection .recip-move-mode {
+  width: auto;
+}
 .recip-selection button {
   padding: 4px 10px;
+}
+.recip-move-note {
+  flex: 1 0 100%;
+  font-size: 11px;
+  color: var(--muted);
 }
 @media (max-width: 600px) {
   .recip-tools,

@@ -21,7 +21,9 @@ import { braggAngle, reflectionInfo, reflections } from "../src/crystal.ts";
 import {
   accessibleReflections,
   axisTrace,
+  braggTwoTheta,
   coplanarBlind,
+  coplanarPose,
   identifyPeak,
   isOnOpticalPlane,
   isOnSampleSection,
@@ -31,6 +33,7 @@ import {
   projectQ,
   qLimit,
   reflectionPose,
+  resolveReflectionPose,
 } from "../src/reciprocal.ts";
 import { measure, planPoints, preset, type ScanPoint } from "../src/scans.ts";
 
@@ -253,6 +256,7 @@ test("reflections carry |F(hkl)|^2 and identifyPeak resolves Bragg peaks vs back
   assert.equal(foundKa1.reflection.phase, "STO");
   assert.deepEqual(foundKa1.reflection.hkl, [2, 0, 0]);
   assert.equal(foundKa1.line, "ka1");
+  assert.ok(foundKa1.twoThetaB !== undefined && Math.abs(foundKa1.twoThetaB - angleKa1) < 1e-6);
   assert.ok(Math.abs(foundKa1.reflection.fSquared - info.fSquared) < 1e-6);
 
   const ptKa2 = measure(
@@ -264,6 +268,7 @@ test("reflections carry |F(hkl)|^2 and identifyPeak resolves Bragg peaks vs back
   assert.ok(foundKa2);
   assert.equal(foundKa2.reflection.phase, "STO");
   assert.equal(foundKa2.line, "ka2");
+  assert.ok(foundKa2.twoThetaB !== undefined && Math.abs(foundKa2.twoThetaB - angleKa2) < 1e-6);
 
   const lcoAngle = braggAngle("LCO", [1, 0, 4], K_ALPHA1);
   const ptLco = measure(
@@ -285,4 +290,158 @@ test("reflections carry |F(hkl)|^2 and identifyPeak resolves Bragg peaks vs back
 
   const ptDirect = measure({ x: 1, row: 0, pose: flat }, "film", "doublet");
   assert.equal(identifyPeak(ptDirect, "film", "doublet"), undefined);
+});
+
+test("braggTwoTheta computes 2θB from Bragg's law and rejects out-of-sphere |Q|", () => {
+  const si400 = accessibleReflections("silicon", K_ALPHA1).find(
+    (r) => r.hkl.join(",") === "4,0,0",
+  )!;
+  assert.ok(si400);
+  const qLen = Math.hypot(...si400.q);
+  assert.ok(
+    Math.abs(braggTwoTheta(qLen, K_ALPHA1)! - braggAngle("Si", [4, 0, 0], K_ALPHA1)) < 1e-9,
+  );
+  assert.ok(
+    Math.abs(braggTwoTheta(qLen, K_ALPHA2)! - braggAngle("Si", [4, 0, 0], K_ALPHA2)) < 1e-9,
+  );
+  assert.ok(braggTwoTheta(qLen, K_ALPHA2)! > braggTwoTheta(qLen, K_ALPHA1)!);
+  assert.equal(braggTwoTheta(0, K_ALPHA1), undefined);
+  assert.equal(braggTwoTheta(-1, K_ALPHA1), undefined);
+  assert.equal(braggTwoTheta((4 * Math.PI) / K_ALPHA1 + 0.01, K_ALPHA1), undefined);
+});
+
+test("coplanar reflection mode moves non-blind reflections with ω and 2θ only, falling back inside the blind region", () => {
+  for (const wavelength of [K_ALPHA1, K_ALPHA2]) {
+    for (const sample of ["silicon", "film"] as const) {
+      const list = accessibleReflections(sample, wavelength);
+      for (const r of list) {
+        const pose = reflectionPose(r, wavelength, "coplanar");
+        validatePose(pose);
+        near(geometry(pose, wavelength).q, r.q);
+      }
+    }
+  }
+
+  const silicon = accessibleReflections("silicon", K_ALPHA1);
+  // Find non-blind asymmetric reflections on both +Qx and -Qx sides of Qx-Qz (Qy = 0).
+  const asymPos = silicon.find(
+    (r) =>
+      Math.abs(r.q[1]) < 1e-6 &&
+      r.q[0] > 1 &&
+      r.q[2] > 1 &&
+      !coplanarBlind(Math.hypot(r.q[0], r.q[1]), r.q[2], K_ALPHA1),
+  )!;
+  const asymNeg = silicon.find(
+    (r) =>
+      Math.abs(r.q[1]) < 1e-6 &&
+      r.q[0] < -1 &&
+      r.q[2] > 1 &&
+      !coplanarBlind(Math.hypot(r.q[0], r.q[1]), r.q[2], K_ALPHA1),
+  )!;
+  assert.ok(asymPos && asymNeg);
+
+  const posCoplanar = reflectionPose(asymPos, K_ALPHA1, "coplanar", 0);
+  const posBisect = reflectionPose(asymPos, K_ALPHA1, "bisect", 0);
+  assert.equal(posCoplanar.twoThetaChi, 0);
+  assert.equal(posCoplanar.chi, 0);
+  assert.ok(Math.abs(posCoplanar.phi) < 1e-9);
+  assert.ok(posCoplanar.omega > posCoplanar.twoTheta / 2);
+  assert.ok(posCoplanar.twoTheta - posCoplanar.omega >= 0);
+  assert.ok(Math.abs(posCoplanar.twoTheta - braggTwoTheta(Math.hypot(...asymPos.q), K_ALPHA1)!) < 1e-7);
+  near(geometry(posCoplanar, K_ALPHA1).q, asymPos.q);
+  // Bisect mode uses out-of-plane + in-plane detector rotation (2θχ != 0 or χ != 0) for the same reflection.
+  assert.ok(Math.abs(posBisect.twoThetaChi) > 1 || Math.abs(posBisect.chi) > 1);
+
+  const negCoplanar = reflectionPose(asymNeg, K_ALPHA1, "coplanar", 0);
+  assert.equal(negCoplanar.twoThetaChi, 0);
+  assert.equal(negCoplanar.chi, 0);
+  assert.ok(Math.abs(negCoplanar.phi) < 1e-9);
+  assert.ok(negCoplanar.omega >= 0 && negCoplanar.omega < negCoplanar.twoTheta / 2);
+  near(geometry(negCoplanar, K_ALPHA1).q, asymNeg.q);
+
+  // When already rotated to phi=45°, a non-blind off-axis reflection with ω <= 90° keeps phi=45°,
+  // while one whose high-angle branch exceeds ω = 90° (Si 4 4 0, θ+τ ≈ 98.35°) flips φ by 180° to stay coplanar.
+  const si620 = silicon.find(
+    (r) => r.hkl.join(",") === "6,2,0" && Math.abs(r.q[0] - r.q[1]) < 1e-6 && r.q[0] > 0,
+  )!;
+  const si440 = silicon.find(
+    (r) => r.hkl.join(",") === "4,4,0" && Math.abs(r.q[0] - r.q[1]) < 1e-6 && r.q[0] > 0,
+  )!;
+  assert.ok(si620 && si440);
+  const liveCoplanar = reflectionPose(si620, K_ALPHA1, "coplanar", 45);
+  assert.equal(liveCoplanar.twoThetaChi, 0);
+  assert.equal(liveCoplanar.chi, 0);
+  assert.ok(Math.abs(liveCoplanar.phi - 45) < 1e-7);
+  near(geometry(liveCoplanar, K_ALPHA1).q, si620.q);
+
+  const flippedCoplanar = reflectionPose(si440, K_ALPHA1, "coplanar", 45);
+  assert.equal(flippedCoplanar.twoThetaChi, 0);
+  assert.equal(flippedCoplanar.chi, 0);
+  assert.ok(Math.abs(flippedCoplanar.phi - -135) < 1e-7);
+  assert.ok(flippedCoplanar.omega >= 0 && flippedCoplanar.omega <= 90);
+  assert.ok(flippedCoplanar.twoTheta - flippedCoplanar.omega <= 100);
+  near(geometry(flippedCoplanar, K_ALPHA1).q, si440.q);
+
+  // Reflections inside the coplanar blind region reject coplanarPose and report fallbackReason="blind".
+  const blindRefl = silicon.find(
+    (r) =>
+      Math.abs(r.q[1]) < 1e-6 &&
+      r.q[2] > 0 &&
+      coplanarBlind(Math.hypot(r.q[0], r.q[1]), r.q[2], K_ALPHA1),
+  )!;
+  assert.ok(blindRefl);
+  assert.throws(() => coplanarPose(blindRefl.q, K_ALPHA1));
+  const fallback = resolveReflectionPose(blindRefl, K_ALPHA1, "coplanar");
+  assert.equal(fallback.fallbackReason, "blind");
+  assert.notEqual(fallback.method, "coplanar");
+  validatePose(fallback.pose);
+  near(geometry(fallback.pose, K_ALPHA1).q, blindRefl.q);
+  assert.ok(Math.abs(fallback.pose.twoThetaChi) > 1 || Math.abs(fallback.pose.chi) > 1);
+
+  // Non-blind reflections whose coplanar branches both exceed ω ≤ 90° / θd ≤ 100° report fallbackReason="limits".
+  const limitRefl = silicon.find((r) => r.hkl.join(",") === "3,-5,3")!;
+  assert.ok(limitRefl);
+  assert.equal(coplanarBlind(Math.hypot(limitRefl.q[0], limitRefl.q[1]), limitRefl.q[2], K_ALPHA1), false);
+  assert.throws(() => coplanarPose(limitRefl.q, K_ALPHA1));
+  const limitResolved = resolveReflectionPose(limitRefl, K_ALPHA1, "coplanar");
+  assert.equal(limitResolved.fallbackReason, "limits");
+  assert.notEqual(limitResolved.method, "coplanar");
+  validatePose(limitResolved.pose);
+  near(geometry(limitResolved.pose, K_ALPHA1).q, limitRefl.q);
+
+  // Equidistant φ branches (az = ±90° from φ = 0) deterministically pick the grazing-incidence branch (ω = θ − τ),
+  // and nearestEquivalentPhi wraps cleanly near ±300°.
+  const tiedPose = coplanarPose([0, 1, 3], K_ALPHA1, 0);
+  assert.ok(tiedPose.omega < tiedPose.twoTheta / 2);
+  near(geometry(tiedPose, K_ALPHA1).q, [0, 1, 3]);
+  const wrappedHigh = coplanarPose(asymPos.q, K_ALPHA1, 300);
+  assert.ok(Math.abs(wrappedHigh.phi - 360) < 1e-7 || Math.abs(wrappedHigh.phi - 180) < 1e-7);
+  near(geometry(wrappedHigh, K_ALPHA1).q, asymPos.q);
+  const wrappedLow = coplanarPose(asymPos.q, K_ALPHA1, -300);
+  assert.ok(Math.abs(wrappedLow.phi - -360) < 1e-7 || Math.abs(wrappedLow.phi - -180) < 1e-7);
+  near(geometry(wrappedLow, K_ALPHA1).q, asymPos.q);
+
+  // Alignment preservation: resolveReflectionPose keeps base Z/Rx/Ry and compensates mount tilts/miscut.
+  const customMount = { z: 1.18, rx: 0.35, ry: 0.22, miscutY: 0.18 };
+  const alignedBase = { ...flat, z: 1.18, rx: -0.35, ry: -0.4, phi: 0 };
+  const alignedCoplanar = resolveReflectionPose(asymPos, K_ALPHA1, "coplanar", {
+    base: alignedBase,
+    mount: customMount,
+  });
+  assert.equal(alignedCoplanar.method, "coplanar");
+  assert.equal(alignedCoplanar.pose.z, 1.18);
+  assert.equal(alignedCoplanar.pose.rx, -0.35);
+  assert.equal(alignedCoplanar.pose.ry, -0.4);
+  near(geometry(alignedCoplanar.pose, K_ALPHA1, customMount).q, asymPos.q);
+
+  // Even with residual tilt (uncompensated Rx/Ry), Q lands on the reflection while preserving Z/Rx/Ry.
+  const tiltedBase = { ...flat, z: 1.25, rx: 0.4, ry: -0.3, phi: 0 };
+  const tiltedResolved = resolveReflectionPose(asymPos, K_ALPHA1, "coplanar", {
+    base: tiltedBase,
+    mount: customMount,
+  });
+  assert.equal(tiltedResolved.pose.z, 1.25);
+  assert.equal(tiltedResolved.pose.rx, 0.4);
+  assert.equal(tiltedResolved.pose.ry, -0.3);
+  near(geometry(tiltedResolved.pose, K_ALPHA1, customMount).q, asymPos.q);
 });
