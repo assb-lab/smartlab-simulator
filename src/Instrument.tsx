@@ -22,7 +22,20 @@ import {
   type Vec,
 } from "./geometry.ts";
 import { type Phase, type Reflection, type Sample } from "./crystal.ts";
-import { modes, opticalTrains, type Plan, type OpticalTrain, type ScanPoint } from "./scans.ts";
+import {
+  detectorDistanceMm,
+  is1DOmegaRsm,
+  is1DRsm,
+  is2DAcquisition,
+  is2DRsm,
+  modes,
+  opticalTrains,
+  planSummary,
+  rsmScanKind,
+  type Plan,
+  type OpticalTrain,
+  type ScanPoint,
+} from "./scans.ts";
 
 import type { Spectrum } from "./intensity.ts";
 import {
@@ -30,9 +43,11 @@ import {
   axisTrace,
   braggTwoTheta,
   coplanarBlind,
+  detectorArc,
   formatStructureFactor,
   isSampleHorizontal,
   LIVE_SLICE_TOLERANCE,
+  measuredRegions,
   measuredTrace,
   phaseColor,
   plannedTrace,
@@ -80,6 +95,7 @@ export function Instrument(props: {
   train: OpticalTrain;
   sample: Sample;
   path: ScanPoint[];
+  pathPlan?: Plan;
   plan: Plan;
   spectrum: Spectrum;
   pathSpectrum?: Spectrum;
@@ -111,15 +127,12 @@ export function Instrument(props: {
     { px: number; py: number; w: number; h: number; r: Reflection; q: Vec } | undefined
   >();
   const hasStageHover = createMemo(() => props.view === "reciprocal" && Boolean(stageHover()));
-  const [projection, setProjection] = createSignal<Projection>(
-    untrack(() => props.train) === "inPlane" ? "xy" : "xz",
-  );
-  createEffect(
-    () => props.train,
-    (train) => {
-      setProjection(train === "inPlane" ? "xy" : "xz");
-    },
-  );
+  const defaultProjection = (): Projection =>
+    props.train === "inPlane" ? "xy" : is2DRsm(props.plan) ? "yz" : "xz";
+  const [projection, setProjection] = createSignal<Projection>(untrack(defaultProjection));
+  createEffect(defaultProjection, (next) => {
+    setProjection(next);
+  });
   const [zoom, setZoom] = createSignal<MapZoom>("full");
   // Native clicks cover mouse and keyboard. A touch release also activates the
   // same destination when the browser suppresses the click following a plot drag.
@@ -209,7 +222,9 @@ export function Instrument(props: {
     axisVisible() ? axisTrace(props.plan, wavelength(), mount()) : [],
   );
   const scanPath = createMemo(() =>
-    planVisible() ? plannedTrace(props.plan, wavelength(), mount()) : { rows: [], error: "" },
+    planVisible()
+      ? plannedTrace(props.plan, wavelength(), mount())
+      : { rows: [], region: [], regions: [], error: "" },
   );
   let lastPlanError = "";
   createEffect(
@@ -231,6 +246,24 @@ export function Instrument(props: {
       ? measuredTrace(props.path, wavelength())
       : [],
   );
+  const dataRegions = createMemo(() => {
+    if (!dataVisible()) return [];
+    const rows = dataPath();
+    if (rows.length < 2) return [];
+    let rowsPerBand: number | undefined;
+    const p = props.pathPlan;
+    if (p && (is1DOmegaRsm(p) || is2DRsm(p))) {
+      try {
+        rowsPerBand = planSummary(p).points;
+      } catch {
+        rowsPerBand = p.points;
+      }
+    }
+    return measuredRegions(rows, rowsPerBand);
+  });
+  const activeDetectorArc = createMemo(() =>
+    detectorArc(props.pose, props.plan, wavelength(), mount()),
+  );
   const triangle = createMemo(() =>
     scatteringTriangle(props.pose, wavelength(), mapFrame(), mount()),
   );
@@ -238,10 +271,41 @@ export function Instrument(props: {
     () =>
       !props.plan.optics.inPlane &&
       projection() !== "xy" &&
+      projection() !== "yz" &&
       (!liveMap() || isSampleHorizontal(props.pose, mount())),
   );
-  const axisLabel = () =>
-    props.plan.mode === "single" ? axes[props.plan.axis].symbol : modes[props.plan.mode].label;
+  const axisLabel = () => {
+    if (props.plan.mode === "single") return axes[props.plan.axis].symbol;
+    if (props.plan.mode === "inplaneRsm") {
+      const kind = rsmScanKind(props.plan);
+      const label =
+        kind === "phiStepTwoThetaChi"
+          ? "φステップ 2θχ"
+          : kind === "twoThetaChiStepPhi"
+            ? "2θχステップ φ"
+            : kind === "twoThetaChiPhiStepPhi"
+              ? "2θχ/φステップ φ"
+              : "φステップ 2θχ/φ";
+      return `In-plane RSM (${label})`;
+    }
+    if (props.plan.mode === "rsm") {
+      if (is2DRsm(props.plan)) return "RSM (2D · χステップ 2θ/ω)";
+      if (props.plan.acquisition === "1d-single") return "RSM (1Dシングル露光)";
+      const kind = rsmScanKind(props.plan);
+      if (props.plan.acquisition === "1d" && kind === "twoThetaStepOmega")
+        return "RSM (高速ωスキャン · 1D)";
+      const label =
+        kind === "omegaStepTwoThetaOmega"
+          ? "ωステップ 2θ/ω"
+          : kind === "twoThetaOmegaStepOmega"
+            ? "2θ/ωステップ ω"
+            : kind === "twoThetaStepOmega"
+              ? "2θステップ ω"
+              : "ωステップ 2θ";
+      return `RSM (${label}${is1DRsm(props.plan) ? " · 1D" : ""})`;
+    }
+    return modes[props.plan.mode].label;
+  };
   let refresh = () => {},
     home = () => {},
     zoomCamera: (factor: number) => void = () => {},
@@ -517,13 +581,23 @@ export function Instrument(props: {
       (color) =>
         new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color })),
     );
-    sampleGroup.add(...lines);
+    const plannedRegionLoop = new THREE.LineSegments(
+      new THREE.BufferGeometry(),
+      new THREE.LineBasicMaterial({ color: 0x1c3177 }),
+    );
+    const detectorArcLine = new THREE.Line(
+      new THREE.BufferGeometry(),
+      new THREE.LineBasicMaterial({ color: 0x007384 }),
+    );
+    sampleGroup.add(...lines, plannedRegionLoop, detectorArcLine);
     const marker = new THREE.Mesh(
       new THREE.SphereGeometry(0.095, 12, 8),
       new THREE.MeshBasicMaterial({ color: 0x182e38 }),
     );
     sampleGroup.add(marker);
     const previousLines: (QRows | undefined)[] = [];
+    let previousRegions: Vec[][] | undefined;
+    let previousArc: Vec[] | undefined;
     let rig: ReturnType<typeof bindRig> | undefined;
     const motorFinishes: {
       mesh: THREE.Mesh;
@@ -618,10 +692,14 @@ export function Instrument(props: {
         "aria-label",
         v === "optics" && opticsSide() === "receiving"
           ? opticFocus() === "cables"
-            ? "受光側の配線。⑦・⑧・⑨は接続、⑩は空き。離れた端子に検出器を接続"
-            : "受光光学系。試料側から " +
-              opticalTrains[props.train].receiving.join("、") +
-              " の順に装着"
+            ? props.train === "twoDim"
+              ? "受光側の配線（2D-XRD）。検出器リードのみ接続し、受光素子は取り外し"
+              : "受光側の配線。⑦・⑧・⑨は接続、⑩は空き。離れた端子に検出器を接続"
+            : props.train === "twoDim"
+              ? "受光光学系（2D-XRD）。受光スリットおよび交換ユニットを取り外した開放構成"
+              : "受光光学系。試料側から " +
+                opticalTrains[props.train].receiving.join("、") +
+                " の順に装着"
           : v === "optics"
             ? "入射光学系。" + opticalTrains[props.train].incident
             : v === "reciprocal"
@@ -640,6 +718,7 @@ export function Instrument(props: {
           part.mesh.material = isolated && labels() ? part.tint : part.original;
         rig.apply(p, m);
         rig.setOptics(props.train);
+        rig.setDetectorDistance(is2DRsm(props.plan) ? detectorDistanceMm(props.plan) : 300);
       }
       const focus = v === "sample" ? stageFocus() : v === "optics" ? opticFocus() : undefined;
       if (previousView !== v || previousFocus !== focus) {
@@ -659,10 +738,12 @@ export function Instrument(props: {
       qscene.visible = v === "reciprocal";
       vectors.visible = beam() && (v === "goniometer" || v === "instrument" || v === "optics");
       grid.visible = v === "goniometer";
+      const detectorRadius = (is2DRsm(props.plan) ? detectorDistanceMm(props.plan) : 300) / 1000;
       source.position.copy(toThree(g.ki).multiplyScalar(-0.3));
       source.setDirection(toThree(g.ki));
       source.setLength(0.3, 0.012, 0.008);
       receiver.setDirection(toThree(g.kf));
+      receiver.setLength(detectorRadius, 0.012, 0.008);
       if (v === "reciprocal") {
         sphere.visible = ewald();
         const k = (2 * Math.PI) / wavelength();
@@ -705,6 +786,28 @@ export function Instrument(props: {
           lines[i].geometry.dispose();
           lines[i].geometry = new THREE.BufferGeometry().setFromPoints(vertices);
         });
+        const regions = scanPath().regions;
+        if (regions !== previousRegions) {
+          previousRegions = regions;
+          const segs: THREE.Vector3[] = [];
+          for (const poly of regions) {
+            if (poly.length < 3) continue;
+            for (let j = 0; j < poly.length; j++)
+              segs.push(toThree(poly[j]), toThree(poly[(j + 1) % poly.length]));
+          }
+          plannedRegionLoop.visible = segs.length > 0;
+          plannedRegionLoop.geometry.dispose();
+          plannedRegionLoop.geometry = new THREE.BufferGeometry().setFromPoints(segs);
+        }
+        const arc = activeDetectorArc();
+        if (arc !== previousArc) {
+          previousArc = arc;
+          detectorArcLine.visible = arc.length >= 2;
+          detectorArcLine.geometry.dispose();
+          detectorArcLine.geometry = new THREE.BufferGeometry().setFromPoints(
+            arc.length >= 2 ? arc.map(toThree) : [],
+          );
+        }
         const sel = selection();
         marker.visible = !!sel;
         if (sel) marker.position.copy(toThree(sel.q));
@@ -816,6 +919,7 @@ export function Instrument(props: {
         part.tint.dispose();
       }
 
+      rig?.dispose();
       scene.traverse((o) => {
         const m = o as THREE.Mesh;
         if (m.geometry) m.geometry.dispose();
@@ -840,6 +944,7 @@ export function Instrument(props: {
           axisPath(),
           scanPath(),
           dataPath(),
+          activeDetectorArc(),
           selection(),
           ewald(),
           liveMap(),
@@ -852,6 +957,7 @@ export function Instrument(props: {
         props.pose,
         props.mount,
         props.train,
+        is2DRsm(props.plan) ? detectorDistanceMm(props.plan) : 300,
         beam(),
         labels(),
         stageFocus(),
@@ -1008,13 +1114,25 @@ export function Instrument(props: {
                 {(() => {
                   const h = stageHover();
                   if (!h) return "";
-                  const qLen = Math.hypot(...h.r.q);
-                  const d = (2 * Math.PI) / qLen;
-                  const twoThetaB = braggTwoTheta(qLen, wavelength());
-                  return (
-                    `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å` +
-                    (twoThetaB !== undefined ? ` · ${braggLabel()} = ${twoThetaB.toFixed(3)}°` : "")
-                  );
+                  const d = (2 * Math.PI) / Math.hypot(...h.r.q);
+                  return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å`;
+                })()}
+              </div>
+              <div
+                style={{
+                  display: (() => {
+                    const h = stageHover();
+                    return h && braggTwoTheta(Math.hypot(...h.r.q), wavelength()) !== undefined
+                      ? "block"
+                      : "none";
+                  })(),
+                }}
+              >
+                {(() => {
+                  const h = stageHover();
+                  if (!h) return "";
+                  const twoThetaB = braggTwoTheta(Math.hypot(...h.r.q), wavelength());
+                  return twoThetaB !== undefined ? `${braggLabel()} = ${twoThetaB.toFixed(3)}°` : "";
                 })()}
               </div>
               <div>
@@ -1113,6 +1231,7 @@ export function Instrument(props: {
                 >
                   <option value="radial">Q∥–Qz</option>
                   <option value="xz">Qx–Qz</option>
+                  <option value="yz">Qy–Qz</option>
                   <option value="xy">Qx–Qy</option>
                 </select>
               </label>
@@ -1145,13 +1264,17 @@ export function Instrument(props: {
                   ? `光学面上（${
                       projection() === "xy" || (projection() === "radial" && props.plan.optics.inPlane)
                         ? "|Qz|"
-                        : "|Qy|"
+                        : projection() === "yz"
+                          ? "|Qx|"
+                          : "|Qy|"
                     } ≤ ${LIVE_SLICE_TOLERANCE}） · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`
                   : projection() === "xz"
                     ? `Qx–Qz 断面（|Qy| ≤ ${LIVE_SLICE_TOLERANCE}） · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`
-                    : projection() === "xy"
-                      ? `Qx–Qy 断面（|Qz| ≤ ${LIVE_SLICE_TOLERANCE}） · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`
-                      : `全方位投影 · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`}
+                    : projection() === "yz"
+                      ? `Qy–Qz 断面（|Qx| ≤ ${LIVE_SLICE_TOLERANCE}） · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`
+                      : projection() === "xy"
+                        ? `Qx–Qy 断面（|Qz| ≤ ${LIVE_SLICE_TOLERANCE}） · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`
+                        : `全方位投影 · |Q| ≤ ${qLimit(wavelength()).toFixed(3)} Å⁻¹`}
               </span>
             </div>
             <div class="recip-plot">
@@ -1172,7 +1295,11 @@ export function Instrument(props: {
                 selected={selection()}
                 axis={axisPath()}
                 planned={scanPath().rows}
+                plannedRegion={scanPath().region}
+                plannedRegions={scanPath().regions}
                 acquired={dataPath()}
+                acquiredRegions={dataRegions()}
+                detectorArc={activeDetectorArc()}
                 triangle={triangle()}
                 showTriangle={showTriangle()}
                 onPick={setClicked}
@@ -1200,6 +1327,18 @@ export function Instrument(props: {
                   <span>
                     <i class="blind-key" />
                     面外共面のブラインド領域
+                  </span>
+                )}
+                {scanPath().regions.length > 0 && (
+                  <span>
+                    <i class="rsm-region-key" />
+                    RSM 測定領域
+                  </span>
+                )}
+                {activeDetectorArc().length >= 2 && (
+                  <span>
+                    <i class="detector-arc-key" />
+                    {is2DAcquisition(props.plan.acquisition) ? "2D 検出器開口" : "1D 検出器開口"}
                   </span>
                 )}
               </div>

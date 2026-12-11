@@ -24,18 +24,30 @@ import {
   braggTwoTheta,
   coplanarBlind,
   coplanarPose,
+  detectorArc,
   identifyPeak,
   isOnOpticalPlane,
   isOnSampleSection,
   isSampleHorizontal,
+  measuredRegion,
+  measuredRegions,
   measuredTrace,
+  opticalPlaneDistance,
   plannedTrace,
   projectQ,
   qLimit,
   reflectionPose,
   resolveReflectionPose,
 } from "../src/reciprocal.ts";
-import { measure, planPoints, preset, type ScanPoint } from "../src/scans.ts";
+import {
+  measure,
+  planPoints,
+  planSummary,
+  preset,
+  switchAcquisition,
+  switchRsmScan,
+  type ScanPoint,
+} from "../src/scans.ts";
 
 const near = (a: Vec, b: Vec) => assert.ok(Math.hypot(...a.map((x, i) => x - b[i])) < 1e-7);
 test("Cu Kα map shows only upper-surface reflections reached by the modeled arms at each wavelength", () => {
@@ -444,4 +456,110 @@ test("coplanar reflection mode moves non-blind reflections with ω and 2θ only,
   assert.equal(tiltedResolved.pose.rx, 0.4);
   assert.equal(tiltedResolved.pose.ry, -0.3);
   near(geometry(tiltedResolved.pose, K_ALPHA1, customMount).q, asymPos.q);
+});
+
+test("RSM planned/measured regions form closed 2D polygons and 1D detectorArc spans the Ewald aperture", () => {
+  // Normal 1D scan produces no RSM region polygon and shares a stable empty detectorArc reference.
+  const sym = preset("symmetric", "film", flat);
+  assert.equal(plannedTrace(sym, K_ALPHA1).region.length, 0);
+  const arc0 = detectorArc(sym.base, sym, K_ALPHA1);
+  assert.equal(arc0.length, 0);
+  assert.equal(detectorArc({ ...sym.base, omega: 10 }, sym, K_ALPHA1), arc0);
+
+  // 0D ω-step 2θ-scan RSM returns a closed boundary polygon; partial trailing row is excluded from measuredRegion.
+  const rsm0d = { ...preset("rsm", "film", flat), points: 9, step: undefined, rows: 5 };
+  const planned0d = plannedTrace(rsm0d, K_ALPHA1);
+  assert.equal(planned0d.error, "");
+  assert.ok(planned0d.region.length >= 16);
+  const measuredPts = planPoints(rsm0d).map((p) => ({ ...p, q: geometry(p.pose).q }) as ScanPoint);
+  const mRows = measuredTrace(measuredPts, K_ALPHA1);
+  assert.ok(measuredRegion(mRows).length >= 16);
+  const partialRows = [...mRows.slice(0, 3), mRows[3].slice(0, 4)];
+  assert.equal(measuredRegion(partialRows).length, measuredRegion(mRows.slice(0, 3)).length);
+
+  // All 4 0D RSM schemes produce closed boundary polygons; 1D region grows with twoThetaSpan.
+  for (const kind of ["omegaStepTwoThetaOmega", "twoThetaStepOmega", "twoThetaOmegaStepOmega"] as const) {
+    const scheme = switchRsmScan(rsm0d, kind, rsm0d.base);
+    assert.ok(plannedTrace(scheme, K_ALPHA1).region.length >= 16);
+  }
+  const rsm2t0d = switchRsmScan(rsm0d, "twoThetaStepOmega", rsm0d.base);
+  const rsm1dNarrow = {
+    ...switchAcquisition(rsm2t0d, "1d", rsm0d.base),
+    stepRange: "relative" as const,
+    stepStart: -0.75,
+    stepEnd: 0.75,
+    detectorWindow: 1.5,
+  };
+  const rsm1dWide = {
+    ...rsm1dNarrow,
+    stepStart: -3.5,
+    stepEnd: 1.5,
+    detectorWindow: 5.0,
+  };
+  const pNarrow = plannedTrace(rsm1dNarrow, K_ALPHA1);
+  const pWide = plannedTrace(rsm1dWide, K_ALPHA1);
+  assert.equal(pNarrow.error, "");
+  assert.equal(pWide.error, "");
+  assert.ok(pNarrow.region.length >= 16 && pWide.region.length >= 16);
+  const zSpan = (pts: Vec[]) =>
+    Math.max(...pts.map((v) => v[2])) - Math.min(...pts.map((v) => v[2]));
+  assert.ok(zSpan(pWide.region) > zSpan(pNarrow.region) * 2);
+
+  // detectorArc traces the instantaneous Ewald-sphere arc centered on pose.twoTheta.
+  const arcNarrow = detectorArc(rsm1dNarrow.base, rsm1dNarrow, K_ALPHA1);
+  const arcWide = detectorArc(rsm1dWide.base, rsm1dWide, K_ALPHA1);
+  assert.ok(arcNarrow.length === 33 && arcWide.length === 33);
+  const endGap = (pts: Vec[]) =>
+    Math.hypot(
+      pts.at(-1)![0] - pts[0][0],
+      pts.at(-1)![1] - pts[0][1],
+      pts.at(-1)![2] - pts[0][2],
+    );
+  assert.ok(endGap(arcWide) > endGap(arcNarrow) * 2.5);
+  near(arcNarrow[16], geometry(rsm1dNarrow.base, K_ALPHA1).q);
+
+  // Multi-band 1D ω-RSM splits measuredRegions cleanly per band (no diagonal jump across bands).
+  const multiBand1d = {
+    ...rsm1dNarrow,
+    range: "relative" as const,
+    start: -0.4,
+    end: 0.4,
+    step: 0.2,
+    stepRange: "relative" as const,
+    stepStart: -4.0,
+    stepEnd: 2.0,
+    detectorWindow: 3.8,
+  };
+  const mbSum = planSummary(multiBand1d);
+  assert.equal(mbSum.bands, 2);
+  const mbPts = planPoints(multiBand1d).map((p) => ({ ...p, q: geometry(p.pose).q }) as ScanPoint);
+  const mbRows = measuredTrace(mbPts, K_ALPHA1);
+  const mbPolys = measuredRegions(mbRows, mbSum.points);
+  assert.equal(mbPolys.length, 2);
+  assert.ok(mbPolys[0].length >= 10 && mbPolys[1].length >= 10);
+  // Interrupted scan with only 1 completed row in the second band keeps band 1 only (no degenerate polygon).
+  assert.equal(measuredRegions(mbRows.slice(0, mbSum.points + 1), mbSum.points).length, 1);
+  // Partial second band (>= 2 rows) closes both band 1 and the completed portion of band 2.
+  assert.equal(measuredRegions(mbRows.slice(0, mbSum.points + 3), mbSum.points).length, 2);
+
+  // 2D wide-area RSM produces one closed fan sector per χ step and a transverse Qy detectorArc.
+  const rsm2d = switchAcquisition(rsm0d, "2d", rsm0d.base);
+  const p2d = plannedTrace(rsm2d, K_ALPHA1);
+  assert.equal(p2d.error, "");
+  assert.equal(p2d.regions.length, planSummary(rsm2d).bands);
+  assert.ok(p2d.regions.every((poly) => poly.length >= 20));
+  const arc2d = detectorArc({ ...flat, omega: 25, twoTheta: 50, chi: 15 }, rsm2d, K_ALPHA1);
+  assert.equal(arc2d.length, 33);
+  assert.ok(Math.abs(arc2d.at(-1)![1] - arc2d[0][1]) > 0.5);
+
+  // In-plane RSM forms a closed region in Qx–Qy (Qz ≈ 0), and Qy–Qz ("yz") projection filters |Qx|.
+  const ipRsm = { ...preset("inplaneRsm", "film", flat), points: 9, step: undefined, rows: 5 };
+  const pIp = plannedTrace(ipRsm, K_ALPHA1);
+  assert.equal(pIp.error, "");
+  assert.equal(pIp.regions.length, 1);
+  assert.ok(pIp.region.every((q) => Math.abs(q[2]) < 0.05));
+  assert.deepEqual(projectQ([1, 2, 3], "yz"), [2, 3]);
+  assert.equal(isOnSampleSection([0, 2, 3], "yz"), true);
+  assert.equal(isOnSampleSection([1, 2, 3], "yz"), false);
+  assert.equal(opticalPlaneDistance([0.2, 1, 2], "yz"), 0.2);
 });

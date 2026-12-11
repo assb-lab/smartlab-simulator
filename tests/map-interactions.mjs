@@ -54,6 +54,8 @@ export async function checkMapInteractions(page) {
   await page.reload();
   await page.evaluate(() => document.fonts.ready);
   await expect(page.locator(".stage-msg")).toHaveCount(0, { timeout: 35000 });
+  await expect(page.getByLabel("線源", { exact: true })).toHaveValue("ka1");
+  await page.getByLabel("線源", { exact: true }).selectOption("doublet");
   await page.getByLabel("試料", { exact: true }).selectOption("silicon");
   await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 30000 });
   const map = page.locator(".recip-map"),
@@ -345,6 +347,145 @@ export async function checkMapInteractions(page) {
   assert.ok(zoomed1dSpan < full1dSpan * 0.5);
   await profile.getByRole("button", { name: "全範囲に戻す" }).click();
   await expect(profile.getByRole("button", { name: "全範囲に戻す" })).toHaveCount(0);
+
+  // Verify RSM measurement region overlay (0D & 1D), all 4 0D RSM schemes, multi-2θ 1D snapshot tiling,
+  // and variable-window 1D detector mode.
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("rsm");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  const rsmModeSelect = page.getByLabel("RSM 方式", { exact: true });
+  await expect(rsmModeSelect).toHaveValue("omegaStepTwoTheta");
+  await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
+  await expect(canvas).toHaveAttribute("data-has-detector-arc", "0");
+  await expect(map.locator(".recip-legend")).toContainText("RSM 測定領域");
+  // Verify 0D independent absolute/relative and asymmetric ω step bounds + coupled RSM modes.
+  await page.getByLabel("ω Δ開始 (°)", { exact: true }).fill("-0.5");
+  await page.getByLabel("ω Δ終了 (°)", { exact: true }).fill("1.2");
+  await page.getByLabel("ω Δ終了 (°)", { exact: true }).press("Enter");
+  await page.getByLabel("ω 範囲指定", { exact: true }).selectOption("absolute");
+  await expect(page.getByLabel("ω 開始 (°)", { exact: true })).toBeVisible();
+  await page.getByLabel("ω 範囲指定", { exact: true }).selectOption("relative");
+  await page.getByLabel("ω Δ開始 (°)", { exact: true }).fill("-0.3");
+  await page.getByLabel("ω Δ終了 (°)", { exact: true }).fill("0.3");
+  await page.getByLabel("ω Δ終了 (°)", { exact: true }).press("Enter");
+  await rsmModeSelect.selectOption("omegaStepTwoThetaOmega");
+  await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
+  await rsmModeSelect.selectOption("twoThetaOmegaStepOmega");
+  await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
+  await rsmModeSelect.selectOption("omegaStepTwoTheta");
+  // Default 1D RSM stays ω-step 2θ-scan (1D-TDI) with real-time 1D detector arc and effective exposure info.
+  await page.getByLabel("スキャンモード", { exact: true }).selectOption("1d");
+  await expect(rsmModeSelect).toHaveValue("omegaStepTwoTheta");
+  await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
+  await expect(canvas).toHaveAttribute("data-has-detector-arc", "1");
+  await expect(map.locator(".recip-legend")).toContainText("1D 検出器開口");
+  await expect(page.locator(".measurement-estimate")).toContainText("実効露光");
+  // Switch to high-speed ω-scan (2θ-step, 1D single exposure) and verify asymmetric multi-2θ tiling + presets.
+  await rsmModeSelect.selectOption("twoThetaStepOmega");
+  await expect(page.getByLabel("スピード (°/min)", { exact: true })).toHaveValue("10");
+  const windowInput = page.getByLabel("1D 開口幅 (2θ°)", { exact: true });
+  await expect(windowInput).toHaveValue("3.8");
+  await expect(page.locator(".measurement-estimate")).toContainText("スキャン数 1");
+  await page.getByLabel("2θ 範囲指定", { exact: true }).selectOption("relative");
+  await page.getByLabel("2θ Δ開始 (°)", { exact: true }).fill("-5");
+  await page.getByLabel("2θ Δ終了 (°)", { exact: true }).fill("2");
+  await page.getByLabel("2θ Δ終了 (°)", { exact: true }).press("Enter");
+  await expect(page.locator(".measurement-estimate")).toContainText("スキャン数 2");
+  const rsm1dDefaultFrame = await canvasFrame(canvas);
+  await page.getByRole("button", { name: "最大 7.35°" }).click();
+  await expect(windowInput).toHaveValue("7.35");
+  await expect(page.locator(".measurement-estimate")).toContainText("スキャン数 1");
+  assert.notDeepEqual(rsm1dDefaultFrame, await canvasFrame(canvas));
+  await page.getByRole("button", { name: "標準 3.8°" }).click();
+  await expect(windowInput).toHaveValue("3.8");
+  await page.getByLabel("2θ Δ開始 (°)", { exact: true }).fill("-1.9");
+  await page.getByLabel("2θ Δ終了 (°)", { exact: true }).fill("1.9");
+  await page.getByLabel("2θ Δ終了 (°)", { exact: true }).press("Enter");
+  await page.getByLabel("再生速度").selectOption("600");
+  await page.getByLabel("ω ステップ (°)", { exact: true }).fill("0.2");
+  await page.getByLabel("ω ステップ (°)", { exact: true }).press("Enter");
+  await page.getByRole("button", { name: /スキャン実行/ }).click();
+  await expect(page.getByRole("button", { name: /スキャン実行/ })).toBeVisible({ timeout: 30000 });
+  await expect(page.locator(".profile .plot-sub")).toContainText("RSM (高速ωスキャン · 1D)");
+  // Switch to 1D single exposure (stationary/multi-2θ, ω-step still exposure) and run a quick scan.
+  await page.getByLabel("スキャンモード", { exact: true }).selectOption("1d-single");
+  await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
+  await expect(canvas).toHaveAttribute("data-has-detector-arc", "1");
+  await page.getByLabel("ω ステップ (°)", { exact: true }).fill("0.5");
+  await page.getByLabel("ω ステップ (°)", { exact: true }).press("Enter");
+  await page.getByLabel("露光時間 (秒/ステップ)", { exact: true }).fill("0.5");
+  await page.getByLabel("露光時間 (秒/ステップ)", { exact: true }).press("Enter");
+  await page.getByRole("button", { name: /スキャン実行/ }).click();
+  await expect(page.getByRole("button", { name: /スキャン実行/ })).toBeVisible({ timeout: 30000 });
+  await expect(page.locator(".profile .plot-sub")).toContainText("RSM (1Dシングル露光)");
+  // Verify 2D wide-area RSM (χ-step, 2θ/ω-scan): 2D-XRD optics, auto Qy–Qz projection, distance selector, return-to-start toggle, and scan execution.
+  await page.getByLabel("スキャンモード", { exact: true }).selectOption("2d");
+  await expect(rsmModeSelect).toHaveValue("chiStepTwoThetaOmega");
+  await expect(page.locator(".optics-details summary")).toContainText("2D-XRD");
+  await expect(page.getByLabel("逆格子の投影")).toHaveValue("yz");
+  await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
+  await expect(canvas).toHaveAttribute("data-has-detector-arc", "1");
+  await expect(map.locator(".recip-legend")).toContainText("2D 検出器開口");
+  await expect(page.getByLabel("χ ステップ数")).toContainText("5 ステップ");
+  await page.getByLabel("検出器距離 (mm)", { exact: true }).selectOption("300");
+  await expect(page.getByLabel("χ ステップ数")).toContainText("9 ステップ");
+  await page.getByLabel("検出器距離 (mm)", { exact: true }).selectOption("150");
+  await page.getByLabel("2θ/ω 開始 (°)", { exact: true }).fill("40");
+  await page.getByLabel("2θ/ω 終了 (°)", { exact: true }).fill("50");
+  await page.getByLabel("2θ/ω ステップ (°)", { exact: true }).fill("1");
+  await page.getByLabel("χ 開始 (°)", { exact: true }).fill("-5");
+  await page.getByLabel("χ 終了 (°)", { exact: true }).fill("25");
+  await page.getByLabel("χ 終了 (°)", { exact: true }).press("Enter");
+  const returnToggle = page.getByLabel("測定後に元位置へ戻す", { exact: true });
+  await expect(returnToggle).toBeChecked();
+  const chiBefore2d = await page.locator("#axis-chi").inputValue();
+  await page.getByRole("button", { name: /スキャン実行/ }).click();
+  await expect(page.getByRole("button", { name: /スキャン実行/ })).toBeVisible({ timeout: 30000 });
+  await expect(page.locator(".profile .plot-sub")).toContainText("RSM (2D · χステップ 2θ/ω)");
+  // With return-to-start enabled (default), χ returns to its pre-scan position.
+  await expect(page.locator("#axis-chi")).toHaveValue(chiBefore2d);
+  // With return-to-start disabled, the goniometer stays at the scan's end pose.
+  await returnToggle.uncheck();
+  await page.getByRole("button", { name: /スキャン実行/ }).click();
+  await expect(page.getByRole("button", { name: /スキャン実行/ })).toBeVisible({ timeout: 30000 });
+  await expect(page.locator("#axis-chi")).toHaveValue("25");
+  await returnToggle.check();
+  // Verify In-plane RSM: auto Qx–Qy projection, in-plane schemes, grouped rows, and scan execution.
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("inplaneRsm");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(page.getByLabel("逆格子の投影")).toHaveValue("xy");
+  await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
+  await expect(rsmModeSelect).toHaveValue("phiStepTwoThetaChiPhi");
+  await rsmModeSelect.selectOption("twoThetaChiStepPhi");
+  await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
+  await rsmModeSelect.selectOption("phiStepTwoThetaChiPhi");
+  await page.getByLabel("2θχ 範囲指定", { exact: true }).selectOption("relative");
+  await page.getByLabel("2θχ Δ開始 (°)", { exact: true }).fill("-1");
+  await page.getByLabel("2θχ Δ終了 (°)", { exact: true }).fill("1");
+  await page.getByLabel("2θχ ステップ (°)", { exact: true }).fill("0.5");
+  await page.getByLabel("φ 行数", { exact: true }).fill("5");
+  await page.getByLabel("φ 行数", { exact: true }).press("Enter");
+  await page.getByRole("button", { name: /スキャン実行/ }).click();
+  await expect(page.getByRole("button", { name: /スキャン実行/ })).toBeVisible({ timeout: 30000 });
+  await expect(page.locator(".profile h2")).toHaveText("面内逆格子マップ");
+  // Verify every grouped measurement row stays aligned on one horizontal line on desktop.
+  const rowWraps = await page.evaluate(() =>
+    [...document.querySelectorAll(".measurement-row")].map((row) => {
+      const tops = [...row.children].map((el) => Math.round(el.getBoundingClientRect().top));
+      return Math.max(...tops) - Math.min(...tops);
+    }),
+  );
+  assert.ok(
+    rowWraps.every((spread) => spread <= 4),
+    `expected grouped measurement rows to stay aligned without mid-group wrapping, got ${JSON.stringify(rowWraps)}`,
+  );
+  // 1D continuous mode is also available on symmetric 2θ/ω scans.
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.getByLabel("スキャンモード", { exact: true }).selectOption("1d");
+  await expect(canvas).toHaveAttribute("data-has-detector-arc", "1");
+  await expect(page.locator(".measurement-estimate")).toContainText("1D-TDI 開口");
+  await page.getByLabel("スキャンモード", { exact: true }).selectOption("continuous");
+  await expect(canvas).toHaveAttribute("data-has-detector-arc", "0");
 
   // Verify the alignment & measurement workflow tab end-to-end.
   await page.getByLabel("再生速度").selectOption("600");

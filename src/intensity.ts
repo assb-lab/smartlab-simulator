@@ -61,12 +61,17 @@ export function reflectivity(alpha: number, lambda: number, sample: Sample) {
   return Math.min(1, reflection[0] ** 2 + reflection[1] ** 2);
 }
 const gaussian = (x: number, sigma: number) => Math.exp(-0.5 * (x / sigma) ** 2);
+export interface ResolutionBroadening {
+  transverse: number;
+  axial: number;
+}
 function rate(
   p: Pose,
   sample: Sample,
   wavelength: number,
   slit: number,
   mount: SampleMount = alignedMount,
+  broadening?: ResolutionBroadening,
 ) {
   const g = geometry(p, wavelength, mount);
   const zOffset = p.z - mount.z;
@@ -85,16 +90,25 @@ function rate(
     2e5 * reflectivity(g.alpha, wavelength, sample) * gaussian(mismatch, 0.024 * rad);
   let diffracted = 0;
   const grazing = Math.abs(p.twoThetaChi) > 1 && Math.abs(g.beta) < 1;
-  for (const r of nearby(sample, g.q)) {
+  const sigmaT = broadening ? Math.max(0.006, broadening.transverse) : 0.006;
+  const sigmaZ = broadening
+    ? Math.max(grazing ? 0.035 : 0.0025, broadening.axial)
+    : grazing
+      ? 0.035
+      : 0.0025;
+  const binSpan = broadening ? Math.max(1, Math.ceil((4 * sigmaT) / 0.1)) : 1;
+  for (const r of nearby(sample, g.q, binSpan)) {
     const dx = g.q[0] - r.q[0],
       dy = g.q[1] - r.q[1],
       dz = g.q[2] - r.q[2];
-    const transverse = gaussian(Math.hypot(dx, dy), 0.006);
+    const transverse = gaussian(Math.hypot(dx, dy), sigmaT);
     if (transverse < 1e-10) continue;
-    // Open receiving slit in grazing geometry integrates a finite band around Qz.
-    const sigmaZ = grazing ? 0.035 : 0.0025;
-    let axial = gaussian(dz, sigmaZ);
-    if (r.thickness) {
+    let axial: number;
+    if (r.thickness && broadening) {
+      // Combine finite-thickness Laue broadening (σ ≈ 2.36 / t) in quadrature with 2D bin width.
+      const sigmaEffZ = Math.hypot(sigmaZ, 2.36 / (r.thickness * 10));
+      axial = gaussian(dz, sigmaEffZ);
+    } else if (r.thickness) {
       const t = r.thickness * 10;
       const sinc2 = (q: number) => (Math.abs(q) < 1e-8 ? 1 : (Math.sin(q) / q) ** 2);
       axial =
@@ -102,6 +116,8 @@ function rate(
           2 * sinc2((dz * t) / 2) +
           sinc2(((dz + sigmaZ) * t) / 2)) /
         4;
+    } else {
+      axial = gaussian(dz, sigmaZ);
     }
     diffracted += r.amplitude * axial * transverse;
   }
@@ -113,10 +129,13 @@ export function intensity(
   spectrum: Spectrum,
   slit = 0.1,
   mount: SampleMount = alignedMount,
+  broadening?: ResolutionBroadening,
 ) {
-  const first = rate(p, sample, K_ALPHA1, slit, mount);
+  const first = rate(p, sample, K_ALPHA1, slit, mount, broadening);
   const beam =
-    spectrum === "ka1" ? first : (2 * first + rate(p, sample, K_ALPHA2, slit, mount)) / 3;
+    spectrum === "ka1"
+      ? first
+      : (2 * first + rate(p, sample, K_ALPHA2, slit, mount, broadening)) / 3;
   // Constant incident flux density; rate is normalized at the 0.10 mm reference aperture.
   return 2 + (slit / 0.1) * beam;
 }

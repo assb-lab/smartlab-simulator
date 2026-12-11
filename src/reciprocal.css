@@ -81,6 +81,7 @@
   font-size: 11px;
   color: var(--text);
   padding-bottom: 4px;
+  gap: 6px 12px;
 }
 .recip-paths input {
   accent-color: var(--science-blue);
@@ -189,6 +190,20 @@
   border: 1px solid #949ca9;
   width: 10px;
   height: 8px;
+}
+.recip-legend .rsm-region-key {
+  border-radius: 1px;
+  background: #1c317726;
+  border: 1px dashed #1c3177;
+  width: 10px;
+  height: 8px;
+}
+.recip-legend .detector-arc-key {
+  border-radius: 0;
+  background: transparent;
+  border-top: 2.5px solid #007384;
+  width: 12px;
+  height: 0;
 }
 .recip-map .recip-plot:has(.scattering-inset) .recip-projection {
   height: calc(100% - 45px);

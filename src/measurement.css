@@ -1,26 +1,106 @@
-.scan-inputs.measurement-grid {
+.scan-inputs.measurement-sections {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(132px, 100%), 1fr));
-  gap: 9px 12px;
+  gap: 7px;
+  padding: 10px 14px;
 }
-.measurement-grid .fixed-parameter {
+.measurement-row {
+  display: grid;
+  gap: 6px 10px;
+  align-items: start;
+}
+.measurement-row.mode-row {
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+}
+.measurement-sections .measurement-row.mode-row .mode-field {
+  grid-column: auto;
+}
+.measurement-row.axis-row {
+  grid-template-columns: minmax(88px, 0.85fr) repeat(3, minmax(0, 1fr));
+  padding-top: 6px;
+  border-top: 1px solid var(--edge);
+}
+.measurement-row.optics-row {
+  grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+  padding-top: 6px;
+  border-top: 1px solid var(--edge);
+}
+@media (min-width: 1100px) {
+  .scan-panel .scan-inputs.measurement-sections {
+    gap: 4px;
+    padding: 6px 10px;
+  }
+  .scan-panel .measurement-row {
+    gap: 4px 8px;
+  }
+  .scan-panel .measurement-row.optics-row {
+    grid-template-columns: none;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+  }
+  .scan-panel .measurement-row.axis-row,
+  .scan-panel .measurement-row.optics-row {
+    padding-top: 4px;
+  }
+  .scan-panel .measurement-sections label,
+  .scan-panel .measurement-sections .fixed-parameter {
+    gap: 2px;
+  }
+  .scan-panel .measurement-sections :is(select, input) {
+    height: 26px;
+    padding: 1px 4px;
+  }
+  .scan-panel .measurement-sections .fixed-parameter output {
+    padding-block: 3px;
+  }
+}
+@media (max-width: 640px) {
+  .measurement-row.mode-row {
+    grid-auto-flow: row;
+    grid-template-columns: 1fr;
+  }
+  .measurement-row.axis-row,
+  .measurement-row.optics-row {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.measurement-sections .fixed-parameter {
   display: grid;
   align-content: start;
-  gap: 5px;
+  gap: 3px;
   font-size: 11px;
   font-weight: 600;
   color: var(--muted);
 }
-.measurement-grid .fixed-parameter output {
-  padding-block: 7px;
+.measurement-sections .fixed-parameter output {
+  padding-block: 5px;
   color: var(--text);
+  white-space: nowrap;
+}
+.measurement-sections .window-field {
+  display: grid;
+  align-content: start;
+  gap: 3px;
+}
+.measurement-sections .window-presets {
+  display: flex;
+  gap: 4px;
+}
+.measurement-sections .window-presets button {
+  padding: 2px 6px;
+  font-size: 10px;
+}
+.measurement-sections .window-presets button.active {
+  border-color: var(--science-blue);
+  color: var(--science-blue);
 }
 .measurement-estimate {
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
-  gap: 4px 14px;
-  padding: 0 16px 13px;
+  gap: 4px 12px;
+  padding: 0 14px 8px;
   font-size: 12px;
   color: var(--muted);
 }
@@ -33,4 +113,24 @@
 }
 .measurement-estimate .measurement-error {
   color: #9c452a;
+}
+.scan-action-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+.scan-actions .return-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.scan-actions .return-toggle input {
+  accent-color: var(--science-blue);
+  margin: 0;
 }

@@ -59,10 +59,14 @@ try {
   await page.setViewportSize({ width: 1320, height: 960 });
   const map = page.locator(".recip-map");
   await expect(map.getByRole("heading", { name: "逆格子マップ" })).toBeVisible();
+  // Default source is Cu Kα₁ (monochromatic CBO parallel beam); switching to doublet enables Kα₂ view.
+  await expect(page.getByLabel("線源", { exact: true })).toHaveValue("ka1");
+  await page.getByLabel("線源", { exact: true }).selectOption("doublet");
   await page.getByLabel("逆格子の波長").selectOption("ka2");
   await expect(map).toContainText("8.013 Å");
   await page.getByLabel("逆格子の波長").selectOption("ka1");
   await expect(map).toContainText("8.033 Å");
+  await page.getByLabel("線源", { exact: true }).selectOption("ka1");
   await page.getByLabel("逆格子の投影").selectOption("xy");
   const axisTrace = map.getByRole("checkbox", { name: /測定軸/ });
   await axisTrace.uncheck();
@@ -293,10 +297,10 @@ try {
   });
   await expect(page.locator(".settings")).toContainText("In-plane PSC 0.5deg (short)");
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("rsm");
-  const rsmStart = Number(await page.getByLabel("開始 (°)", { exact: true }).inputValue());
-  const rsmEnd = Number(await page.getByLabel("終了 (°)", { exact: true }).inputValue());
-  await setScanField("ステップ (°)", (rsmEnd - rsmStart) / 12);
-  await setScanField("行数", 7);
+  const rsmStart = Number(await page.getByLabel("2θ 開始 (°)", { exact: true }).inputValue());
+  const rsmEnd = Number(await page.getByLabel("2θ 終了 (°)", { exact: true }).inputValue());
+  await setScanField("2θ ステップ (°)", (rsmEnd - rsmStart) / 12);
+  await setScanField("ω 行数", 7);
   await expect(page.locator(".measurement-estimate")).toContainText("91 点");
   await page.getByRole("button", { name: "スキャン実行" }).click();
   await expect(page.locator(".profile h2")).toHaveText("逆格子マップ");

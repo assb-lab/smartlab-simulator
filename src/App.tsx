@@ -24,6 +24,10 @@ import { intensity, type Spectrum } from "./intensity.ts";
 import {
   bisectReflection,
   csv,
+  detectorDistanceMm,
+  is1DOmegaRsm,
+  is2DRsm,
+  isRsmMode,
   measure,
   modes,
   mountedTrain,
@@ -33,6 +37,12 @@ import {
   planSummary,
   normalizePlan,
   preset,
+  rsm2DBroadening,
+  rsmExpectedAxis,
+  scanPoseAt,
+  supports1D,
+  supports1DSingle,
+  supports2D,
   type Mode,
   type Plan,
   type Scan,
@@ -70,7 +80,7 @@ const samples = {
   film: "LiCoO₂ / SrRuO₃ / SrTiO₃ (100)",
   silicon: "Si (100) 単結晶",
 };
-const spectra: Record<Spectrum, string> = { doublet: "Cu Kα₁ + Kα₂", ka1: "Cu Kα₁" };
+const spectra: Record<Spectrum, string> = { ka1: "Cu Kα₁", doublet: "Cu Kα₁ + Kα₂" };
 const format = (n: number, places = 3) =>
   (Math.abs(n) < 0.5 * 10 ** -places ? 0 : n).toFixed(places);
 function saveFile(name: string, text: string, type: string) {
@@ -86,8 +96,8 @@ function initialScan(): Scan {
   return {
     plan,
     sample: "film",
-    spectrum: "doublet",
-    data: planPoints(plan).map((p) => measure(p, "film", "doublet", plan.slit)),
+    spectrum: "ka1",
+    data: planPoints(plan).map((p) => measure(p, "film", "ka1", plan.slit)),
     complete: true,
   };
 }
@@ -108,7 +118,7 @@ export function App() {
     return typeof s === "object" && s !== customSample() ? s : undefined;
   });
   const [editing, setEditing] = createSignal<FilmStack>();
-  const [spectrum, setSpectrum] = createSignal<Spectrum>("doublet");
+  const [spectrum, setSpectrum] = createSignal<Spectrum>("ka1");
   const [scans, setScans] = createSignal<Scan[]>([preview]);
   const [scanIndex, setScanIndex] = createSignal(0);
   const current = createMemo(() => scans()[scanIndex()]);
@@ -131,6 +141,7 @@ export function App() {
   const [jog, setJog] = createSignal(0.1);
   const [axisMode, setAxisMode] = createSignal<"scan" | "physical" | "coupled">("scan");
   const [speed, setSpeed] = createSignal(120);
+  const [returnToStart, setReturnToStart] = createSignal(true);
   const controlPose = () => (busy() ? pose() : destination());
   const draftPlan = createMemo(() => (busy() ? plan() : { ...plan(), base: destination() }));
   let dialog!: HTMLDialogElement, importFile!: HTMLInputElement;
@@ -310,6 +321,96 @@ export function App() {
     setPlan(actual);
     setBusy(true);
     setSelected(-1);
+    const finishScan = (finalPose: Pose) => {
+      if (returnToStart()) {
+        travel(actual.base, () => setBusy(false));
+      } else {
+        cancelAnimationFrame(frame);
+        setPose(finalPose);
+        setDestination(finalPose);
+        setMoving(false);
+        setBusy(false);
+      }
+    };
+    if (is1DOmegaRsm(actual) || is2DRsm(actual)) {
+      const increment = Math.sign(timing.end - timing.start) * timing.step;
+      const coordAt = (stepIdx: number) =>
+        stepIdx === timing.points - 1 ? timing.end : timing.start + stepIdx * increment;
+      const gonioPose = (band: number, stepIdx: number) =>
+        scanPoseAt(actual, coordAt(stepIdx), band, 0);
+      const maxStepsPerFrame = Math.max(1, Math.floor(512 / timing.channels));
+      const singleExposure = actual.acquisition === "1d-single";
+      const broadening = rsm2DBroadening(actual);
+      let band = 0;
+      let acquiredRows = 0;
+      function acquireBand() {
+        const bandStartRow = band * timing.points;
+        const bandEndRow = bandStartRow + timing.points;
+        const slew = singleExposure
+          ? travelMilliseconds(gonioPose(band, 0), gonioPose(band, 1)) / 1000
+          : 0;
+        const stepInterval = timing.intervalSeconds + slew;
+        let elapsed = 0,
+          previous = performance.now();
+        function tick(now: number) {
+          try {
+            elapsed += ((now - previous) * speed()) / 1000;
+            previous = now;
+            const progress = elapsed / stepInterval;
+            const dueRows = singleExposure
+              ? bandStartRow + 1 + Math.floor((elapsed - timing.intervalSeconds) / stepInterval)
+              : bandStartRow + 1 + Math.floor(progress);
+            const nextRows = Math.min(bandEndRow, dueRows, acquiredRows + maxStepsPerFrame);
+            if (nextRows > acquiredRows) {
+              const fromIdx = acquiredRows * timing.channels;
+              const toIdx = nextRows * timing.channels;
+              for (let i = fromIdx; i < toIdx; i++)
+                scan.data.push(measure(points[i], s, sp, actual.slit, m, broadening));
+              acquiredRows = nextRows;
+              scan.complete = acquiredRows === timing.rows;
+              setScans([...history, { ...scan, data: [...scan.data] }]);
+              setScanIndex(history.length);
+            }
+            if (acquiredRows === bandEndRow) {
+              const lastPose = gonioPose(band, timing.points - 1);
+              setPose(lastPose);
+              band++;
+              if (band >= timing.bands) finishScan(lastPose);
+              else travel(gonioPose(band, 0), acquireBand);
+              return;
+            }
+            const localIndex = Math.max(0, acquiredRows - bandStartRow - 1);
+            const fraction = singleExposure
+              ? acquiredRows === bandStartRow
+                ? 0
+                : slew > 0
+                  ? Math.max(
+                      0,
+                      Math.min(
+                        1,
+                        (elapsed - localIndex * stepInterval - timing.intervalSeconds) / slew,
+                      ),
+                    )
+                  : 1
+              : Math.max(0, Math.min(1, progress - localIndex));
+            setPose(
+              interpolatePose(
+                gonioPose(band, localIndex),
+                gonioPose(band, Math.min(localIndex + 1, timing.points - 1)),
+                fraction,
+              ),
+            );
+            frame = requestAnimationFrame(tick);
+          } catch (e) {
+            halt();
+            showError(e instanceof Error ? e.message : String(e));
+          }
+        }
+        frame = requestAnimationFrame(tick);
+      }
+      travel(gonioPose(0, 0), acquireBand);
+      return;
+    }
     let total = 0;
     function acquireRow() {
       const first = total;
@@ -339,8 +440,9 @@ export function App() {
             setScanIndex(history.length);
           }
           if (total === end) {
-            setPose(points[end - 1].pose);
-            if (scan.complete) halt();
+            const lastPose = points[end - 1].pose;
+            setPose(lastPose);
+            if (scan.complete) finishScan(lastPose);
             else travel(points[end].pose, acquireRow);
             return;
           }
@@ -489,22 +591,30 @@ export function App() {
     const readSample = sampleReader(s.version, s.stacks);
     const validSpectrum = (v: unknown) => v === "ka1" || v === "doublet";
     function checkPlan(p: Plan) {
+      const expectedAxis = isRsmMode(p.mode) ? rsmExpectedAxis(p) : modes[p.mode]?.axis;
       if (
         !modeKeys.includes(p.mode) ||
         !axisKeys.includes(p.axis) ||
-        (p.mode !== "single" && p.axis !== modes[p.mode].axis)
+        (p.mode !== "single" && p.axis !== expectedAxis) ||
+        (p.acquisition === "1d" && !supports1D(p.mode)) ||
+        (p.acquisition === "1d-single" && !supports1DSingle(p.mode)) ||
+        (p.acquisition === "2d" && !supports2D(p.mode))
       )
         throw Error("走査軸を確認してください。");
       // Early version-1 sessions stored the scan mode but not the installed optics.
-      if (p.optics === undefined) p.optics = opticsForMode(p.mode);
+      const expectedOptics = opticsForMode(p.mode, p.optics, p.acquisition);
+      if (p.optics === undefined) p.optics = expectedOptics;
       if (
         !p.optics ||
         typeof p.optics.inPlane !== "boolean" ||
-        p.optics.inPlane !== opticsForMode(p.mode, p.optics).inPlane
+        p.optics.inPlane !== expectedOptics.inPlane ||
+        Boolean(p.optics.twoDim) !== Boolean(expectedOptics.twoDim)
       )
         throw Error("光学系と測定モードの組み合わせを確認してください。");
       // Older files may carry a superseded PSA choice. Keep the installation used by the scan.
-      p.optics = { inPlane: p.optics.inPlane };
+      p.optics = expectedOptics.twoDim
+        ? { inPlane: false, twoDim: true }
+        : { inPlane: p.optics.inPlane };
       Object.assign(p, normalizePlan(p));
       validatePose(p.base);
     }
@@ -801,7 +911,10 @@ export function App() {
                 </label>
                 <details class="optics-details">
                   <summary>
-                    装着光学系 <span>{train() === "inPlane" ? "面内" : "面外"}</span>
+                    装着光学系{" "}
+                    <span>
+                      {train() === "inPlane" ? "面内" : train() === "twoDim" ? "2D-XRD" : "面外"}
+                    </span>
                   </summary>
                   <div class="optics-list">
                     <div class="optics-condition">
@@ -822,6 +935,14 @@ export function App() {
                         {opticalTrains[train()].receiving[1]}
                       </output>
                     </div>
+                    {train() === "twoDim" && (
+                      <div class="optics-condition">
+                        <span id="detector-distance-label">検出器距離（カメラ長）</span>
+                        <output aria-labelledby="detector-distance-label">
+                          {detectorDistanceMm(draftPlan())} mm
+                        </output>
+                      </div>
+                    )}
                   </div>
                 </details>
               </fieldset>
@@ -1218,6 +1339,7 @@ export function App() {
               train={train()}
               sample={sample()}
               path={current().sample === sample() ? current().data : []}
+              pathPlan={current().sample === sample() ? current().plan : undefined}
               view={view()}
               onView={setView}
               onPlanError={handlePlanError}
@@ -1257,18 +1379,29 @@ export function App() {
                 onChange={setPlan}
               />
               <div class="scan-actions flex flex-wrap items-center justify-between gap-2">
-                <label class="speed">
-                  再生速度{" "}
-                  <select
-                    aria-label="再生速度"
-                    value={speed()}
-                    onChange={(e) => setSpeed(+e.currentTarget.value)}
-                  >
-                    {[1, 16, 120, 600].map((n) => (
-                      <option value={n}>{n}×</option>
-                    ))}
-                  </select>
-                </label>
+                <div class="scan-action-options">
+                  <label class="speed">
+                    再生速度{" "}
+                    <select
+                      aria-label="再生速度"
+                      value={speed()}
+                      onChange={(e) => setSpeed(+e.currentTarget.value)}
+                    >
+                      {[1, 16, 120, 600].map((n) => (
+                        <option value={n}>{n}×</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label class="return-toggle">
+                    <input
+                      type="checkbox"
+                      aria-label="測定後に元位置へ戻す"
+                      checked={returnToStart()}
+                      onChange={(e) => setReturnToStart(e.currentTarget.checked)}
+                    />
+                    測定後に元位置へ戻す
+                  </label>
+                </div>
                 {busy() ? (
                   <button class="primary" onClick={halt}>
                     ■　停止
