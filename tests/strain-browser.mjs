@@ -101,4 +101,27 @@ export async function checkStrainRelaxation(page) {
   // Restore default sample so subsequent checks start cleanly.
   await page.getByLabel("試料", { exact: true }).selectOption("film");
   await expect(slider).toHaveCount(0);
+
+  // Verify expanding each main grid panel (装置ビュー / 逆格子マップ / 回折プロファイル)
+  // keeps 測定条件, ゴニオ制御, and スキャン設定 visible without horizontal overflow.
+  for (const [key, openLabel, closeLabel, visibleSelector, hiddenSelector] of [
+    ["instrument", "装置ビューを全体表示", "装置ビューの全体表示を戻す", ".instrument", ".recip-map"],
+    ["map", "逆格子マップを全体表示", "逆格子マップの全体表示を戻す", ".recip-map", ".instrument"],
+    ["profile", "回折プロファイルを全体表示", "回折プロファイルの全体表示を戻す", ".results-group", ".instrument"],
+  ]) {
+    await page.getByRole("button", { name: openLabel, exact: true }).click();
+    await expect(page.locator(".main-col")).toHaveAttribute("data-expanded", key);
+    await expect(page.locator(visibleSelector)).toBeVisible();
+    await expect(page.locator(hiddenSelector)).toBeHidden();
+    await expect(page.locator(".settings")).toBeVisible();
+    await expect(page.locator(".axes-card")).toBeVisible();
+    await expect(page.locator(".scan-panel")).toBeVisible();
+    assert.ok(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      `expanded ${key} has no horizontal overflow`,
+    );
+    await page.getByRole("button", { name: closeLabel, exact: true }).click();
+    await expect(page.locator(".main-col")).toHaveAttribute("data-expanded", "");
+    await expect(page.locator(hiddenSelector)).toBeVisible();
+  }
 }

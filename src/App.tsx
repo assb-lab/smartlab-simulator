@@ -141,6 +141,11 @@ export function App() {
   const current = createMemo(() => scans()[scanIndex()]);
   const [selected, setSelected] = createSignal(-1);
   const [view, setView] = createSignal<View>("goniometer");
+  const [expandedPanel, setExpandedPanel] = createSignal<"instrument" | "map" | "profile" | null>(
+    null,
+  );
+  const toggleExpandPanel = (target: "instrument" | "map" | "profile") =>
+    setExpandedPanel((cur) => (cur === target ? null : target));
   const [panel, setPanel] = createSignal<"axes" | "hkl" | "workflow" | "command">("axes");
   const [busy, setBusy] = createSignal(false),
     [error, setError] = createSignal("");
@@ -1713,7 +1718,7 @@ export function App() {
               />
             </section>
           </aside>
-          <div class="main-col">
+          <div class="main-col" data-expanded={expandedPanel() ?? ""}>
             <Instrument
               pose={pose()}
               mount={mount()}
@@ -1728,6 +1733,8 @@ export function App() {
               pathPlan={current().sample === sample() ? current().plan : undefined}
               view={view()}
               onView={setView}
+              expandedPanel={expandedPanel()}
+              onToggleExpand={toggleExpandPanel}
               onPlanError={handlePlanError}
             />
             <div class="readouts card">
@@ -1818,6 +1825,8 @@ export function App() {
                 selectScan={(i) => {
                   if (!busy()) chooseScan(i);
                 }}
+                expanded={expandedPanel() === "profile"}
+                onToggleExpand={() => toggleExpandPanel("profile")}
               />
               <div class="history flex flex-wrap items-center justify-between gap-3">
                 <label>

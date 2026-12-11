@@ -1,10 +1,11 @@
-import { phaseName, sampleName, strainLabel } from "./stack.ts";
+import { sampleName, strainLabel } from "./stack.ts";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from "solid-js";
 import { axes, rad } from "./geometry.ts";
 import {
   formatStructureFactor,
   identifyPeak,
   phaseColor,
+  reflectionName,
   type IdentifiedPeak,
 } from "./reciprocal.ts";
 import {
@@ -196,6 +197,8 @@ export function Profile(props: {
   selected: number;
   choose: (i: number) => void;
   selectScan?: (i: number) => void;
+  expanded?: boolean;
+  onToggleExpand?: () => void;
 }) {
   let canvas!: HTMLCanvasElement;
   const [size, setSize] = createSignal<[number, number]>([0, 0]);
@@ -851,6 +854,24 @@ export function Profile(props: {
               対数
             </button>
           </div>
+          {props.onToggleExpand && (
+            <button
+              type="button"
+              class={"panel-expand" + (props.expanded ? " active" : "")}
+              aria-pressed={props.expanded ? "true" : "false"}
+              aria-label={
+                props.expanded
+                  ? "回折プロファイルの全体表示を戻す"
+                  : "回折プロファイルを全体表示"
+              }
+              title={
+                props.expanded ? "元のレイアウトに戻す" : "回折プロファイルを全体表示"
+              }
+              onClick={() => props.onToggleExpand?.()}
+            >
+              {props.expanded ? "戻す" : "全体表示"}
+            </button>
+          )}
         </div>
       </div>
       <div class="plot-sub">
@@ -988,7 +1009,7 @@ export function Profile(props: {
                   const sc = props.scan;
                   const suffix =
                     sc.spectrum === "doublet" ? (p.line === "ka1" ? " · Kα₁" : " · Kα₂") : "";
-                  return `${phaseName(sc.sample, p.reflection.phase)} ${p.reflection.hkl.join(" ")}${suffix}`;
+                  return `${reflectionName(sc.sample, p.reflection)}${suffix}`;
                 })()}
               </strong>
             </div>

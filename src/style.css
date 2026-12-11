@@ -851,6 +851,51 @@ dialog ul {
   grid-template-rows: minmax(0, 1.28fr) auto minmax(274px, 1fr);
   grid-template-areas: "instrument map" "readouts map" "scan results";
 }
+.main-col[data-expanded="instrument"] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto auto;
+  grid-template-areas: "instrument" "readouts" "scan";
+}
+.main-col[data-expanded="instrument"] .recip-map,
+.main-col[data-expanded="instrument"] .results-group {
+  display: none;
+}
+.main-col[data-expanded="map"] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-areas: "map" "scan";
+}
+.main-col[data-expanded="map"] .instrument,
+.main-col[data-expanded="map"] .readouts,
+.main-col[data-expanded="map"] .results-group {
+  display: none;
+}
+.main-col[data-expanded="profile"] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-areas: "results" "scan";
+}
+.main-col[data-expanded="profile"] .instrument,
+.main-col[data-expanded="profile"] .readouts,
+.main-col[data-expanded="profile"] .recip-map {
+  display: none;
+}
+.instrument-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.panel-expand {
+  padding: 3px 7px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.panel-expand.active {
+  background: var(--science-blue);
+  border-color: var(--science-blue);
+  color: #fff;
+}
 .instrument {
   grid-area: instrument;
 }
@@ -1177,6 +1222,9 @@ dialog ul {
   }
   .main-col {
     display: contents;
+  }
+  .panel-expand {
+    display: none;
   }
   .workspace
     .layout

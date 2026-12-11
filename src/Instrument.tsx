@@ -104,6 +104,8 @@ export function Instrument(props: {
   movingDisabled?: boolean;
   view: View;
   onView: (v: View) => void;
+  expandedPanel?: "instrument" | "map" | "profile" | null;
+  onToggleExpand?: (target: "instrument" | "map" | "profile") => void;
   onPlanError?: (msg: string) => void;
 }) {
   let host!: HTMLDivElement;
@@ -972,16 +974,38 @@ export function Instrument(props: {
       <section class="card instrument">
         <div class="panel-title flex items-center justify-between gap-2">
           <h2>装置ビュー</h2>
-          <div class="segmented">
-            {(Object.keys(views) as View[]).map((v) => (
+          <div class="instrument-head-actions">
+            <div class="segmented">
+              {(Object.keys(views) as View[]).map((v) => (
+                <button
+                  class={props.view === v ? "active" : ""}
+                  aria-pressed={props.view === v ? "true" : "false"}
+                  onClick={() => props.onView(v)}
+                >
+                  {views[v]}
+                </button>
+              ))}
+            </div>
+            {props.onToggleExpand && (
               <button
-                class={props.view === v ? "active" : ""}
-                aria-pressed={props.view === v ? "true" : "false"}
-                onClick={() => props.onView(v)}
+                type="button"
+                class={"panel-expand" + (props.expandedPanel === "instrument" ? " active" : "")}
+                aria-pressed={props.expandedPanel === "instrument" ? "true" : "false"}
+                aria-label={
+                  props.expandedPanel === "instrument"
+                    ? "装置ビューの全体表示を戻す"
+                    : "装置ビューを全体表示"
+                }
+                title={
+                  props.expandedPanel === "instrument"
+                    ? "元のレイアウトに戻す"
+                    : "装置ビューを全体表示"
+                }
+                onClick={() => props.onToggleExpand?.("instrument")}
               >
-                {views[v]}
+                {props.expandedPanel === "instrument" ? "戻す" : "全体表示"}
               </button>
-            ))}
+            )}
           </div>
         </div>
         <div
@@ -1222,6 +1246,29 @@ export function Instrument(props: {
             >
               {expanded() ? "折りたたむ" : "表示する"}
             </button>
+            {props.onToggleExpand && (
+              <button
+                type="button"
+                class={"panel-expand" + (props.expandedPanel === "map" ? " active" : "")}
+                aria-pressed={props.expandedPanel === "map" ? "true" : "false"}
+                aria-label={
+                  props.expandedPanel === "map"
+                    ? "逆格子マップの全体表示を戻す"
+                    : "逆格子マップを全体表示"
+                }
+                title={
+                  props.expandedPanel === "map"
+                    ? "元のレイアウトに戻す"
+                    : "逆格子マップを全体表示"
+                }
+                onClick={() => {
+                  if (props.expandedPanel !== "map" && !expanded()) setExpanded(true);
+                  props.onToggleExpand?.("map");
+                }}
+              >
+                {props.expandedPanel === "map" ? "戻す" : "全体表示"}
+              </button>
+            )}
           </div>
         </div>
         {expanded() && (
