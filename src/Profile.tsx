@@ -712,11 +712,19 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
             <div style={{ display: hover()?.peak ? "block" : "none" }}>
               {(() => {
                 const p = hover()?.peak;
-                if (!p) return "";
-                return (
-                  `|F(hkl)|² = ${formatStructureFactor(p.reflection.fSquared)} e² · d = ${p.d.toFixed(4)} Å` +
-                  (p.twoThetaB !== undefined ? ` · 2θB = ${p.twoThetaB.toFixed(3)}°` : "")
-                );
+                return p
+                  ? `|F(hkl)|² = ${formatStructureFactor(p.reflection.fSquared)} e² · d = ${p.d.toFixed(4)} Å`
+                  : "";
+              })()}
+            </div>
+            <div
+              style={{
+                display: hover()?.peak?.twoThetaB !== undefined ? "block" : "none",
+              }}
+            >
+              {(() => {
+                const twoThetaB = hover()?.peak?.twoThetaB;
+                return twoThetaB !== undefined ? `2θB = ${twoThetaB.toFixed(3)}°` : "";
               })()}
             </div>
             <div>

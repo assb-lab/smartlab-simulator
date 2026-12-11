@@ -915,14 +915,34 @@ export function ReciprocalProjection(props: {
               if (h.kind === "reflection") {
                 const qLen = Math.hypot(...h.r.q);
                 const d = (2 * Math.PI) / qLen;
-                const twoThetaB = braggTwoTheta(qLen, props.wavelength);
-                const label = props.braggLabel ?? "2θB";
-                return (
-                  `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å` +
-                  (twoThetaB !== undefined ? ` · ${label} = ${twoThetaB.toFixed(3)}°` : "")
-                );
+                return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å`;
               }
               return `${projectionAxes[props.plane][0]} = ${fmtQ(h.x)}, ${projectionAxes[props.plane][1]} = ${fmtQ(h.y)} Å⁻¹`;
+            })()}
+          </div>
+          <div
+            style={{
+              display: (() => {
+                const h = hover();
+                if (!h) return "none";
+                const qLen =
+                  h.kind === "reflection" ? Math.hypot(...h.r.q) : Math.hypot(h.x, h.y);
+                return qLen > 1e-4 && braggTwoTheta(qLen, props.wavelength) !== undefined
+                  ? "block"
+                  : "none";
+              })(),
+            }}
+          >
+            {(() => {
+              const h = hover();
+              if (!h) return "";
+              const qLen =
+                h.kind === "reflection" ? Math.hypot(...h.r.q) : Math.hypot(h.x, h.y);
+              if (qLen <= 1e-4) return "";
+              const twoThetaB = braggTwoTheta(qLen, props.wavelength);
+              if (twoThetaB === undefined) return "";
+              const label = props.braggLabel ?? "2θB";
+              return `${label} = ${twoThetaB.toFixed(3)}°`;
             })()}
           </div>
           <div>
@@ -932,12 +952,7 @@ export function ReciprocalProjection(props: {
               if (h.kind === "reflection") return `Q = (${h.q.map(fmtQ).join(", ")}) Å⁻¹`;
               const len = Math.hypot(h.x, h.y);
               if (len <= 1e-4) return "";
-              const twoThetaB = braggTwoTheta(len, props.wavelength);
-              const label = props.braggLabel ?? "2θB";
-              return (
-                `|Q| = ${len.toFixed(3)} Å⁻¹ · d = ${((2 * Math.PI) / len).toFixed(4)} Å` +
-                (twoThetaB !== undefined ? ` · ${label} = ${twoThetaB.toFixed(3)}°` : "")
-              );
+              return `|Q| = ${len.toFixed(3)} Å⁻¹ · d = ${((2 * Math.PI) / len).toFixed(4)} Å`;
             })()}
           </div>
         </div>

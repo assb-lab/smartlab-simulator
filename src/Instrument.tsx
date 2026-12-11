@@ -1059,13 +1059,25 @@ export function Instrument(props: {
                 {(() => {
                   const h = stageHover();
                   if (!h) return "";
-                  const qLen = Math.hypot(...h.r.q);
-                  const d = (2 * Math.PI) / qLen;
-                  const twoThetaB = braggTwoTheta(qLen, wavelength());
-                  return (
-                    `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å` +
-                    (twoThetaB !== undefined ? ` · ${braggLabel()} = ${twoThetaB.toFixed(3)}°` : "")
-                  );
+                  const d = (2 * Math.PI) / Math.hypot(...h.r.q);
+                  return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å`;
+                })()}
+              </div>
+              <div
+                style={{
+                  display: (() => {
+                    const h = stageHover();
+                    return h && braggTwoTheta(Math.hypot(...h.r.q), wavelength()) !== undefined
+                      ? "block"
+                      : "none";
+                  })(),
+                }}
+              >
+                {(() => {
+                  const h = stageHover();
+                  if (!h) return "";
+                  const twoThetaB = braggTwoTheta(Math.hypot(...h.r.q), wavelength());
+                  return twoThetaB !== undefined ? `${braggLabel()} = ${twoThetaB.toFixed(3)}°` : "";
                 })()}
               </div>
               <div>
