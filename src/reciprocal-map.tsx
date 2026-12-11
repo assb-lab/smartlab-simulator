@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from "solid-js";
-import { phaseName, type Sample } from "./stack.ts";
+import type { Sample } from "./stack.ts";
 import { type Reflection } from "./crystal.ts";
 import {
   applyRotation,
@@ -18,6 +18,7 @@ import {
   LIVE_SLICE_TOLERANCE,
   phaseColor,
   projectQ,
+  reflectionName,
   projectionAxes,
   strainRelaxationGuide,
   vectorColors,
@@ -711,8 +712,7 @@ export function ReciprocalProjection(props: {
         ctx.beginPath();
         ctx.arc(...p, 7, 0, 2 * Math.PI);
         ctx.stroke();
-        const label =
-          phaseName(props.sample, props.selected.phase) + " " + props.selected.hkl.join(" ");
+        const label = reflectionName(props.sample, props.selected, true);
         ctx.font = "600 11px system-ui, sans-serif";
         const width = ctx.measureText(label).width;
         const tx = p[0] + width + 13 > v.X(v.xmax) ? p[0] - width - 10 : p[0] + 10;
@@ -1006,7 +1006,7 @@ export function ReciprocalProjection(props: {
             />
             <strong>
               {hover()?.kind === "reflection"
-                ? `${phaseName(props.sample, (hover() as Extract<MapHover, { kind: "reflection" }>).r.phase)} ${(hover() as Extract<MapHover, { kind: "reflection" }>).r.hkl.join(" ")}`
+                ? reflectionName(props.sample, (hover() as Extract<MapHover, { kind: "reflection" }>).r)
                 : ""}
             </strong>
           </div>
@@ -1017,7 +1017,11 @@ export function ReciprocalProjection(props: {
               if (h.kind === "reflection") {
                 const qLen = Math.hypot(...h.r.q);
                 const d = (2 * Math.PI) / qLen;
-                return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å`;
+                const share =
+                  h.r.domainFraction !== undefined
+                    ? ` · 体積分率 ${(h.r.domainFraction * 100).toFixed(1)}%`
+                    : "";
+                return `|F(hkl)|² = ${formatStructureFactor(h.r.fSquared)} e² · d = ${d.toFixed(4)} Å${share}`;
               }
               return `${projectionAxes[props.plane][0]} = ${fmtQ(h.x)}, ${projectionAxes[props.plane][1]} = ${fmtQ(h.y)} Å⁻¹`;
             })()}

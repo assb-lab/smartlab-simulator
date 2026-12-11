@@ -1,5 +1,5 @@
 import { nearby, reflections, type Reflection, type Sample } from "./crystal.ts";
-import { compiledLayers, hasStrainedLayer } from "./stack.ts";
+import { compiledLayers, hasStrainedLayer, phaseName } from "./stack.ts";
 import {
   alignedMount,
   asinDeg,
@@ -57,6 +57,19 @@ export function phaseColor(sample: Sample, id: string) {
   if (typeof sample === "string") return layerColors[0];
   const index = sample.layers.findIndex((layer) => layer.id === id);
   return layerColors[Math.max(index, 0) % layerColors.length];
+}
+/**
+ * Human-readable reflection name, e.g. "PTO 1 0 3" or "PTO 1 0 3（a1 ドメイン）" for
+ * multi-domain layers ("PTO 1 0 3 · a1" when `compact`, for canvas labels).
+ */
+export function reflectionName(
+  sample: Sample,
+  r: Pick<Reflection, "phase" | "hkl" | "domainLabel">,
+  compact = false,
+): string {
+  const base = `${phaseName(sample, r.phase)} ${r.hkl.join(" ")}`;
+  if (!r.domainLabel) return base;
+  return compact ? `${base} · ${r.domainLabel}` : `${base}（${r.domainLabel} ドメイン）`;
 }
 export interface StrainGuide {
   hklLabel: string;
