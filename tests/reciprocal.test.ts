@@ -474,11 +474,18 @@ test("RSM planned/measured regions form closed 2D polygons and 1D detectorArc sp
   const partialRows = [...mRows.slice(0, 3), mRows[3].slice(0, 4)];
   assert.equal(measuredRegion(partialRows).length, measuredRegion(mRows.slice(0, 3)).length);
 
-  // 2θ-step ω-scan RSM (both 0D and 1D) produces closed boundary polygons; 1D grows with detectorWindow.
+  // All 4 0D RSM schemes produce closed boundary polygons; 1D region grows with twoThetaSpan.
+  for (const kind of ["omegaStepTwoThetaOmega", "twoThetaStepOmega", "twoThetaOmegaStepOmega"] as const) {
+    const scheme = switchRsmScan(rsm0d, kind, rsm0d.base);
+    assert.ok(plannedTrace(scheme, K_ALPHA1).region.length >= 16);
+  }
   const rsm2t0d = switchRsmScan(rsm0d, "twoThetaStepOmega", rsm0d.base);
-  assert.ok(plannedTrace(rsm2t0d, K_ALPHA1).region.length >= 16);
-  const rsm1dNarrow = { ...switchAcquisition(rsm2t0d, "1d", rsm0d.base), detectorWindow: 1.5 };
-  const rsm1dWide = { ...rsm1dNarrow, detectorWindow: 5.0 };
+  const rsm1dNarrow = {
+    ...switchAcquisition(rsm2t0d, "1d", rsm0d.base),
+    twoThetaSpan: 0.75,
+    detectorWindow: 1.5,
+  };
+  const rsm1dWide = { ...rsm1dNarrow, twoThetaSpan: 2.5, detectorWindow: 5.0 };
   const pNarrow = plannedTrace(rsm1dNarrow, K_ALPHA1);
   const pWide = plannedTrace(rsm1dWide, K_ALPHA1);
   assert.equal(pNarrow.error, "");

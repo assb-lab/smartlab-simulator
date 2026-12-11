@@ -617,11 +617,16 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
         {props.scan.plan.mode === "rsm"
           ? props.scan.plan.acquisition === "1d-single"
             ? " (1Dシングル露光)"
-            : rsmScanKind(props.scan.plan) === "twoThetaStepOmega"
-              ? props.scan.plan.acquisition === "1d"
-                ? " (高速ωスキャン · 1D)"
-                : " (2θステップ ω)"
-              : " (ωステップ 2θ" + (props.scan.plan.acquisition === "1d" ? " · 1D)" : ")")
+            : (() => {
+                const kind = rsmScanKind(props.scan.plan);
+                if (kind === "twoThetaStepOmega")
+                  return props.scan.plan.acquisition === "1d"
+                    ? " (高速ωスキャン · 1D)"
+                    : " (2θステップ ω)";
+                if (kind === "omegaStepTwoThetaOmega") return " (ωステップ 2θ/ω)";
+                if (kind === "twoThetaOmegaStepOmega") return " (2θ/ωステップ ω)";
+                return " (ωステップ 2θ" + (props.scan.plan.acquisition === "1d" ? " · 1D)" : ")");
+              })()
           : props.scan.plan.acquisition === "1d"
             ? " (1D)"
             : ""}{" "}

@@ -24,6 +24,7 @@ import {
   is1DAcquisition,
   is1DOmegaRsm,
   planSummary,
+  rsmTwoThetaSpan,
   scanPoseAt,
   type Plan,
   type ScanPoint,
@@ -233,12 +234,15 @@ export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount 
   try {
     const summary = planSummary(plan);
     if (is1DOmegaRsm(plan)) {
-      const w = summary.detectorWindow;
-      const total2t = summary.bands * w;
-      const half2t = total2t / 2;
+      const half2t = rsmTwoThetaSpan(plan);
+      const total2t = 2 * half2t;
       const guideRows = Math.min(summary.points, 9);
       const arcSteps = Math.min(summary.bands * summary.channels, 49);
-      const midBand = (summary.bands - 1) / 2;
+      const poseAt = (omega: number, delta2t: number) => {
+        const p: Pose = { ...plan.base, omega, twoTheta: plan.base.twoTheta + delta2t };
+        validatePose(p);
+        return p;
+      };
       for (let i = 0; i < guideRows; i++) {
         const omega =
           guideRows === 1
@@ -247,7 +251,7 @@ export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount 
         const line: Vec[] = [];
         for (let j = 0; j < arcSteps; j++) {
           const delta = -half2t + (total2t * j) / (arcSteps - 1);
-          line.push(geometry(scanPoseAt(plan, omega, midBand, delta), wavelength, mount).q);
+          line.push(geometry(poseAt(omega, delta), wavelength, mount).q);
         }
         rows.push(line);
       }
@@ -255,19 +259,19 @@ export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount 
       const edgeV = Math.min(summary.points, 33);
       for (let j = 0; j < edgeU; j++) {
         const delta = -half2t + (total2t * j) / (edgeU - 1);
-        region.push(geometry(scanPoseAt(plan, summary.start, midBand, delta), wavelength, mount).q);
+        region.push(geometry(poseAt(summary.start, delta), wavelength, mount).q);
       }
       for (let i = 1; i < edgeV; i++) {
         const omega = summary.start + ((summary.end - summary.start) * i) / (edgeV - 1);
-        region.push(geometry(scanPoseAt(plan, omega, midBand, half2t), wavelength, mount).q);
+        region.push(geometry(poseAt(omega, half2t), wavelength, mount).q);
       }
       for (let j = edgeU - 2; j >= 0; j--) {
         const delta = -half2t + (total2t * j) / (edgeU - 1);
-        region.push(geometry(scanPoseAt(plan, summary.end, midBand, delta), wavelength, mount).q);
+        region.push(geometry(poseAt(summary.end, delta), wavelength, mount).q);
       }
       for (let i = edgeV - 2; i >= 1; i--) {
         const omega = summary.start + ((summary.end - summary.start) * i) / (edgeV - 1);
-        region.push(geometry(scanPoseAt(plan, omega, midBand, -half2t), wavelength, mount).q);
+        region.push(geometry(poseAt(omega, -half2t), wavelength, mount).q);
       }
       return { rows, region, error: "" };
     }

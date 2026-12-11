@@ -348,7 +348,7 @@ export async function checkMapInteractions(page) {
   await profile.getByRole("button", { name: "全範囲に戻す" }).click();
   await expect(profile.getByRole("button", { name: "全範囲に戻す" })).toHaveCount(0);
 
-  // Verify RSM measurement region overlay (0D & 1D), both RSM scan schemes (ω-step 2θ default & 2θ-step ω),
+  // Verify RSM measurement region overlay (0D & 1D), all 4 0D RSM schemes, multi-2θ 1D snapshot tiling,
   // and variable-window 1D detector mode.
   await page.getByLabel("スキャン軸", { exact: true }).selectOption("rsm");
   await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
@@ -357,6 +357,12 @@ export async function checkMapInteractions(page) {
   await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
   await expect(canvas).toHaveAttribute("data-has-detector-arc", "0");
   await expect(map.locator(".recip-legend")).toContainText("RSM 測定領域");
+  // Verify 0D coupled RSM modes (ω-step 2θ/ω and 2θ/ω-step ω) also render regions cleanly.
+  await rsmModeSelect.selectOption("omegaStepTwoThetaOmega");
+  await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
+  await rsmModeSelect.selectOption("twoThetaOmegaStepOmega");
+  await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
+  await rsmModeSelect.selectOption("omegaStepTwoTheta");
   // Default 1D RSM stays ω-step 2θ-scan (1D-TDI) with real-time 1D detector arc and effective exposure info.
   await page.getByLabel("スキャンモード", { exact: true }).selectOption("1d");
   await expect(rsmModeSelect).toHaveValue("omegaStepTwoTheta");
@@ -364,24 +370,31 @@ export async function checkMapInteractions(page) {
   await expect(canvas).toHaveAttribute("data-has-detector-arc", "1");
   await expect(map.locator(".recip-legend")).toContainText("1D 検出器開口");
   await expect(page.locator(".measurement-estimate")).toContainText("実効露光");
-  // Switch to high-speed ω-scan (2θ-step, 1D) and verify presets + fast 1D-RSM execution.
+  // Switch to high-speed ω-scan (2θ-step, 1D single exposure) and verify multi-2θ snapshot tiling + presets.
   await rsmModeSelect.selectOption("twoThetaStepOmega");
   await expect(page.getByLabel("スピード (°/min)", { exact: true })).toHaveValue("10");
   const windowInput = page.getByLabel("1D 開口幅 (2θ°)", { exact: true });
   await expect(windowInput).toHaveValue("3.8");
+  await expect(page.locator(".measurement-estimate")).toContainText("スキャン数 1");
+  await page.getByLabel("2θ 半幅 (°)", { exact: true }).fill("3.5");
+  await page.getByLabel("2θ 半幅 (°)", { exact: true }).press("Enter");
+  await expect(page.locator(".measurement-estimate")).toContainText("スキャン数 2");
   const rsm1dDefaultFrame = await canvasFrame(canvas);
   await page.getByRole("button", { name: "最大 7.35°" }).click();
   await expect(windowInput).toHaveValue("7.35");
+  await expect(page.locator(".measurement-estimate")).toContainText("スキャン数 1");
   assert.notDeepEqual(rsm1dDefaultFrame, await canvasFrame(canvas));
   await page.getByRole("button", { name: "標準 3.8°" }).click();
   await expect(windowInput).toHaveValue("3.8");
+  await page.getByLabel("2θ 半幅 (°)", { exact: true }).fill("1.9");
+  await page.getByLabel("2θ 半幅 (°)", { exact: true }).press("Enter");
   await page.getByLabel("再生速度").selectOption("600");
   await page.getByLabel("ω ステップ (°)", { exact: true }).fill("0.2");
   await page.getByLabel("ω ステップ (°)", { exact: true }).press("Enter");
   await page.getByRole("button", { name: /スキャン実行/ }).click();
   await expect(page.getByRole("button", { name: /スキャン実行/ })).toBeVisible({ timeout: 30000 });
   await expect(page.locator(".profile .plot-sub")).toContainText("RSM (高速ωスキャン · 1D)");
-  // Switch to 1D single exposure (stationary 2θ, ω-step still exposure) and run a quick scan.
+  // Switch to 1D single exposure (stationary/multi-2θ, ω-step still exposure) and run a quick scan.
   await page.getByLabel("スキャンモード", { exact: true }).selectOption("1d-single");
   await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
   await expect(canvas).toHaveAttribute("data-has-detector-arc", "1");

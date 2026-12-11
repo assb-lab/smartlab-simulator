@@ -42,10 +42,16 @@ export const HYPIX_1D_MAX_WINDOW = 7.35;
 export const HYPIX_1D_PIXEL_STEP = 0.02;
 export const HYPIX_1D_MAX_CHANNELS = 201;
 
-export type RsmScan = "omegaStepTwoTheta" | "twoThetaStepOmega";
+export type RsmScan =
+  | "omegaStepTwoTheta"
+  | "omegaStepTwoThetaOmega"
+  | "twoThetaStepOmega"
+  | "twoThetaOmegaStepOmega";
 export const rsmScans: Record<RsmScan, string> = {
-  omegaStepTwoTheta: "ωステップ 2θスキャン",
-  twoThetaStepOmega: "2θステップ ωスキャン",
+  omegaStepTwoTheta: "ωステップ, 2θスキャン",
+  omegaStepTwoThetaOmega: "ωステップ, 2θ/ωスキャン",
+  twoThetaStepOmega: "2θステップ, ωスキャン",
+  twoThetaOmegaStepOmega: "2θ/ωステップ, ωスキャン",
 };
 
 export function supports1D(mode: Mode): boolean {
@@ -60,13 +66,25 @@ export function is1DAcquisition(acquisition: Plan["acquisition"]): boolean {
 export function rsmScanKind(plan: Pick<Plan, "rsmScan">): RsmScan {
   return plan.rsmScan ?? "omegaStepTwoTheta";
 }
+export function isCoupledRsm(plan: Pick<Plan, "rsmScan">): boolean {
+  const kind = rsmScanKind(plan);
+  return kind === "omegaStepTwoThetaOmega" || kind === "twoThetaOmegaStepOmega";
+}
+export function isOmegaScanRsm(plan: Pick<Plan, "rsmScan" | "acquisition">): boolean {
+  const kind = rsmScanKind(plan);
+  return (
+    plan.acquisition === "1d-single" ||
+    kind === "twoThetaStepOmega" ||
+    kind === "twoThetaOmegaStepOmega"
+  );
+}
 export function rsmTwoThetaSpan(plan: Pick<Plan, "twoThetaSpan">): number {
   return plan.twoThetaSpan ?? 0.4;
 }
 export function is1DRsm(plan: Pick<Plan, "mode" | "acquisition">): boolean {
   return plan.mode === "rsm" && is1DAcquisition(plan.acquisition);
 }
-/** 1D stationary-2θ / stepped-2θ ω-axis RSM (high-speed ω-scan or 1D single exposure). */
+/** 1D stationary/multi-position 2θ snapshot + ω-axis RSM (high-speed ω-scan or 1D single exposure). */
 export function is1DOmegaRsm(plan: Pick<Plan, "mode" | "acquisition" | "rsmScan">): boolean {
   return (
     plan.mode === "rsm" &&
@@ -79,9 +97,28 @@ export function is1DTwoThetaRsm(plan: Pick<Plan, "mode" | "acquisition" | "rsmSc
   return plan.mode === "rsm" && plan.acquisition === "1d" && rsmScanKind(plan) === "omegaStepTwoTheta";
 }
 export function rsmExpectedAxis(plan: Pick<Plan, "rsmScan" | "acquisition">): Axis {
-  return plan.acquisition === "1d-single" || rsmScanKind(plan) === "twoThetaStepOmega"
-    ? "omega"
-    : "twoTheta";
+  return isOmegaScanRsm(plan) ? "omega" : "twoTheta";
+}
+/** Number of fixed-2θ 1D snapshot positions required to tile ±twoThetaSpan with aperture windowDeg. */
+export function rsm1DBandCount(twoThetaSpan: number, windowDeg: number): number {
+  return Math.max(1, Math.ceil((2 * twoThetaSpan) / windowDeg - 1e-9));
+}
+/** Center 2θ angle (°) of a given fixed-2θ 1D snapshot band so bands tile [base ± twoThetaSpan]. */
+export function rsm1DBandCenter(
+  baseTwoTheta: number,
+  twoThetaSpan: number,
+  windowDeg: number,
+  band: number,
+  bands: number,
+): number {
+  if (bands <= 1) return baseTwoTheta;
+  const firstCenter = baseTwoTheta - twoThetaSpan + windowDeg / 2;
+  const lastCenter = baseTwoTheta + twoThetaSpan - windowDeg / 2;
+  return firstCenter + ((lastCenter - firstCenter) * band) / (bands - 1);
+}
+/** Angular span (°) sampled by each 1D snapshot band (clipped to 2*twoThetaSpan when bands === 1). */
+export function rsm1DBandSpan(twoThetaSpan: number, windowDeg: number, bands: number): number {
+  return bands === 1 ? Math.min(windowDeg, 2 * twoThetaSpan) : windowDeg;
 }
 export function detectorWindowDeg(plan: Pick<Plan, "detectorWindow">): number {
   return plan.detectorWindow ?? HYPIX_1D_DEFAULT_WINDOW;
@@ -321,37 +358,63 @@ function fitGrid(center: number, halfSpan: number, targetStep: number, maxPoints
   return { start, end, step, points };
 }
 
-/** Switch between ω-step 2θ-scan (default) and 2θ-step ω-scan (high-speed ω-scan in 1D) RSM sequences. */
+/** Switch between the 4 SmartLab RSM scan sequences while preserving compatible range/grid settings. */
 export function switchRsmScan(plan: Plan, nextKind: RsmScan, pose: Pose): Plan {
-  if (plan.mode !== "rsm" || (rsmScanKind(plan) === nextKind && plan.acquisition !== "1d-single"))
-    return plan;
+  if (plan.mode !== "rsm") return plan;
+  const currentKind = rsmScanKind(plan);
+  if (currentKind === nextKind && plan.acquisition !== "1d-single") return plan;
+  const nextIsOmegaScan =
+    nextKind === "twoThetaStepOmega" || nextKind === "twoThetaOmegaStepOmega";
+  const currentIsOmegaScan = isOmegaScanRsm(plan);
+  // Coupled 2θ/ω RSM sequences are 0D-only (1D strip integration requires fixed ω per 2θ sweep).
+  let nextAcquisition = plan.acquisition;
+  if (
+    (nextKind === "omegaStepTwoThetaOmega" || nextKind === "twoThetaOmegaStepOmega") &&
+    is1DAcquisition(nextAcquisition)
+  ) {
+    nextAcquisition = "continuous";
+  } else if (nextKind === "omegaStepTwoTheta" && nextAcquisition === "1d-single") {
+    nextAcquisition = "1d";
+  }
   const currentHalf = Number((Math.abs(plan.end - plan.start) / 2).toFixed(4));
-  if (nextKind === "twoThetaStepOmega") {
-    const oneDim = is1DAcquisition(plan.acquisition);
+  if (nextIsOmegaScan) {
+    const oneDim = is1DAcquisition(nextAcquisition);
     const windowDeg = detectorWindowDeg(plan);
-    const channels = oneDim ? detectorChannelCount(windowDeg) : 1;
-    const bands = oneDim ? 1 : Math.max(2, plan.rows >= 2 ? plan.rows : 31);
+    const twoThetaSpan = !currentIsOmegaScan
+      ? currentHalf > 0
+        ? currentHalf
+        : rsmTwoThetaSpan(plan)
+      : oneDim
+        ? Math.max(rsmTwoThetaSpan(plan), windowDeg / 2)
+        : rsmTwoThetaSpan(plan);
+    const resolvedSpan2t = oneDim ? Math.max(twoThetaSpan, windowDeg / 2) : twoThetaSpan;
+    const bands = oneDim ? rsm1DBandCount(resolvedSpan2t, windowDeg) : Math.max(2, plan.rows >= 2 ? plan.rows : 31);
+    const channels = oneDim ? detectorChannelCount(rsm1DBandSpan(resolvedSpan2t, windowDeg, bands)) : 1;
     const maxPts = Math.max(2, Math.floor(25000 / (oneDim ? channels * bands : bands)));
-    const omegaHalf = Math.max(
-      Number.isFinite(plan.omegaSpan) && plan.omegaSpan > 0 ? plan.omegaSpan : 0.3,
-      oneDim ? 1 : 0.3,
-    );
+    const omegaHalf = currentIsOmegaScan
+      ? Math.max(currentHalf, 0.3)
+      : Math.max(
+          Number.isFinite(plan.omegaSpan) && plan.omegaSpan > 0 ? plan.omegaSpan : 0.3,
+          oneDim ? 1 : 0.3,
+        );
     const center = plan.range === "relative" ? 0 : pose.omega;
     const grid = fitGrid(center, omegaHalf, oneDim ? 0.04 : 0.02, maxPts);
     return {
       ...plan,
+      acquisition: nextAcquisition,
       rsmScan: nextKind,
       axis: "omega",
       ...grid,
-      twoThetaSpan: currentHalf > 0 ? currentHalf : rsmTwoThetaSpan(plan),
-      rows: bands,
-      speed: plan.acquisition === "1d" && plan.speed <= 3 ? 10 : plan.speed,
+      twoThetaSpan: resolvedSpan2t,
+      rows: oneDim ? bands : Math.max(2, plan.rows >= 2 ? plan.rows : 31),
+      speed: nextAcquisition === "1d" && plan.speed <= 3 ? 10 : plan.speed,
     };
   }
-  const nextAcquisition = plan.acquisition === "1d-single" ? ("1d" as const) : plan.acquisition;
   const rows = Math.max(2, plan.rows >= 2 ? plan.rows : 31);
   const maxPts = Math.max(2, Math.floor(25000 / rows));
-  const twoThetaHalf = rsmTwoThetaSpan(plan);
+  const twoThetaHalf = !currentIsOmegaScan
+    ? Math.max(currentHalf, 0.1)
+    : rsmTwoThetaSpan(plan);
   const center = plan.range === "relative" ? 0 : pose.twoTheta;
   const grid = fitGrid(center, twoThetaHalf, 0.02, maxPts);
   return {
@@ -360,7 +423,13 @@ export function switchRsmScan(plan: Plan, nextKind: RsmScan, pose: Pose): Plan {
     rsmScan: nextKind,
     axis: "twoTheta",
     ...grid,
-    omegaSpan: currentHalf > 0 ? currentHalf : plan.omegaSpan > 0 ? plan.omegaSpan : 0.3,
+    omegaSpan: currentIsOmegaScan
+      ? currentHalf > 0
+        ? currentHalf
+        : 0.3
+      : plan.omegaSpan > 0
+        ? plan.omegaSpan
+        : 0.3,
     rows,
   };
 }
@@ -381,42 +450,55 @@ export function switchAcquisition(
       : plan.detectorWindow,
   };
   if (plan.mode === "rsm") {
+    const kind = rsmScanKind(plan);
+    // Coupled 2θ/ω RSM modes map to their fixed-ω 1D equivalents when switching to 1D.
+    if (acquisition === "1d" && kind === "omegaStepTwoThetaOmega") {
+      return { ...base, rsmScan: "omegaStepTwoTheta" };
+    }
+    if (acquisition === "1d" && kind === "twoThetaOmegaStepOmega") {
+      return switchRsmScan({ ...base, rsmScan: "twoThetaOmegaStepOmega" }, "twoThetaStepOmega", pose);
+    }
     if (acquisition === "1d-single") {
       const windowDeg = base.detectorWindow ?? HYPIX_1D_DEFAULT_WINDOW;
-      const channels = detectorChannelCount(windowDeg);
-      const maxPts = Math.max(2, Math.floor(25000 / channels));
-      const wasOmega = plan.axis === "omega";
+      const wasOmega = isOmegaScanRsm(plan);
+      const twoThetaSpan = Math.max(
+        !wasOmega ? Number((Math.abs(plan.end - plan.start) / 2).toFixed(4)) : rsmTwoThetaSpan(plan),
+        windowDeg / 2,
+      );
+      const bands = rsm1DBandCount(twoThetaSpan, windowDeg);
+      const channels = detectorChannelCount(rsm1DBandSpan(twoThetaSpan, windowDeg, bands));
+      const maxPts = Math.max(2, Math.floor(25000 / (channels * bands)));
       const omegaHalf = wasOmega
         ? Math.max(Math.abs(plan.end - plan.start) / 2, 0.3)
         : Math.max(Number.isFinite(plan.omegaSpan) && plan.omegaSpan > 0 ? plan.omegaSpan : 0.3, 1);
       const center = plan.range === "relative" ? 0 : pose.omega;
       const grid = fitGrid(center, omegaHalf, 0.04, maxPts);
-      const carriedTwoThetaSpan = !wasOmega
-        ? Number((Math.abs(plan.end - plan.start) / 2).toFixed(4))
-        : rsmTwoThetaSpan(plan);
       return {
         ...base,
         rsmScan: "twoThetaStepOmega",
         axis: "omega",
         ...grid,
-        twoThetaSpan: carriedTwoThetaSpan > 0 ? carriedTwoThetaSpan : 0.4,
-        rows: 1,
+        twoThetaSpan,
+        rows: bands,
         dwell: plan.dwell > 0 ? plan.dwell : 1,
       };
     }
-    if (rsmScanKind(plan) === "twoThetaStepOmega") {
+    if (kind === "twoThetaStepOmega") {
       const center = plan.range === "relative" ? 0 : pose.omega;
       const currentHalf = Math.abs(plan.end - plan.start) / 2;
       if (acquisition === "1d" && plan.acquisition !== "1d") {
         const windowDeg = base.detectorWindow ?? HYPIX_1D_DEFAULT_WINDOW;
-        const channels = detectorChannelCount(windowDeg);
-        const maxPts = Math.max(2, Math.floor(25000 / channels));
+        const twoThetaSpan = Math.max(rsmTwoThetaSpan(plan), windowDeg / 2);
+        const bands = rsm1DBandCount(twoThetaSpan, windowDeg);
+        const channels = detectorChannelCount(rsm1DBandSpan(twoThetaSpan, windowDeg, bands));
+        const maxPts = Math.max(2, Math.floor(25000 / (channels * bands)));
         const grid = fitGrid(center, Math.max(currentHalf, 1), 0.04, maxPts);
         return {
           ...base,
           axis: "omega",
           ...grid,
-          rows: 1,
+          twoThetaSpan,
+          rows: bands,
           speed: plan.speed <= 3 ? 10 : plan.speed,
         };
       }
@@ -448,6 +530,8 @@ export function planSummary(plan: Plan) {
     throw Error("このスキャン軸では 1D モードを使用できません。");
   if (acquisition === "1d-single" && !supports1DSingle(mode))
     throw Error("1D シングル露光は RSM（逆格子マップ）でのみ使用できます。");
+  if (mode === "rsm" && is1DAcquisition(acquisition) && isCoupledRsm(plan))
+    throw Error("1D モードの RSM では ωステップ 2θスキャン または 2θステップ ωスキャンを選択してください。");
   if (![speed, dwell, slit].every((n) => Number.isFinite(n) && n > 0))
     throw Error("スピード・計数時間・入射スリットには正の有限数を指定してください。");
   const oneDim = is1DAcquisition(acquisition);
@@ -476,16 +560,14 @@ export function planSummary(plan: Plan) {
   const oneDimSingle = acquisition === "1d-single";
   const oneDimOmegaRsm = is1DOmegaRsm(plan);
   const oneDimTwoThetaRsm = is1DTwoThetaRsm(plan);
-  const channels = oneDim ? detectorChannelCount(windowDeg) : 1;
-  const bands = oneDimOmegaRsm ? plan.rows : 1;
+  const twoThetaSpan = rsmTwoThetaSpan(plan);
+  if (oneDimOmegaRsm && (!Number.isFinite(twoThetaSpan) || !(twoThetaSpan > 0)))
+    throw Error("1D RSM の 2θ 半幅には正の有限数を指定してください。");
+  const bands = oneDimOmegaRsm ? rsm1DBandCount(twoThetaSpan, windowDeg) : 1;
+  const bandSpan = oneDimOmegaRsm ? rsm1DBandSpan(twoThetaSpan, windowDeg, bands) : windowDeg;
+  const channels = oneDim ? detectorChannelCount(bandSpan) : 1;
   const rows = oneDimOmegaRsm ? bands * points : mode === "rsm" ? plan.rows : 1;
   const totalPoints = oneDimOmegaRsm ? bands * points * channels : points * rows;
-  if (
-    mode === "rsm" &&
-    oneDimOmegaRsm &&
-    (!Number.isInteger(bands) || bands < 1)
-  )
-    throw Error("1D の 2θステップ数は 1 以上の整数を指定してください。");
   if (
     !Number.isInteger(points) ||
     points < 2 ||
@@ -494,14 +576,16 @@ export function planSummary(plan: Plan) {
   )
     throw Error(
       oneDimOmegaRsm && Number.isInteger(points) && points >= 2 && totalPoints > 25000
-        ? `1D-RSM は合計25,000点以内で指定してください（現在 2θ ${bands} × ω ${points} × ${channels} ch = ${totalPoints.toLocaleString("ja-JP")} 点）。`
+        ? `1D-RSM は合計25,000点以内で指定してください（現在 2θ ${bands} スキャン × ω ${points} × ${channels} ch = ${totalPoints.toLocaleString("ja-JP")} 点）。`
         : "1行に2点以上、1走査は合計25,000点以内で指定してください。",
     );
   if (Math.abs(intervals - (points - 1)) > 1e-7)
     throw Error("開始から終了までがステップ幅の整数倍になるように設定してください。");
   if (mode === "rsm" && !oneDimOmegaRsm) {
-    const stepSpan = rsmKind === "twoThetaStepOmega" ? rsmTwoThetaSpan(plan) : plan.omegaSpan;
-    const stepAxisName = rsmKind === "twoThetaStepOmega" ? "2θ" : "ω";
+    const isOmegaScan = isOmegaScanRsm(plan);
+    const stepSpan = isOmegaScan ? twoThetaSpan : plan.omegaSpan;
+    const stepAxisName =
+      rsmKind === "twoThetaOmegaStepOmega" ? "2θ/ω" : isOmegaScan ? "2θ" : "ω";
     if (!Number.isInteger(rows) || rows < 2 || !(stepSpan > 0) || !Number.isFinite(stepSpan))
       throw Error(`RSM は正の ${stepAxisName} 半幅と2行以上を指定してください。`);
   }
@@ -538,6 +622,7 @@ export function planSummary(plan: Plan) {
     step,
     points,
     bands,
+    bandSpan,
     rows,
     channels,
     detectorWindow: windowDeg,
@@ -576,23 +661,41 @@ export function scanPoseAt(plan: Plan, x: number, row = 0, channelOffsetDeg = 0)
   if (mode === "rsm") {
     const kind = rsmScanKind(plan);
     if (is1DOmegaRsm(plan)) {
-      const bands = Math.max(1, rows);
+      const span2t = rsmTwoThetaSpan(plan);
       const w = detectorWindowDeg(plan);
-      const center2t = base.twoTheta + (row - (bands - 1) / 2) * w;
+      const bands = rsm1DBandCount(span2t, w);
+      const center2t = rsm1DBandCenter(base.twoTheta, span2t, w, row, bands);
       const p = { ...base, omega: x, twoTheta: center2t + channelOffsetDeg };
       validatePose(p);
       return p;
     }
+    const rowFrac = rows <= 1 ? 0 : (2 * row) / (rows - 1) - 1;
+    if (kind === "omegaStepTwoThetaOmega") {
+      // 0D SmartLab RSM: ω-step, 2θ/ω coupled scan.
+      const omega = x / 2 + (base.omega - base.twoTheta / 2) + rowFrac * omegaSpan;
+      const p = { ...base, omega, twoTheta: x + channelOffsetDeg };
+      validatePose(p);
+      return p;
+    }
+    if (kind === "twoThetaOmegaStepOmega") {
+      // 0D SmartLab RSM: 2θ/ω coupled step, ω scan.
+      const delta2t = rowFrac * rsmTwoThetaSpan(plan);
+      const p = {
+        ...base,
+        omega: x + delta2t / 2,
+        twoTheta: base.twoTheta + delta2t + channelOffsetDeg,
+      };
+      validatePose(p);
+      return p;
+    }
     if (kind === "twoThetaStepOmega") {
-      const span2t = rsmTwoThetaSpan(plan);
-      const twoTheta =
-        base.twoTheta + (rows <= 1 ? 0 : ((2 * row) / (rows - 1) - 1) * span2t) + channelOffsetDeg;
-      const p = { ...base, omega: x, twoTheta };
+      const delta2t = rowFrac * rsmTwoThetaSpan(plan);
+      const p = { ...base, omega: x, twoTheta: base.twoTheta + delta2t + channelOffsetDeg };
       validatePose(p);
       return p;
     }
     // Default SmartLab RSM: ω-step 2θ-scan (fixed ω per row, scanning 2θ).
-    const omega = base.omega + (rows <= 1 ? 0 : ((2 * row) / (rows - 1) - 1) * omegaSpan);
+    const omega = base.omega + rowFrac * omegaSpan;
     const p = { ...base, omega, twoTheta: x + channelOffsetDeg };
     validatePose(p);
     return p;
@@ -608,7 +711,7 @@ export function scanPoseAt(plan: Plan, x: number, row = 0, channelOffsetDeg = 0)
 
 export function planPoints(plan: Plan) {
   const summary = planSummary(plan);
-  const { start, end, step, points, bands, rows, channels, detectorWindow } = summary;
+  const { start, end, step, points, bands, bandSpan, rows, channels } = summary;
   const result: { x: number; row: number; pose: Pose }[] = [];
   const increment = Math.sign(end - start) * step;
   if (is1DOmegaRsm(plan)) {
@@ -617,7 +720,7 @@ export function planPoints(plan: Plan) {
         const omega = i === points - 1 ? end : start + i * increment;
         const row = band * points + i;
         for (let ch = 0; ch < channels; ch++) {
-          const delta = -detectorWindow / 2 + (detectorWindow * ch) / (channels - 1);
+          const delta = -bandSpan / 2 + (bandSpan * ch) / (channels - 1);
           result.push({ x: omega, row, pose: scanPoseAt(plan, omega, band, delta) });
         }
       }

@@ -260,10 +260,18 @@ export function Instrument(props: {
     if (props.plan.mode === "single") return axes[props.plan.axis].symbol;
     if (props.plan.mode === "rsm") {
       if (props.plan.acquisition === "1d-single") return "RSM (1Dシングル露光)";
-      if (props.plan.acquisition === "1d" && rsmScanKind(props.plan) === "twoThetaStepOmega")
+      const kind = rsmScanKind(props.plan);
+      if (props.plan.acquisition === "1d" && kind === "twoThetaStepOmega")
         return "RSM (高速ωスキャン · 1D)";
-      const kind = rsmScanKind(props.plan) === "twoThetaStepOmega" ? "2θステップ ω" : "ωステップ 2θ";
-      return `RSM (${kind}${is1DRsm(props.plan) ? " · 1D" : ""})`;
+      const label =
+        kind === "omegaStepTwoThetaOmega"
+          ? "ωステップ 2θ/ω"
+          : kind === "twoThetaOmegaStepOmega"
+            ? "2θ/ωステップ ω"
+            : kind === "twoThetaStepOmega"
+              ? "2θステップ ω"
+              : "ωステップ 2θ";
+      return `RSM (${label}${is1DRsm(props.plan) ? " · 1D" : ""})`;
     }
     return modes[props.plan.mode].label;
   };

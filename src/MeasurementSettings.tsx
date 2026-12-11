@@ -52,7 +52,7 @@ export function MeasurementSettings(props: Props) {
       // Axis limits are linear in scan coordinate and RSM row. Check the corners
       // without allocating one pose per point just to update the form.
       if (is1DOmegaRsm(p)) {
-        const half = s.detectorWindow / 2;
+        const half = s.bandSpan / 2;
         for (const band of [0, s.bands - 1])
           for (const x of [s.start, s.end]) {
             scanPoseAt(p, x, band, -half);
@@ -155,16 +155,22 @@ export function MeasurementSettings(props: Props) {
             >
               <option value="omegaStepTwoTheta">
                 {is1DAcquisition(props.plan.acquisition)
-                  ? "ωステップ 2θスキャン（1D-TDI）"
-                  : "ωステップ 2θスキャン"}
+                  ? "ωステップ, 2θスキャン（1D-TDI）"
+                  : "ωステップ, 2θスキャン"}
               </option>
+              {!is1DAcquisition(props.plan.acquisition) && (
+                <option value="omegaStepTwoThetaOmega">ωステップ, 2θ/ωスキャン</option>
+              )}
               <option value="twoThetaStepOmega">
                 {props.plan.acquisition === "1d-single"
-                  ? "ωステップ 1Dシングル露光"
+                  ? "2θステップ, 1Dシングル露光"
                   : props.plan.acquisition === "1d"
-                    ? "高速 ω スキャン（2θステップ）"
-                    : "2θステップ ωスキャン"}
+                    ? "2θステップ, 高速ωスキャン（1Dシングル露光）"
+                    : "2θステップ, ωスキャン"}
               </option>
+              {!is1DAcquisition(props.plan.acquisition) && (
+                <option value="twoThetaOmegaStepOmega">2θ/ωステップ, ωスキャン</option>
+              )}
             </select>
           </label>
         )}
@@ -290,7 +296,12 @@ export function MeasurementSettings(props: Props) {
         )}
         {props.plan.mode === "rsm" &&
           (is1DOmegaRsm(props.plan) ? (
-            field("rows", "2θ ステップ数", props.plan.rows)
+            field("twoThetaSpan", "2θ 半幅 (°)", rsmTwoThetaSpan(props.plan))
+          ) : rsmScanKind(props.plan) === "twoThetaOmegaStepOmega" ? (
+            <>
+              {field("twoThetaSpan", "2θ/ω 半幅 (°)", rsmTwoThetaSpan(props.plan))}
+              {field("rows", "2θ/ω 行数", props.plan.rows)}
+            </>
           ) : rsmScanKind(props.plan) === "twoThetaStepOmega" ? (
             <>
               {field("twoThetaSpan", "2θ 半幅 (°)", rsmTwoThetaSpan(props.plan))}
@@ -312,8 +323,8 @@ export function MeasurementSettings(props: Props) {
             <span>
               {summary().settings!.totalPoints.toLocaleString("ja-JP")} 点
               {is1DOmegaRsm(props.plan)
-                ? `（2θ ${summary().settings!.bands} × ω ${summary().settings!.points} × ${summary().settings!.channels} ch · Δ2θ ${(
-                    summary().settings!.detectorWindow /
+                ? `（スキャン数 ${summary().settings!.bands} × ω ${summary().settings!.points} × ${summary().settings!.channels} ch · Δ2θ ${(
+                    summary().settings!.bandSpan /
                     (summary().settings!.channels - 1)
                   ).toFixed(3)}°）`
                 : is1DTwoThetaRsm(props.plan)
@@ -322,24 +333,10 @@ export function MeasurementSettings(props: Props) {
             </span>
             {is1DOmegaRsm(props.plan) && (
               <span>
-                2θ 中心 {shown(Number(props.pose.twoTheta.toFixed(3)))}°（
-                {shown(
-                  Number(
-                    (
-                      props.pose.twoTheta -
-                      (summary().settings!.bands * summary().settings!.detectorWindow) / 2
-                    ).toFixed(3),
-                  ),
-                )}{" "}
-                ～{" "}
-                {shown(
-                  Number(
-                    (
-                      props.pose.twoTheta +
-                      (summary().settings!.bands * summary().settings!.detectorWindow) / 2
-                    ).toFixed(3),
-                  ),
-                )}
+                2θ 範囲{" "}
+                {shown(Number((props.pose.twoTheta - rsmTwoThetaSpan(props.plan)).toFixed(3)))} ～{" "}
+                {shown(Number((props.pose.twoTheta + rsmTwoThetaSpan(props.plan)).toFixed(3)))}°（中心{" "}
+                {shown(Number(props.pose.twoTheta.toFixed(3)))}° ± {shown(rsmTwoThetaSpan(props.plan))}
                 °）
               </span>
             )}
