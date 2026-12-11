@@ -198,6 +198,13 @@ input {
   font-size: 13px;
   padding: 6px 7px;
 }
+input[type="range"] {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+  accent-color: var(--science-blue);
+}
 select {
   padding: 6px 3px;
   font-size: 12px;
@@ -947,6 +954,9 @@ dialog ul {
   min-width: 0;
   height: 18px;
   margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
   accent-color: var(--science-blue);
 }
 .strain-presets {

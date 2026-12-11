@@ -242,6 +242,8 @@
 .stack-strain-slider {
   min-height: auto !important;
   padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
   accent-color: var(--science-blue);
 }
 .stack-strain-readout {
