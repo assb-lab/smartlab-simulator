@@ -24,10 +24,12 @@ import {
   braggTwoTheta,
   coplanarBlind,
   coplanarPose,
+  detectorArc,
   identifyPeak,
   isOnOpticalPlane,
   isOnSampleSection,
   isSampleHorizontal,
+  measuredRegion,
   measuredTrace,
   plannedTrace,
   projectQ,
@@ -35,7 +37,13 @@ import {
   reflectionPose,
   resolveReflectionPose,
 } from "../src/reciprocal.ts";
-import { measure, planPoints, preset, type ScanPoint } from "../src/scans.ts";
+import {
+  measure,
+  planPoints,
+  preset,
+  switchAcquisition,
+  type ScanPoint,
+} from "../src/scans.ts";
 
 const near = (a: Vec, b: Vec) => assert.ok(Math.hypot(...a.map((x, i) => x - b[i])) < 1e-7);
 test("Cu Kα map shows only upper-surface reflections reached by the modeled arms at each wavelength", () => {
@@ -444,4 +452,45 @@ test("coplanar reflection mode moves non-blind reflections with ω and 2θ only,
   assert.equal(tiltedResolved.pose.rx, 0.4);
   assert.equal(tiltedResolved.pose.ry, -0.3);
   near(geometry(tiltedResolved.pose, K_ALPHA1, customMount).q, asymPos.q);
+});
+
+test("RSM planned/measured regions form closed 2D polygons and 1D detectorArc spans the Ewald aperture", () => {
+  // Normal 1D scan produces no RSM region polygon.
+  const sym = preset("symmetric", "film", flat);
+  assert.equal(plannedTrace(sym, K_ALPHA1).region.length, 0);
+  assert.equal(detectorArc(sym.base, sym, K_ALPHA1).length, 0);
+
+  // 0D-RSM returns a closed boundary polygon covering all rows and measuredRegion wraps multi-row data.
+  const rsm0d = { ...preset("rsm", "film", flat), points: 9, step: undefined, rows: 5 };
+  const planned0d = plannedTrace(rsm0d, K_ALPHA1);
+  assert.equal(planned0d.error, "");
+  assert.ok(planned0d.region.length >= 16);
+  const measuredPts = planPoints(rsm0d).map((p) => ({ ...p, q: geometry(p.pose).q }) as ScanPoint);
+  const mRows = measuredTrace(measuredPts, K_ALPHA1);
+  assert.ok(measuredRegion(mRows).length >= 16);
+
+  // 1D-RSM builds an Ewald-arc-swept boundary polygon that grows with detectorWindow.
+  const rsm1dNarrow = { ...switchAcquisition(rsm0d, "1d", rsm0d.base), detectorWindow: 1.5 };
+  const rsm1dWide = { ...rsm1dNarrow, detectorWindow: 5.0 };
+  const pNarrow = plannedTrace(rsm1dNarrow, K_ALPHA1);
+  const pWide = plannedTrace(rsm1dWide, K_ALPHA1);
+  assert.equal(pNarrow.error, "");
+  assert.equal(pWide.error, "");
+  assert.ok(pNarrow.region.length >= 16 && pWide.region.length >= 16);
+  const zSpan = (pts: Vec[]) =>
+    Math.max(...pts.map((v) => v[2])) - Math.min(...pts.map((v) => v[2]));
+  assert.ok(zSpan(pWide.region) > zSpan(pNarrow.region) * 2);
+
+  // detectorArc traces the instantaneous Ewald-sphere arc centered on pose.twoTheta.
+  const arcNarrow = detectorArc(rsm1dNarrow.base, rsm1dNarrow, K_ALPHA1);
+  const arcWide = detectorArc(rsm1dWide.base, rsm1dWide, K_ALPHA1);
+  assert.ok(arcNarrow.length === 33 && arcWide.length === 33);
+  const endGap = (pts: Vec[]) =>
+    Math.hypot(
+      pts.at(-1)![0] - pts[0][0],
+      pts.at(-1)![1] - pts[0][1],
+      pts.at(-1)![2] - pts[0][2],
+    );
+  assert.ok(endGap(arcWide) > endGap(arcNarrow) * 2.5);
+  near(arcNarrow[16], geometry(rsm1dNarrow.base, K_ALPHA1).q);
 });

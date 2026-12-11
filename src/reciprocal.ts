@@ -18,7 +18,15 @@ import {
   type Vec,
 } from "./geometry.ts";
 import type { Spectrum } from "./intensity.ts";
-import { bisectVector, planSummary, scanPoseAt, type Plan, type ScanPoint } from "./scans.ts";
+import {
+  bisectVector,
+  detectorWindowDeg,
+  is1DRsm,
+  planSummary,
+  scanPoseAt,
+  type Plan,
+  type ScanPoint,
+} from "./scans.ts";
 
 // ki · kf = cos(2θ) cos(2θχ). The smallest product allowed by these two axes
 // occurs at (160°, 0°); ω = 80° also satisfies the individual arm limits.
@@ -219,8 +227,45 @@ const maxColumns = 250,
   maxRows = 100;
 export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount = alignedMount) {
   const rows: QRows = [];
+  const region: Vec[] = [];
   try {
     const summary = planSummary(plan);
+    if (is1DRsm(plan)) {
+      const w = summary.detectorWindow;
+      const guideRows = Math.min(summary.rows, 9);
+      const arcSteps = Math.min(summary.channels, 49);
+      for (let i = 0; i < guideRows; i++) {
+        const omega =
+          guideRows === 1
+            ? summary.start
+            : summary.start + ((summary.end - summary.start) * i) / (guideRows - 1);
+        const line: Vec[] = [];
+        for (let j = 0; j < arcSteps; j++) {
+          const delta = -w / 2 + (w * j) / (arcSteps - 1);
+          line.push(geometry(scanPoseAt(plan, omega, 0, delta), wavelength, mount).q);
+        }
+        rows.push(line);
+      }
+      const edgeU = Math.min(summary.channels, 49);
+      const edgeV = Math.min(summary.rows, 33);
+      for (let j = 0; j < edgeU; j++) {
+        const delta = -w / 2 + (w * j) / (edgeU - 1);
+        region.push(geometry(scanPoseAt(plan, summary.start, 0, delta), wavelength, mount).q);
+      }
+      for (let i = 1; i < edgeV; i++) {
+        const omega = summary.start + ((summary.end - summary.start) * i) / (edgeV - 1);
+        region.push(geometry(scanPoseAt(plan, omega, 0, w / 2), wavelength, mount).q);
+      }
+      for (let j = edgeU - 2; j >= 0; j--) {
+        const delta = -w / 2 + (w * j) / (edgeU - 1);
+        region.push(geometry(scanPoseAt(plan, summary.end, 0, delta), wavelength, mount).q);
+      }
+      for (let i = edgeV - 2; i >= 1; i--) {
+        const omega = summary.start + ((summary.end - summary.start) * i) / (edgeV - 1);
+        region.push(geometry(scanPoseAt(plan, omega, 0, -w / 2), wavelength, mount).q);
+      }
+      return { rows, region, error: "" };
+    }
     const count = Math.min(summary.rows, maxRows);
     for (let i = 0; i < count; i++) {
       const row = count === 1 ? 0 : Math.round((i * (summary.rows - 1)) / (count - 1));
@@ -237,10 +282,57 @@ export function plannedTrace(plan: Plan, wavelength: number, mount: SampleMount 
       }
       rows.push(line);
     }
-    return { rows, error: "" };
+    if (plan.mode === "rsm" && rows.length >= 2) {
+      const firstRow = rows[0];
+      const lastRow = rows[rows.length - 1];
+      for (const q of firstRow) region.push(q);
+      for (let i = 1; i < rows.length; i++) region.push(rows[i][rows[i].length - 1]);
+      for (let j = lastRow.length - 2; j >= 0; j--) region.push(lastRow[j]);
+      for (let i = rows.length - 2; i >= 1; i--) region.push(rows[i][0]);
+    }
+    return { rows, region, error: "" };
   } catch (e) {
-    return { rows: [], error: e instanceof Error ? e.message : String(e) };
+    return { rows: [], region: [], error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+/** Build the closed boundary polygon of a multi-row measured RSM trace. */
+export function measuredRegion(rows: QRows): Vec[] {
+  if (rows.length < 2) return [];
+  const valid = rows.filter((row) => row.length >= 2);
+  if (valid.length < 2) return [];
+  const region: Vec[] = [];
+  for (const q of valid[0]) region.push(q);
+  for (let i = 1; i < valid.length; i++) region.push(valid[i][valid[i].length - 1]);
+  const last = valid[valid.length - 1];
+  for (let j = last.length - 2; j >= 0; j--) region.push(last[j]);
+  for (let i = valid.length - 2; i >= 1; i--) region.push(valid[i][0]);
+  return region;
+}
+
+/** Instantaneous Ewald-sphere arc seen by the 1D detector aperture at the given pose. */
+export function detectorArc(
+  pose: Pose,
+  plan: Pick<Plan, "acquisition" | "detectorWindow">,
+  wavelength: number,
+  mount: SampleMount = alignedMount,
+): Vec[] {
+  if (plan.acquisition !== "1d") return [];
+  const w = detectorWindowDeg(plan);
+  if (!Number.isFinite(w) || w <= 0) return [];
+  const steps = 32;
+  const arc: Vec[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const delta = -w / 2 + (w * i) / steps;
+    const p: Pose = { ...pose, twoTheta: pose.twoTheta + delta };
+    try {
+      validatePose(p);
+    } catch {
+      continue;
+    }
+    arc.push(geometry(p, wavelength, mount).q);
+  }
+  return arc;
 }
 
 export function axisTrace(plan: Plan, wavelength: number, mount: SampleMount = alignedMount): QRows {

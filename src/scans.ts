@@ -31,6 +31,28 @@ export const modes = {
   single: { name: "任意軸", label: "1軸", axis: "omega" },
 } as const;
 export type Mode = keyof typeof modes;
+/** HyPix-3000 1D detector defaults (300 mm radius, 100 μm × 385 px ≈ 7.35° max). */
+export const HYPIX_1D_DEFAULT_WINDOW = 3.8;
+export const HYPIX_1D_MIN_WINDOW = 0.2;
+export const HYPIX_1D_MAX_WINDOW = 7.35;
+export const HYPIX_1D_PIXEL_STEP = 0.02;
+export const HYPIX_1D_MAX_CHANNELS = 201;
+
+export function supports1D(mode: Mode): boolean {
+  return mode === "rsm" || mode === "symmetric" || mode === "grazing";
+}
+export function is1DRsm(plan: Pick<Plan, "mode" | "acquisition">): boolean {
+  return plan.mode === "rsm" && plan.acquisition === "1d";
+}
+export function detectorWindowDeg(plan: Pick<Plan, "detectorWindow">): number {
+  return plan.detectorWindow ?? HYPIX_1D_DEFAULT_WINDOW;
+}
+export function detectorChannelCount(windowDeg: number): number {
+  return Math.min(
+    HYPIX_1D_MAX_CHANNELS,
+    Math.max(5, Math.round(windowDeg / HYPIX_1D_PIXEL_STEP) + 1),
+  );
+}
 export interface Optics {
   inPlane: boolean;
 }
@@ -62,7 +84,8 @@ export interface Plan {
   points: number;
   omegaSpan: number;
   rows: number;
-  acquisition: "continuous" | "step";
+  acquisition: "continuous" | "step" | "1d";
+  detectorWindow?: number;
   range: "absolute" | "relative";
   step?: number;
   speed: number;
@@ -222,9 +245,14 @@ export function preset(mode: Mode, sample: Sample, current: Pose, previousOptics
 
 // In early session files the inclusive endpoints and point count defined the grid.
 export function normalizePlan(plan: Plan): Plan {
+  const acquisition = plan.acquisition === undefined ? ("continuous" as const) : plan.acquisition;
   const migrated = {
     ...plan,
-    acquisition: plan.acquisition === undefined ? ("continuous" as const) : plan.acquisition,
+    acquisition,
+    detectorWindow:
+      acquisition === "1d"
+        ? (plan.detectorWindow ?? HYPIX_1D_DEFAULT_WINDOW)
+        : plan.detectorWindow,
     range: plan.range === undefined ? ("absolute" as const) : plan.range,
     speed: plan.speed === undefined ? (plan.axis === "z" ? 0.1 : 3) : plan.speed,
     dwell: plan.dwell === undefined ? 1 : plan.dwell,
@@ -234,12 +262,78 @@ export function normalizePlan(plan: Plan): Plan {
   return { ...migrated, points, step };
 }
 
+/** Switch acquisition mode while adapting RSM scan axis & default range cleanly between 0D and 1D. */
+export function switchAcquisition(
+  plan: Plan,
+  acquisition: Plan["acquisition"],
+  pose: Pose,
+): Plan {
+  if (acquisition === "1d" && !supports1D(plan.mode)) return plan;
+  const base = {
+    ...plan,
+    acquisition,
+    detectorWindow:
+      acquisition === "1d"
+        ? (plan.detectorWindow ?? HYPIX_1D_DEFAULT_WINDOW)
+        : plan.detectorWindow,
+  };
+  if (plan.mode === "rsm") {
+    if (acquisition === "1d" && plan.acquisition !== "1d") {
+      const span = Math.max(Number.isFinite(plan.omegaSpan) ? plan.omegaSpan : 0.3, 1);
+      const center = plan.range === "relative" ? 0 : pose.omega;
+      const start = Number((center - span).toFixed(4));
+      const end = Number((center + span).toFixed(4));
+      const step = 0.04;
+      return {
+        ...base,
+        axis: "omega",
+        start,
+        end,
+        step,
+        points: Math.round((end - start) / step) + 1,
+      };
+    }
+    if (acquisition !== "1d" && plan.acquisition === "1d") {
+      const center = plan.range === "relative" ? 0 : pose.twoTheta;
+      const start = Number((center - 0.4).toFixed(4));
+      const end = Number((center + 0.4).toFixed(4));
+      const step = 0.02;
+      return {
+        ...base,
+        axis: "twoTheta",
+        start,
+        end,
+        step,
+        points: Math.round((end - start) / step) + 1,
+        omegaSpan: plan.omegaSpan > 0 ? plan.omegaSpan : 0.3,
+        rows: plan.rows >= 2 ? plan.rows : 31,
+      };
+    }
+  }
+  return base;
+}
+
 export function planSummary(plan: Plan) {
   const { mode, speed, dwell, slit, acquisition, range } = plan;
-  if (!["continuous", "step"].includes(acquisition) || !["absolute", "relative"].includes(range))
+  if (
+    !["continuous", "step", "1d"].includes(acquisition) ||
+    !["absolute", "relative"].includes(range)
+  )
     throw Error("スキャンモードと範囲指定を確認してください。");
+  if (acquisition === "1d" && !supports1D(mode))
+    throw Error("このスキャン軸では 1D モードを使用できません。");
   if (![speed, dwell, slit].every((n) => Number.isFinite(n) && n > 0))
     throw Error("スピード・計数時間・入射スリットには正の有限数を指定してください。");
+  const windowDeg = acquisition === "1d" ? detectorWindowDeg(plan) : 0;
+  if (
+    acquisition === "1d" &&
+    (!Number.isFinite(windowDeg) ||
+      windowDeg < HYPIX_1D_MIN_WINDOW ||
+      windowDeg > HYPIX_1D_MAX_WINDOW)
+  )
+    throw Error(
+      `1D 検出器開口幅は ${HYPIX_1D_MIN_WINDOW} ～ ${HYPIX_1D_MAX_WINDOW}° の範囲で指定してください。`,
+    );
   const offset = range === "relative" ? plan.base[plan.axis] : 0;
   const start = plan.start + offset,
     end = plan.end + offset;
@@ -251,8 +345,10 @@ export function planSummary(plan: Plan) {
     throw Error("ステップには正の有限数を指定してください。");
   const intervals = span / step;
   const points = plan.step === undefined ? plan.points : Math.round(intervals) + 1;
-  const rows = mode === "rsm" ? plan.rows : 1;
-  const totalPoints = points * rows;
+  const oneDimRsm = is1DRsm(plan);
+  const channels = acquisition === "1d" ? detectorChannelCount(windowDeg) : 1;
+  const rows = oneDimRsm ? points : mode === "rsm" ? plan.rows : 1;
+  const totalPoints = oneDimRsm ? points * channels : points * rows;
   if (
     !Number.isInteger(points) ||
     points < 2 ||
@@ -264,6 +360,7 @@ export function planSummary(plan: Plan) {
     throw Error("開始から終了までがステップ幅の整数倍になるように設定してください。");
   if (
     mode === "rsm" &&
+    !oneDimRsm &&
     (!Number.isInteger(rows) ||
       rows < 2 ||
       !(plan.omegaSpan > 0) ||
@@ -271,7 +368,14 @@ export function planSummary(plan: Plan) {
   )
     throw Error("RSM は正の ω 半幅と2行以上を指定してください。");
   const intervalSeconds = acquisition === "step" ? dwell : (60 * step) / speed;
-  const seconds = acquisition === "step" ? totalPoints * dwell : ((60 * span) / speed) * rows;
+  const seconds =
+    acquisition === "step"
+      ? totalPoints * dwell
+      : oneDimRsm
+        ? (60 * span) / speed
+        : ((60 * span) / speed) * rows;
+  const effectiveExposureSeconds =
+    acquisition === "1d" && !oneDimRsm ? (60 * windowDeg) / speed : intervalSeconds;
   if (
     !Number.isFinite(seconds) ||
     seconds <= 0 ||
@@ -279,7 +383,19 @@ export function planSummary(plan: Plan) {
     intervalSeconds <= 0
   )
     throw Error("測定所要時間を計算できません。ステップ・スピード・計数時間を確認してください。");
-  return { start, end, step, points, rows, totalPoints, intervalSeconds, seconds };
+  return {
+    start,
+    end,
+    step,
+    points,
+    rows,
+    channels,
+    detectorWindow: windowDeg,
+    totalPoints,
+    intervalSeconds,
+    effectiveExposureSeconds,
+    seconds,
+  };
 }
 
 export function pointTimeSeconds(
@@ -287,25 +403,43 @@ export function pointTimeSeconds(
   summary: ReturnType<typeof planSummary>,
   index: number,
 ) {
+  if (is1DRsm(plan)) return Math.floor(index / summary.channels) * summary.intervalSeconds;
   if (plan.acquisition === "step") return (index + 1) * summary.intervalSeconds;
   return (index - Math.floor(index / summary.points)) * summary.intervalSeconds;
 }
 
-export function scanPoseAt(plan: Plan, x: number, row = 0): Pose {
+export function scanPoseAt(plan: Plan, x: number, row = 0, channelOffsetDeg = 0): Pose {
   const { mode, base, rows, omegaSpan } = plan;
+  if (is1DRsm(plan)) {
+    const p = { ...base, omega: x, twoTheta: base.twoTheta + channelOffsetDeg };
+    validatePose(p);
+    return p;
+  }
   const p = { ...base, [plan.axis]: x };
   if (mode === "symmetric" || mode === "xrr" || mode === "rsm")
     p.omega = x / 2 + (base.omega - base.twoTheta / 2);
   if (mode === "inplane") p.phi = base.phi + (x - base.twoThetaChi) / 2;
   if (mode === "rsm") p.omega += ((2 * row) / (rows - 1) - 1) * omegaSpan;
+  if (channelOffsetDeg !== 0) p.twoTheta += channelOffsetDeg;
   validatePose(p);
   return p;
 }
 
 export function planPoints(plan: Plan) {
-  const { start, end, step, points, rows } = planSummary(plan);
+  const summary = planSummary(plan);
+  const { start, end, step, points, rows, channels, detectorWindow } = summary;
   const result: { x: number; row: number; pose: Pose }[] = [];
   const increment = Math.sign(end - start) * step;
+  if (is1DRsm(plan)) {
+    for (let row = 0; row < points; row++) {
+      const omega = row === points - 1 ? end : start + row * increment;
+      for (let ch = 0; ch < channels; ch++) {
+        const delta = -detectorWindow / 2 + (detectorWindow * ch) / (channels - 1);
+        result.push({ x: omega, row, pose: scanPoseAt(plan, omega, row, delta) });
+      }
+    }
+    return result;
+  }
   for (let row = 0; row < rows; row++)
     for (let i = 0; i < points; i++) {
       const x = i === points - 1 ? end : start + i * increment;
@@ -427,12 +561,16 @@ export function csv(scan: Scan) {
       "stack_json",
     ].join(","),
     ...scan.data.map((d, i) => {
-      const col = i % summary.points;
-      // Continuous samples at each row's endpoints cover half a bin.
+      const oneDimRsm = is1DRsm(plan);
+      const col = oneDimRsm ? d.row : i % summary.points;
+      const lastCol = oneDimRsm ? summary.rows - 1 : summary.points - 1;
+      // Continuous samples at each row's endpoints cover half a bin; 1D-TDI integrates across the detector window.
       const exposure =
-        plan.acquisition === "continuous" && (col === 0 || col === summary.points - 1)
-          ? summary.intervalSeconds / 2
-          : summary.intervalSeconds;
+        plan.acquisition === "1d" && !oneDimRsm
+          ? summary.effectiveExposureSeconds
+          : (plan.acquisition === "continuous" || oneDimRsm) && (col === 0 || col === lastCol)
+            ? summary.intervalSeconds / 2
+            : summary.intervalSeconds;
       return [
         typeof scan.sample === "string" ? scan.sample : quote(sampleName(scan.sample)),
         scan.spectrum,
@@ -453,7 +591,7 @@ export function csv(scan: Scan) {
         plan.end,
         axes[plan.axis].unit,
         summary.step,
-        plan.acquisition === "continuous" ? plan.speed : "",
+        plan.acquisition === "step" ? "" : plan.speed,
         plan.acquisition === "step" ? plan.dwell : "",
         plan.slit,
         "none",

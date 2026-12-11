@@ -7,7 +7,7 @@ import {
   phaseColor,
   type IdentifiedPeak,
 } from "./reciprocal.ts";
-import { modes, peakWidth, planSummary, type Scan } from "./scans.ts";
+import { is1DRsm, modes, peakWidth, planSummary, type Scan } from "./scans.ts";
 
 interface ProfileBounds {
   xmin: number;
@@ -246,8 +246,11 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
         if (v > rateMax) rateMax = v;
       }
       const denom = rateMax - rateMin || 1;
-      const px = Math.max(3, plotWidth / sc.plan.rows),
-        py = Math.max(3, plotHeight / planSummary(sc.plan).points);
+      const summary = planSummary(sc.plan);
+      const colCount = summary.rows;
+      const rowPoints = is1DRsm(sc.plan) ? summary.channels : summary.points;
+      const px = Math.max(3, (plotWidth / Math.max(1, colCount)) * 1.15),
+        py = Math.max(3, (plotHeight / Math.max(1, rowPoints)) * 1.15);
       ctx.save();
       ctx.beginPath();
       ctx.rect(l, t, plotWidth, plotHeight);
@@ -604,7 +607,8 @@ export function Profile(props: { scan: Scan; selected: number; choose: (i: numbe
       </div>
       <div class="plot-sub">
         <i class="swatch" style={{ background: "#435ea5" }} />
-        {modes[props.scan.plan.mode].label}{" "}
+        {modes[props.scan.plan.mode].label}
+        {props.scan.plan.acquisition === "1d" ? " (1D)" : ""}{" "}
         <span>
           ／ {sampleName(props.scan.sample)} ·{" "}
           {props.scan.spectrum === "ka1" ? "Cu Kα₁" : "Cu Kα₁ + Kα₂"}

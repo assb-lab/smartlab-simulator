@@ -22,7 +22,14 @@ import {
   type Vec,
 } from "./geometry.ts";
 import { type Phase, type Reflection, type Sample } from "./crystal.ts";
-import { modes, opticalTrains, type Plan, type OpticalTrain, type ScanPoint } from "./scans.ts";
+import {
+  is1DRsm,
+  modes,
+  opticalTrains,
+  type Plan,
+  type OpticalTrain,
+  type ScanPoint,
+} from "./scans.ts";
 
 import type { Spectrum } from "./intensity.ts";
 import {
@@ -30,9 +37,11 @@ import {
   axisTrace,
   braggTwoTheta,
   coplanarBlind,
+  detectorArc,
   formatStructureFactor,
   isSampleHorizontal,
   LIVE_SLICE_TOLERANCE,
+  measuredRegion,
   measuredTrace,
   phaseColor,
   plannedTrace,
@@ -209,7 +218,9 @@ export function Instrument(props: {
     axisVisible() ? axisTrace(props.plan, wavelength(), mount()) : [],
   );
   const scanPath = createMemo(() =>
-    planVisible() ? plannedTrace(props.plan, wavelength(), mount()) : { rows: [], error: "" },
+    planVisible()
+      ? plannedTrace(props.plan, wavelength(), mount())
+      : { rows: [], region: [], error: "" },
   );
   let lastPlanError = "";
   createEffect(
@@ -231,6 +242,10 @@ export function Instrument(props: {
       ? measuredTrace(props.path, wavelength())
       : [],
   );
+  const dataRegion = createMemo(() => (dataVisible() ? measuredRegion(dataPath()) : []));
+  const activeDetectorArc = createMemo(() =>
+    detectorArc(props.pose, props.plan, wavelength(), mount()),
+  );
   const triangle = createMemo(() =>
     scatteringTriangle(props.pose, wavelength(), mapFrame(), mount()),
   );
@@ -241,7 +256,11 @@ export function Instrument(props: {
       (!liveMap() || isSampleHorizontal(props.pose, mount())),
   );
   const axisLabel = () =>
-    props.plan.mode === "single" ? axes[props.plan.axis].symbol : modes[props.plan.mode].label;
+    props.plan.mode === "single"
+      ? axes[props.plan.axis].symbol
+      : is1DRsm(props.plan)
+        ? "RSM (1D)"
+        : modes[props.plan.mode].label;
   let refresh = () => {},
     home = () => {},
     zoomCamera: (factor: number) => void = () => {},
@@ -517,13 +536,23 @@ export function Instrument(props: {
       (color) =>
         new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color })),
     );
-    sampleGroup.add(...lines);
+    const plannedRegionLoop = new THREE.LineLoop(
+      new THREE.BufferGeometry(),
+      new THREE.LineBasicMaterial({ color: 0x1c3177 }),
+    );
+    const detectorArcLine = new THREE.Line(
+      new THREE.BufferGeometry(),
+      new THREE.LineBasicMaterial({ color: 0x007384 }),
+    );
+    sampleGroup.add(...lines, plannedRegionLoop, detectorArcLine);
     const marker = new THREE.Mesh(
       new THREE.SphereGeometry(0.095, 12, 8),
       new THREE.MeshBasicMaterial({ color: 0x182e38 }),
     );
     sampleGroup.add(marker);
     const previousLines: (QRows | undefined)[] = [];
+    let previousRegion: Vec[] | undefined;
+    let previousArc: Vec[] | undefined;
     let rig: ReturnType<typeof bindRig> | undefined;
     const motorFinishes: {
       mesh: THREE.Mesh;
@@ -705,6 +734,24 @@ export function Instrument(props: {
           lines[i].geometry.dispose();
           lines[i].geometry = new THREE.BufferGeometry().setFromPoints(vertices);
         });
+        const region = scanPath().region;
+        if (region !== previousRegion) {
+          previousRegion = region;
+          plannedRegionLoop.visible = region.length >= 3;
+          plannedRegionLoop.geometry.dispose();
+          plannedRegionLoop.geometry = new THREE.BufferGeometry().setFromPoints(
+            region.length >= 3 ? region.map(toThree) : [],
+          );
+        }
+        const arc = activeDetectorArc();
+        if (arc !== previousArc) {
+          previousArc = arc;
+          detectorArcLine.visible = arc.length >= 2;
+          detectorArcLine.geometry.dispose();
+          detectorArcLine.geometry = new THREE.BufferGeometry().setFromPoints(
+            arc.length >= 2 ? arc.map(toThree) : [],
+          );
+        }
         const sel = selection();
         marker.visible = !!sel;
         if (sel) marker.position.copy(toThree(sel.q));
@@ -840,6 +887,7 @@ export function Instrument(props: {
           axisPath(),
           scanPath(),
           dataPath(),
+          activeDetectorArc(),
           selection(),
           ewald(),
           liveMap(),
@@ -1172,7 +1220,10 @@ export function Instrument(props: {
                 selected={selection()}
                 axis={axisPath()}
                 planned={scanPath().rows}
+                plannedRegion={scanPath().region}
                 acquired={dataPath()}
+                acquiredRegion={dataRegion()}
+                detectorArc={activeDetectorArc()}
                 triangle={triangle()}
                 showTriangle={showTriangle()}
                 onPick={setClicked}
@@ -1200,6 +1251,18 @@ export function Instrument(props: {
                   <span>
                     <i class="blind-key" />
                     面外共面のブラインド領域
+                  </span>
+                )}
+                {scanPath().region.length >= 3 && (
+                  <span>
+                    <i class="rsm-region-key" />
+                    RSM 測定領域
+                  </span>
+                )}
+                {activeDetectorArc().length >= 2 && (
+                  <span>
+                    <i class="detector-arc-key" />
+                    1D 検出器開口
                   </span>
                 )}
               </div>

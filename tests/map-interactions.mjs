@@ -346,6 +346,40 @@ export async function checkMapInteractions(page) {
   await profile.getByRole("button", { name: "全範囲に戻す" }).click();
   await expect(profile.getByRole("button", { name: "全範囲に戻す" })).toHaveCount(0);
 
+  // Verify RSM measurement region overlay (0D & 1D) and variable-window 1D detector mode.
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("rsm");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
+  await expect(canvas).toHaveAttribute("data-has-detector-arc", "0");
+  await expect(map.locator(".recip-legend")).toContainText("RSM 測定領域");
+  await page.getByLabel("スキャンモード", { exact: true }).selectOption("1d");
+  await expect(canvas).toHaveAttribute("data-has-planned-region", "1");
+  await expect(canvas).toHaveAttribute("data-has-detector-arc", "1");
+  await expect(map.locator(".recip-legend")).toContainText("1D 検出器開口");
+  const windowInput = page.getByLabel("1D 開口幅 (2θ°)", { exact: true });
+  await expect(windowInput).toHaveValue("3.8");
+  const rsm1dDefaultFrame = await canvasFrame(canvas);
+  await page.getByRole("button", { name: "最大 7.35°" }).click();
+  await expect(windowInput).toHaveValue("7.35");
+  assert.notDeepEqual(rsm1dDefaultFrame, await canvasFrame(canvas));
+  await page.getByRole("button", { name: "標準 3.8°" }).click();
+  await expect(windowInput).toHaveValue("3.8");
+  // Execute a fast 1D-RSM scan and confirm completion + (1D) label on profile heatmap.
+  await page.getByLabel("再生速度").selectOption("600");
+  await page.getByLabel("ステップ (°)", { exact: true }).fill("0.2");
+  await page.getByLabel("ステップ (°)", { exact: true }).press("Enter");
+  await page.getByRole("button", { name: /スキャン実行/ }).click();
+  await expect(page.getByRole("button", { name: /スキャン実行/ })).toBeVisible({ timeout: 30000 });
+  await expect(page.locator(".profile .plot-sub")).toContainText("RSM (1D)");
+  // 1D continuous mode is also available on symmetric 2θ/ω scans with TDI effective exposure info.
+  await page.getByLabel("スキャン軸", { exact: true }).selectOption("symmetric");
+  await expect(page.locator(".state")).toHaveText("操作待機中", { timeout: 20000 });
+  await page.getByLabel("スキャンモード", { exact: true }).selectOption("1d");
+  await expect(canvas).toHaveAttribute("data-has-detector-arc", "1");
+  await expect(page.locator(".measurement-estimate")).toContainText("実効露光");
+  await page.getByLabel("スキャンモード", { exact: true }).selectOption("continuous");
+  await expect(canvas).toHaveAttribute("data-has-detector-arc", "0");
+
   // Verify the alignment & measurement workflow tab end-to-end.
   await page.getByLabel("再生速度").selectOption("600");
   await page.getByRole("button", { name: "手順", exact: true }).click();

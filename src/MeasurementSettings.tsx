@@ -1,6 +1,19 @@
 import { createMemo } from "solid-js";
 import { axes, type Axis, type Pose } from "./geometry.ts";
-import { modes, planSummary, scanPoseAt, type Mode, type Plan } from "./scans.ts";
+import {
+  detectorWindowDeg,
+  HYPIX_1D_DEFAULT_WINDOW,
+  HYPIX_1D_MAX_WINDOW,
+  HYPIX_1D_MIN_WINDOW,
+  is1DRsm,
+  modes,
+  planSummary,
+  scanPoseAt,
+  supports1D,
+  switchAcquisition,
+  type Mode,
+  type Plan,
+} from "./scans.ts";
 import "./measurement.css";
 
 interface Props {
@@ -31,9 +44,17 @@ export function MeasurementSettings(props: Props) {
       const s = planSummary(p);
       // Axis limits are linear in scan coordinate and RSM row. Check the corners
       // without allocating one pose per point just to update the form.
-      for (const row of [0, s.rows - 1]) {
-        scanPoseAt(p, s.start, row);
-        scanPoseAt(p, s.end, row);
+      if (is1DRsm(p)) {
+        const half = s.detectorWindow / 2;
+        for (const x of [s.start, s.end]) {
+          scanPoseAt(p, x, 0, -half);
+          scanPoseAt(p, x, 0, half);
+        }
+      } else {
+        for (const row of [0, s.rows - 1]) {
+          scanPoseAt(p, s.start, row);
+          scanPoseAt(p, s.end, row);
+        }
       }
       return { settings: s, error: "" };
     } catch (err) {
@@ -113,10 +134,19 @@ export function MeasurementSettings(props: Props) {
           <select
             aria-label="スキャンモード"
             value={props.plan.acquisition}
-            onChange={(e) => change({ acquisition: e.currentTarget.value as Plan["acquisition"] })}
+            onChange={(e) =>
+              props.onChange(
+                switchAcquisition(
+                  { ...props.plan, step: step() },
+                  e.currentTarget.value as Plan["acquisition"],
+                  props.pose,
+                ),
+              )
+            }
           >
             <option value="continuous">0D（連続）</option>
             <option value="step">0D（ステップ）</option>
+            {supports1D(props.plan.mode) && <option value="1d">1D（連続）</option>}
           </select>
         </label>
         <label>
@@ -149,7 +179,47 @@ export function MeasurementSettings(props: Props) {
           <span>アッテネーター</span>
           <output aria-label="アッテネーター">未装着（HyPix）</output>
         </div>
-        {props.plan.mode === "rsm" && (
+        {props.plan.acquisition === "1d" && (
+          <div class="window-field">
+            <label>
+              1D 開口幅 (2θ°)
+              <input
+                aria-label="1D 開口幅 (2θ°)"
+                type="number"
+                min={HYPIX_1D_MIN_WINDOW}
+                max={HYPIX_1D_MAX_WINDOW}
+                step="0.1"
+                value={shown(detectorWindowDeg(props.plan))}
+                onChange={(event) => change({ detectorWindow: event.currentTarget.valueAsNumber })}
+              />
+            </label>
+            <div class="window-presets" role="group" aria-label="1D 開口幅プリセット">
+              <button
+                type="button"
+                class={
+                  Math.abs(detectorWindowDeg(props.plan) - HYPIX_1D_DEFAULT_WINDOW) < 1e-6
+                    ? "active"
+                    : ""
+                }
+                onClick={() => change({ detectorWindow: HYPIX_1D_DEFAULT_WINDOW })}
+              >
+                標準 {HYPIX_1D_DEFAULT_WINDOW}°
+              </button>
+              <button
+                type="button"
+                class={
+                  Math.abs(detectorWindowDeg(props.plan) - HYPIX_1D_MAX_WINDOW) < 1e-6
+                    ? "active"
+                    : ""
+                }
+                onClick={() => change({ detectorWindow: HYPIX_1D_MAX_WINDOW })}
+              >
+                最大 {HYPIX_1D_MAX_WINDOW}°
+              </button>
+            </div>
+          </div>
+        )}
+        {props.plan.mode === "rsm" && !is1DRsm(props.plan) && (
           <>
             {field("omegaSpan", "ω 半幅 (°)", props.plan.omegaSpan)}
             {field("rows", "行数", props.plan.rows)}
@@ -162,7 +232,18 @@ export function MeasurementSettings(props: Props) {
             <span>
               測定所要時間 <strong>{duration(summary().settings!.seconds)}</strong>
             </span>
-            <span>{summary().settings!.totalPoints.toLocaleString("ja-JP")} 点</span>
+            <span>
+              {summary().settings!.totalPoints.toLocaleString("ja-JP")} 点
+              {is1DRsm(props.plan)
+                ? `（ω ${summary().settings!.rows} × ${summary().settings!.channels} ch）`
+                : ""}
+            </span>
+            {props.plan.acquisition === "1d" && !is1DRsm(props.plan) && (
+              <span>
+                実効露光 {duration(summary().settings!.effectiveExposureSeconds)}/点 · 開口{" "}
+                {shown(summary().settings!.detectorWindow)}°
+              </span>
+            )}
             {props.plan.range === "relative" && (
               <span>
                 絶対位置 {shown(summary().settings!.start)} ～ {shown(summary().settings!.end)}{" "}

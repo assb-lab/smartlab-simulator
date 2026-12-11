@@ -160,7 +160,10 @@ export function ReciprocalProjection(props: {
   selected?: Reflection;
   axis: QRows;
   planned: QRows;
+  plannedRegion?: Vec[];
   acquired: QRows;
+  acquiredRegion?: Vec[];
+  detectorArc?: Vec[];
   triangle: ScatteringTriangle;
   showTriangle: boolean;
   onPick: (r: Reflection) => void;
@@ -191,20 +194,21 @@ export function ReciprocalProjection(props: {
       ymax = xmax;
     if (typeof props.zoom === "object") {
       ({ xmin, xmax, ymin, ymax } = props.zoom);
-    } else if (props.zoom === "plan" && props.planned.length) {
+    } else if (props.zoom === "plan" && (props.planned.length || props.plannedRegion?.length)) {
       const rot = rotation();
       let left = Infinity,
         right = -Infinity,
         lower = Infinity,
         upper = -Infinity;
-      for (const row of props.planned)
-        for (const q of row) {
-          const [x, y] = projectQ(rot ? applyRotation(rot, q) : q, props.plane);
-          left = Math.min(left, x);
-          right = Math.max(right, x);
-          lower = Math.min(lower, y);
-          upper = Math.max(upper, y);
-        }
+      const includePoint = (q: Vec) => {
+        const [x, y] = projectQ(rot ? applyRotation(rot, q) : q, props.plane);
+        left = Math.min(left, x);
+        right = Math.max(right, x);
+        lower = Math.min(lower, y);
+        upper = Math.max(upper, y);
+      };
+      for (const row of props.planned) for (const q of row) includePoint(q);
+      if (props.plannedRegion) for (const q of props.plannedRegion) includePoint(q);
       const sx = Math.max(0.04, (right - left) * 1.35),
         sy = Math.max(0.04, (upper - lower) * 1.35);
       const unit = Math.max(sx / (r - l), sy / (b - t));
@@ -251,7 +255,9 @@ export function ReciprocalProjection(props: {
   let observer: ResizeObserver | undefined;
   let hoverFrame = 0,
     pendingHover: Pixel | undefined,
-    lastVisibleCount = "";
+    lastVisibleCount = "",
+    lastRegionFlag = "",
+    lastArcFlag = "";
   let backdropCanvas: HTMLCanvasElement | undefined,
     staticBgCanvas: HTMLCanvasElement | undefined;
   // Cache the grid, limit boundary, blind region and axis labels separately from
@@ -472,10 +478,49 @@ export function ReciprocalProjection(props: {
         canvas.dataset.visibleCount = countText;
       }
     }
+    const plannedReg = props.plannedRegion;
+    const hasPlannedRegion = Boolean(plannedReg && plannedReg.length >= 3);
+    const acquiredReg = props.acquiredRegion;
+    const hasAcquiredRegion = Boolean(acquiredReg && acquiredReg.length >= 3);
+    const regionFlag = hasPlannedRegion ? "1" : "0";
+    if (regionFlag !== lastRegionFlag) {
+      lastRegionFlag = regionFlag;
+      canvas.dataset.hasPlannedRegion = regionFlag;
+    }
+    const drawRegion = (
+      poly: Vec[],
+      fill: string,
+      stroke: string,
+      width: number,
+      dash: readonly number[],
+    ) => {
+      ctx.save();
+      ctx.beginPath();
+      poly.forEach((q, i) => {
+        const p = pixel(q);
+        if (i === 0) ctx.moveTo(...p);
+        else ctx.lineTo(...p);
+      });
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = width;
+      ctx.setLineDash([...dash]);
+      ctx.stroke();
+      ctx.restore();
+    };
+    if (hasPlannedRegion) drawRegion(plannedReg!, "#1c31771f", "#1c3177", 2.0, [6, 3]);
+    if (hasAcquiredRegion) drawRegion(acquiredReg!, "#b8480d22", "#b8480d", 1.8, []);
     for (const [rows, color, width, dash] of [
       [props.axis, "#595959", 1.6, [4, 3]],
-      [props.acquired, "#b8480d", 2.6, []],
-      [props.planned, "#1c3177", 3.2, [7, 3]],
+      [props.acquired, hasAcquiredRegion ? "#b8480d55" : "#b8480d", hasAcquiredRegion ? 0.9 : 2.6, []],
+      [
+        props.planned,
+        hasPlannedRegion ? "#1c317755" : "#1c3177",
+        hasPlannedRegion ? 1.0 : 3.2,
+        hasPlannedRegion ? [4, 4] : [7, 3],
+      ],
     ] as const) {
       ctx.strokeStyle = color;
       ctx.lineWidth = width;
@@ -490,6 +535,36 @@ export function ReciprocalProjection(props: {
       ctx.stroke();
     }
     ctx.setLineDash([]);
+    const arc = props.detectorArc;
+    const hasArc = Boolean(arc && arc.length >= 2);
+    const arcFlag = hasArc ? "1" : "0";
+    if (arcFlag !== lastArcFlag) {
+      lastArcFlag = arcFlag;
+      canvas.dataset.hasDetectorArc = arcFlag;
+    }
+    if (hasArc) {
+      ctx.save();
+      ctx.strokeStyle = "#007384";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      arc!.forEach((q, i) => {
+        const p = pixel(q);
+        if (i === 0) ctx.moveTo(...p);
+        else ctx.lineTo(...p);
+      });
+      ctx.stroke();
+      for (const endQ of [arc![0], arc![arc!.length - 1]]) {
+        const [ex, ey] = pixel(endQ);
+        ctx.fillStyle = "#fff";
+        ctx.strokeStyle = "#007384";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(ex, ey, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
     const first = props.planned[0]?.[0],
       last = props.planned.at(-1)?.at(-1);
     if (first && last) {
@@ -603,7 +678,10 @@ export function ReciprocalProjection(props: {
       props.sample,
       props.axis,
       props.planned,
+      props.plannedRegion,
       props.acquired,
+      props.acquiredRegion,
+      props.detectorArc,
       props.triangle,
       props.showTriangle,
       gesture(),

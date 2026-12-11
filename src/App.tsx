@@ -24,6 +24,7 @@ import { intensity, type Spectrum } from "./intensity.ts";
 import {
   bisectReflection,
   csv,
+  is1DRsm,
   measure,
   modes,
   mountedTrain,
@@ -33,6 +34,8 @@ import {
   planSummary,
   normalizePlan,
   preset,
+  scanPoseAt,
+  supports1D,
   type Mode,
   type Plan,
   type Scan,
@@ -310,6 +313,60 @@ export function App() {
     setPlan(actual);
     setBusy(true);
     setSelected(-1);
+    if (is1DRsm(actual)) {
+      const increment = Math.sign(timing.end - timing.start) * timing.step;
+      const omegaAt = (row: number) =>
+        row === timing.rows - 1 ? timing.end : timing.start + row * increment;
+      const gonioPose = (row: number) => scanPoseAt(actual, omegaAt(row), row, 0);
+      const maxRowsPerFrame = Math.max(1, Math.floor(512 / timing.channels));
+      let acquiredRows = 0;
+      let elapsed = 0,
+        previous = performance.now();
+      function acquireOneDimRsm() {
+        elapsed = 0;
+        previous = performance.now();
+        function tick(now: number) {
+          try {
+            elapsed += ((now - previous) * speed()) / 1000;
+            previous = now;
+            const progress = elapsed / timing.intervalSeconds;
+            const dueRows = 1 + Math.floor(progress);
+            const nextRows = Math.min(timing.rows, dueRows, acquiredRows + maxRowsPerFrame);
+            if (nextRows > acquiredRows) {
+              const fromIdx = acquiredRows * timing.channels;
+              const toIdx = nextRows * timing.channels;
+              for (let i = fromIdx; i < toIdx; i++)
+                scan.data.push(measure(points[i], s, sp, actual.slit, m));
+              acquiredRows = nextRows;
+              scan.complete = acquiredRows === timing.rows;
+              setScans([...history, { ...scan, data: [...scan.data] }]);
+              setScanIndex(history.length);
+            }
+            if (acquiredRows === timing.rows) {
+              setPose(gonioPose(timing.rows - 1));
+              halt();
+              return;
+            }
+            const rowIndex = Math.max(0, acquiredRows - 1);
+            const fraction = Math.max(0, Math.min(1, progress - rowIndex));
+            setPose(
+              interpolatePose(
+                gonioPose(rowIndex),
+                gonioPose(Math.min(rowIndex + 1, timing.rows - 1)),
+                fraction,
+              ),
+            );
+            frame = requestAnimationFrame(tick);
+          } catch (e) {
+            halt();
+            showError(e instanceof Error ? e.message : String(e));
+          }
+        }
+        frame = requestAnimationFrame(tick);
+      }
+      travel(gonioPose(0), acquireOneDimRsm);
+      return;
+    }
     let total = 0;
     function acquireRow() {
       const first = total;
@@ -489,10 +546,13 @@ export function App() {
     const readSample = sampleReader(s.version, s.stacks);
     const validSpectrum = (v: unknown) => v === "ka1" || v === "doublet";
     function checkPlan(p: Plan) {
+      const expectedAxis =
+        p.mode === "rsm" && p.acquisition === "1d" ? "omega" : modes[p.mode]?.axis;
       if (
         !modeKeys.includes(p.mode) ||
         !axisKeys.includes(p.axis) ||
-        (p.mode !== "single" && p.axis !== modes[p.mode].axis)
+        (p.mode !== "single" && p.axis !== expectedAxis) ||
+        (p.acquisition === "1d" && !supports1D(p.mode))
       )
         throw Error("走査軸を確認してください。");
       // Early version-1 sessions stored the scan mode but not the installed optics.
